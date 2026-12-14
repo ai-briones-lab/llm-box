@@ -33,6 +33,18 @@ two='Available devices:
 check 'the card is preferred to the integrated chip' 'Vulkan1' "$(pick_vulkan_device <<<"$two")"
 check 'a single device needs no choice' '' "$(pick_vulkan_device <<<"$(sed 2d <<<"$two")")"
 
+oh_args() { (. ./openhands.sh; run_args "$@" | tr '\n' ' '); }
+case $(oh_args) in
+  *'-p 127.0.0.1:8000:8000 -e AGENT_CANVAS_ALLOW_LAN_SESSION_KEY=true ghcr.io/'*) r=yes ;; *) r=no ;;
+esac
+check 'OpenHands on loopback only hands its key to the browser' yes "$r"
+case $(oh_args 10.9.0.1) in
+  *ALLOW_LAN_SESSION_KEY*) r='key handed out' ;;
+  *'-p 127.0.0.1:8000:8000 -p 10.9.0.1:8000:8000 ghcr.io/'*) r=yes ;; *) r=no ;;
+esac
+check 'OpenHands on another address asks for the key' yes "$r"
+check 'OpenHands never listens on every address' '' "$(oh_args 10.9.0.1 | grep -o '0\.0\.0\.0' || true)"
+
 if [ -n "${LLAMA_BIN:-}" ]; then
   work=$(mktemp -d)
   port=19931

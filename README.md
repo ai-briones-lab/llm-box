@@ -54,6 +54,15 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   models only once it runs, and says "No API key found" before that. Later, `/model`
   chooses another model and `/llama` downloads or loads one. Detach with
   `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
+- Agent in a web page, optional, untested: `sudo ./openhands.sh` adds
+  [OpenHands](https://github.com/OpenHands/OpenHands) Agent Canvas (MIT) in a Docker
+  container. The agent works on the folders of `/srv/llm-box/projects` with the local
+  model; the container has Internet access and reaches the model service through a relay
+  of its own. Page: `ssh -L 8000:127.0.0.1:8000 <box>`, then
+  <http://127.0.0.1:8000/canvas>; the script prints the three model settings to enter the
+  first time. `--listen ADDRESS` also serves the page on one more address of the box (a
+  VPN address, for example): there it asks for the key shown by `sudo ./openhands.sh key`,
+  and it is not encrypted. `sudo ./openhands.sh remove` takes it away.
 - Optional, untested: `sudo ./cloudroom.sh` adds
   [Cloudroom](https://github.com/davidondrej/cloudroom) core with Pi as its harness. Read
   the header of the script first.

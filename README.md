@@ -13,7 +13,8 @@ model get qwen4               # downloads 23 to 36 GB, then loads it
 ## What `install.sh` does
 
 1. Finds the graphics card. NVIDIA: installs Debian's driver (non-free, headless) and the
-   CUDA build of llama.cpp. AMD/Intel: Mesa Vulkan and the Vulkan build. None: CPU build.
+   CUDA build of llama.cpp. AMD/Intel: Mesa Vulkan, the Radeon firmware and the
+   Vulkan build; next to an integrated Intel chip, models go on the card only. None: CPU build.
 2. Installs the newest [llama.cpp](https://github.com/ggml-org/llama.cpp) release build
    (checksum verified) in `/opt/llama.cpp`, command `llama`.
 3. Creates the service `llama` (user `llm`, no login): the llama.cpp *router* on

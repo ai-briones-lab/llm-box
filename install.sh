@@ -86,8 +86,42 @@ install_gpu_driver() {
       if nvidia-smi >/dev/null 2>&1; then echo 'NVIDIA driver already works.'; return; fi
       if [ -n "$NVIDIA_REPO" ]; then install_nvidia_vendor; else install_nvidia_debian; fi
       nvidia-smi >/dev/null 2>&1 || REBOOT_NEEDED=1 ;;
-    vulkan) apt_install mesa-vulkan-drivers libvulkan1 ;;
+    vulkan)
+      apt_install mesa-vulkan-drivers libvulkan1
+      if lspci | grep -Ei 'vga|3d controller|display' | grep -Eqi 'amd|ati|radeon'; then
+        # Without its firmware a Radeon stays in a basic mode that Vulkan cannot use.
+        if apt-cache policy firmware-amd-graphics | grep -q 'Candidate: [0-9]'; then
+          apt_install firmware-amd-graphics
+        else
+          warn "firmware-amd-graphics is not available: add 'non-free-firmware' to the APT sources"
+        fi
+        [ -n "$(gpu_vram_gb)" ] || REBOOT_NEEDED=1
+      fi ;;
   esac
+}
+
+# Memory of the largest card in GB: NVIDIA through its tool, AMD through the kernel driver.
+gpu_vram_gb() {
+  local mib
+  mib=$({
+    nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | grep -E '^[0-9]+$' || true
+    cat "${SYS_DRM:-/sys/class/drm}"/card*/device/mem_info_vram_total 2>/dev/null | awk '{printf "%d\n", $1 / 1048576}' || true
+  } | sort -n | tail -1)
+  [ -z "$mib" ] || awk -v m="$mib" 'BEGIN {printf "%d", m / 1024 + 0.5}'
+}
+
+# Reads the output of 'llama-server --list-devices'. When a real card sits next to an
+# integrated Intel chip, prints the card's name: otherwise llama.cpp spreads the model over
+# both and the slow chip sets the pace. The chip reports shared RAM, so size cannot decide.
+pick_vulkan_device() {
+  awk '/^ +Vulkan[0-9]+:/ {
+         n++
+         if ($0 ~ /Intel|llvmpipe/) next
+         name = $1; sub(":", "", name)
+         mem = 0; if (match($0, /\([0-9]+ MiB/)) mem = substr($0, RSTART + 1, RLENGTH - 5) + 0
+         if (pick == "" || mem > best) { best = mem; pick = name }
+       }
+       END { if (n > 1 && pick != "") print pick }'
 }
 
 install_llama() {
@@ -138,9 +172,13 @@ install_llama() {
 write_presets() {
   install -d "$CONF_DIR"
   if [ -e "$CONF_DIR/models.ini" ]; then echo "Keeping $CONF_DIR/models.ini."; return; fi
-  local ram vram quant size
+  local ram vram quant size device=''
   ram=$(awk '/MemTotal/ {printf "%d", $2 / 1048576 + 0.5}' /proc/meminfo)
-  vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1 | awk '{printf "%d", $1 / 1024 + 0.5}') || true
+  vram=$(gpu_vram_gb)
+  if [ "$BACKEND" = vulkan ]; then
+    device=$("$LLAMA_ROOT/current/llama-server" --list-devices 2>/dev/null | pick_vulkan_device) || true
+    [ -z "$device" ] || echo "Several graphics devices: models go on $device only."
+  fi
   if [ -z "$vram" ] || [ "$vram" = 0 ]; then
     if [ "$BACKEND" = cpu ]; then vram=0; else vram=${VRAM_GB:-8}; echo "Could not read the card's memory yet: assuming $vram GB (set VRAM_GB to change)."; fi
   fi
@@ -154,6 +192,7 @@ version = 1
 [*]
 dedup-cache-models = true
 parallel = 1
+${device:+device = $device}
 
 ; Qwen4-35B-A3B, settings from https://unsloth.ai/docs/models/qwen4
 ; The quant was chosen by install.sh for $ram GB of RAM and $vram GB of VRAM.
@@ -277,13 +316,18 @@ main() {
 
   say 'Done'
   if [ -n "$REBOOT_NEEDED" ]; then
-    echo 'The NVIDIA driver was installed: REBOOT NOW (sudo reboot). The service starts by itself afterwards.'
-    if secure_boot_on; then
+    echo 'The graphics driver was installed: REBOOT NOW (sudo reboot). The service starts by itself afterwards.'
+    if [ "$BACKEND" != cuda ]; then
+      echo "The card's memory could not be read before the reboot. After it, redo the model settings:"
+      echo "  sudo rm $CONF_DIR/models.ini && sudo ./install.sh"
+    elif secure_boot_on; then
       echo 'Secure Boot is on: the driver module must be enrolled first, or it will not load:'
       echo '  sudo mokutil --import /var/lib/dkms/mok.pub   (choose a password, reboot, confirm on the blue screen)'
     fi
-    echo "If 'nvidia-smi' still fails after the reboot, the card is newer than Debian's driver:"
-    echo '  sudo ./install.sh --nvidia-repo   (adds the NVIDIA package repository), then reboot again.'
+    if [ "$BACKEND" = cuda ]; then
+      echo "If 'nvidia-smi' still fails after the reboot, the card is newer than Debian's driver:"
+      echo '  sudo ./install.sh --nvidia-repo   (adds the NVIDIA package repository), then reboot again.'
+    fi
     echo 'Then:'
   fi
   cat <<EOF

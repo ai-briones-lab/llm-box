@@ -19,6 +19,20 @@ check '16 GB RAM without a card'                    'UD-IQ2_XXS 23.4' "$(pick_qw
 check 'too little memory falls back to the smallest' 'UD-IQ2_XXS 23.4' "$(pick_qwen4_quant 8 8)"
 check '64 GB RAM does not go above the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 64 8)"
 
+check '31 GB RAM + 16 GB card takes the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 31 16)"
+
+drm=$(mktemp -d); mkdir -p "$drm/card0/device" "$drm/card1/device"
+echo 17163091968 > "$drm/card1/device/mem_info_vram_total"
+check 'the memory of an AMD card is read from the kernel driver' 16 "$(PATH=/nonexistent:$PATH SYS_DRM=$drm gpu_vram_gb)"
+check 'no readable card gives nothing' '' "$(SYS_DRM=$drm/none gpu_vram_gb)"
+rm -rf "$drm"
+
+two='Available devices:
+  Vulkan0: Intel(R) UHD Graphics 630 (CML GT2) (31935 MiB, 31000 MiB free)
+  Vulkan1: AMD Radeon Pro WX 9100 (RADV VEGA10) (16368 MiB, 16100 MiB free)'
+check 'the card is preferred to the integrated chip' 'Vulkan1' "$(pick_vulkan_device <<<"$two")"
+check 'a single device needs no choice' '' "$(pick_vulkan_device <<<"$(sed 2d <<<"$two")")"
+
 if [ -n "${LLAMA_BIN:-}" ]; then
   work=$(mktemp -d)
   port=19931

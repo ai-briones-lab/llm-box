@@ -276,6 +276,13 @@ install_agent() {
   id agent >/dev/null 2>&1 || useradd --create-home --user-group --shell /bin/bash agent
   echo "export LLAMA_BASE_URL=http://127.0.0.1:$PORT" > /etc/profile.d/llm-box.sh
   install -m 755 "$HERE/bin/agent-shell" /usr/local/bin/agent-shell
+  # Without a default model Pi answers "No API key found for the selected model".
+  local settings=/home/agent/.pi/agent/settings.json
+  if [ ! -e $settings ]; then
+    install -d -o agent -g agent /home/agent/.pi /home/agent/.pi/agent
+    printf '{\n  "defaultProvider": "llama.cpp",\n  "defaultModel": "qwen4"\n}\n' > $settings
+    chown agent:agent $settings
+  fi
 }
 
 main() {
@@ -334,6 +341,7 @@ main() {
   model get qwen4      download and load Qwen 4 (large: see the size above)
   model status         service, card memory, disk
   agent-shell          a terminal as user 'agent' inside tmux; start the agent with: pi
+                       (the first time, type /model in Pi and press Enter on qwen4)
 From your own computer:  ssh -L $PORT:127.0.0.1:$PORT <this machine>  then open http://127.0.0.1:$PORT
 EOF
 }

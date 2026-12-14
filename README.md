@@ -50,7 +50,9 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 
 - Chat page: `ssh -L 9931:127.0.0.1:9931 <box>`, then open <http://127.0.0.1:9931>.
 - Agent: `ssh <box>`, then `agent-shell` (a tmux session as user `agent`) and `pi`.
-  In Pi, `/model` chooses the model and `/llama` downloads or loads one. Detach with
+  The first time, type `/model` in Pi and press Enter on `qwen4`: Pi learns the router's
+  models only once it runs, and says "No API key found" before that. Later, `/model`
+  chooses another model and `/llama` downloads or loads one. Detach with
   `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
 - Optional, untested: `sudo ./cloudroom.sh` adds
   [Cloudroom](https://github.com/davidondrej/cloudroom) core with Pi as its harness. Read

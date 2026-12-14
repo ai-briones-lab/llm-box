@@ -45,6 +45,9 @@ esac
 check 'OpenHands on another address asks for the key' yes "$r"
 check 'OpenHands never listens on every address' '' "$(oh_args 10.9.0.1 | grep -o '0\.0\.0\.0' || true)"
 
+check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
+check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
+
 if [ -n "${LLAMA_BIN:-}" ]; then
   work=$(mktemp -d)
   port=19931

@@ -1,0 +1,116 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# vpn — the WireGuard devices of this host.
+#   vpn add <name>      new device: keys, address, QR code to scan
+#   vpn show <name>     QR code of an existing device again
+#   vpn list            devices, addresses, last contact
+#   vpn remove <name>   forget a device
+# Run as root, in your own terminal: the QR code holds the device's private key.
+set -euo pipefail
+umask 077
+
+DIR=${VPN_DIR:-/etc/wireguard}
+IF=${VPN_IF:-wg0}
+CONF=$DIR/$IF.conf
+CLIENTS=$DIR/clients
+DEVICES=$CLIENTS/devices.txt
+
+die() { echo "vpn: $*" >&2; exit 1; }
+
+[ -n "${VPN_DIR:-}" ] || [ "$(id -u)" = 0 ] || die "run as root"
+[ -f "$CONF" ] || die "$CONF not found"
+mkdir -p "$CLIENTS"
+touch "$DEVICES"
+
+server_ip=$(sed -n 's/^Address *= *\([0-9.]*\).*/\1/p' "$CONF" | head -1)
+[ -n "$server_ip" ] || die "no Address in $CONF"
+net=${server_ip%.*}
+
+check_name() {
+  [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] ||
+    die "device name: lowercase letters, digits and '-' only (got '${1:-}')"
+}
+known() { grep -q "^$1 " "$DEVICES"; }
+live() { ip link show "$IF" >/dev/null 2>&1; }
+commit() {
+  # /etc is tracked by etckeeper, and apt refuses to run while it has uncommitted changes
+  [ "$DIR" = /etc/wireguard ] && command -v etckeeper >/dev/null || return 0
+  ! etckeeper unclean || etckeeper commit "wireguard: $1" >/dev/null
+}
+qr() {
+  qrencode -t ansiutf8 < "$CLIENTS/$1.conf"
+  echo "Device '$1': scan this code in the WireGuard app, or copy $CLIENTS/$1.conf"
+}
+
+cmd=${1:-}
+case $cmd in
+  add)
+    name=${2:-}; check_name "$name"
+    ! known "$name" || die "device '$name' exists already (vpn show $name)"
+    [ -s "$DIR/endpoint" ] ||
+      die "write the address devices must call into $DIR/endpoint first, e.g. 203.0.113.7:51820"
+    endpoint=$(head -1 "$DIR/endpoint")
+    n=
+    for i in $(seq 2 254); do
+      grep -q " $net\.$i " "$DEVICES" || { n=$i; break; }
+    done
+    [ -n "$n" ] || die "no free address left in $net.0/24"
+    addr=$net.$n
+    priv=$(wg genkey)
+    pub=$(printf '%s\n' "$priv" | wg pubkey)
+    printf '\n[Peer]\n# vpn: %s\nPublicKey = %s\nAllowedIPs = %s/32\n' "$name" "$pub" "$addr" >> "$CONF"
+    cat > "$CLIENTS/$name.conf" <<CLIENT
+[Interface]
+PrivateKey = $priv
+Address = $addr/32
+
+[Peer]
+PublicKey = $(cat "$DIR/server.pub")
+Endpoint = $endpoint
+AllowedIPs = $server_ip/32
+PersistentKeepalive = 25
+CLIENT
+    echo "$name $addr $pub" >> "$DEVICES"
+    # not `wg syncconf`: the conf file holds no private key, so it would clear the interface's
+    ! live || wg set "$IF" peer "$pub" allowed-ips "$addr/32"
+    commit "device $name added ($addr)"
+    qr "$name"
+    ;;
+  show)
+    name=${2:-}; check_name "$name"
+    known "$name" || die "no device '$name'"
+    qr "$name"
+    ;;
+  list)
+    while read -r name addr pub; do
+      seen=
+      if live; then
+        t=$(wg show "$IF" latest-handshakes | awk -v p="$pub" '$1==p {print $2}')
+        [ -z "$t" ] || [ "$t" = 0 ] || seen="last contact $(date -d "@$t" '+%Y-%m-%d %H:%M')"
+      fi
+      printf '%-20s %-12s %s\n' "$name" "$addr" "${seen:-never seen}"
+    done < "$DEVICES"
+    ;;
+  remove)
+    name=${2:-}; check_name "$name"
+    known "$name" || die "no device '$name'"
+    pub=$(awk -v n="$name" '$1==n {print $3}' "$DEVICES")
+    awk -v mark="# vpn: $name" '
+      $0=="[Peer]" { held=1; next }
+      held { held=0; if ($0==mark) { skip=2; next } print "[Peer]" }
+      skip>0 { skip--; next }
+      { print }' "$CONF" | cat -s > "$CONF.new"
+    chmod 600 "$CONF.new"
+    mv "$CONF.new" "$CONF"
+    grep -v "^$name " "$DEVICES" > "$DEVICES.new" || true
+    mv "$DEVICES.new" "$DEVICES"
+    rm -f "$CLIENTS/$name.conf"
+    ! live || wg set "$IF" peer "$pub" remove
+    commit "device $name removed"
+    echo "Device '$name' removed."
+    ;;
+  *)
+    sed -n '3,8s/^# \{0,1\}//p' "$0"
+    [ -z "$cmd" ] || exit 1
+    ;;
+esac

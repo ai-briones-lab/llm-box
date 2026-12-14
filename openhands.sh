@@ -5,7 +5,7 @@
 # page where an agent driven by the local model works on your projects inside a container.
 # Run install.sh first.
 #   sudo ./openhands.sh [--listen ADDRESS]... [--projects DIR]   install or update, then start
-#   sudo ./openhands.sh key                                      print the page's access key
+#   sudo ./openhands.sh key                                      the page's access key, also as a QR code
 #   sudo ./openhands.sh remove                                   stop and remove (projects stay)
 #
 # Run once on Debian 13 (2026-12-14): the page answers and the container reaches the model
@@ -88,7 +88,7 @@ remove() {
 }
 
 main() {
-  local cmd=install a cli
+  local cmd=install a cli key
   while [ $# -gt 0 ]; do
     case $1 in
       key|remove) cmd=$1 ;;
@@ -100,7 +100,13 @@ main() {
     shift
   done
   [ "$(id -u)" = 0 ] || fail 'run as root: sudo ./openhands.sh'
-  if [ $cmd = key ]; then docker exec "$NAME" cat "$KEY_FILE"; echo; exit 0; fi
+  if [ $cmd = key ]; then
+    key=$(docker exec "$NAME" cat "$KEY_FILE")
+    # Too long to type on a phone: scan it, then paste.
+    ! command -v qrencode >/dev/null || qrencode -t ansiutf8 <<<"$key"
+    echo "$key"
+    exit 0
+  fi
   if [ $cmd = remove ]; then remove; exit 0; fi
 
   for a in ${LISTEN[@]+"${LISTEN[@]}"}; do

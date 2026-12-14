@@ -4,7 +4,8 @@
 # Optional: add OpenHands Agent Canvas (https://github.com/OpenHands/OpenHands, MIT), a web
 # page where an agent driven by the local model works on your projects inside a container.
 # Run install.sh first.
-#   sudo ./openhands.sh [--listen ADDRESS]... [--projects DIR]   install or update, then start
+#   sudo ./openhands.sh [--listen ADDRESS]... [--preview] [--projects DIR]
+#                                                                install or update, then start
 #   sudo ./openhands.sh key                                      the page's access key, also as a QR code
 #   sudo ./openhands.sh remove                                   stop and remove (projects stay)
 #
@@ -13,6 +14,8 @@
 # What it adds: Debian's Docker, one container 'openhands' (web page on 127.0.0.1:8000, plus
 # every --listen ADDRESS), a Docker network 'llm-box' and a relay 'llm-box-door' that lets
 # that network, and nothing else, reach the model service. The container has Internet access.
+# --preview also publishes the ports 3000 to 3009 of the container on the same addresses, so
+# that your browser opens a page the agent serves (http://ADDRESS:3000). No key protects them.
 set -euo pipefail
 
 # 'latest' on 2026-12-14.
@@ -26,6 +29,8 @@ SUBNET=172.31.93.0/24
 GATEWAY=172.31.93.1
 PROJECTS=/srv/llm-box/projects
 KEY_FILE=/home/openhands/.openhands/agent-canvas/api-key.txt
+PREVIEW_PORTS=3000-3009
+PREVIEW=''
 LISTEN=()
 
 say() { printf '\n== %s\n' "$*"; }
@@ -42,6 +47,7 @@ run_args() {
     -v openhands-data:/home/openhands/.openhands -v "$PROJECTS:/projects"
   for a in 127.0.0.1 "$@"; do
     printf '%s\n' -p "$a:$WEB_PORT:$WEB_PORT"
+    [ -z "$PREVIEW" ] || printf '%s\n' -p "$a:$PREVIEW_PORTS:$PREVIEW_PORTS"
     is_loopback "$a" || lan=1
   done
   # Agent Canvas hands its key to every browser when this is set: only safe on loopback.
@@ -121,8 +127,9 @@ main() {
     case $1 in
       key|remove) cmd=$1 ;;
       --listen) LISTEN+=("${2:-}"); shift ;;
+      --preview) PREVIEW=1 ;;
       --projects) PROJECTS=${2:-}; shift ;;
-      -h|--help) sed -n '4,9p' "$0"; exit 0 ;;
+      -h|--help) sed -n '4,10p' "$0"; exit 0 ;;
       *) fail "unknown option $1" ;;
     esac
     shift
@@ -177,6 +184,9 @@ EOF
   for a in ${LISTEN[@]+"${LISTEN[@]}"}; do
     echo "      http://$a:$WEB_PORT/canvas   (not encrypted; asks for the key: sudo ./openhands.sh key)"
   done
+  cat <<EOF
+EOF
+  [ -z "$PREVIEW" ] || echo "A page the agent serves on a port $PREVIEW_PORTS: http://ADDRESS:PORT (same addresses, no key)."
   cat <<EOF
 The models of the local service are preset (Settings > LLM): qwen4 unless you chose another.
 Run this script again after adding a model to the service.

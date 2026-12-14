@@ -43,6 +43,11 @@ case $(oh_args 10.9.0.1) in
   *'-p 127.0.0.1:8000:8000 -p 10.9.0.1:8000:8000 ghcr.io/'*) r=yes ;; *) r=no ;;
 esac
 check 'OpenHands on another address asks for the key' yes "$r"
+case $( (. ./openhands.sh; PREVIEW=1; run_args 10.9.0.1 | tr '\n' ' ') ) in
+  *'-p 127.0.0.1:3000-3009:3000-3009 '*'-p 10.9.0.1:3000-3009:3000-3009 '*) r=yes ;; *) r=no ;;
+esac
+check 'OpenHands with --preview publishes the agent pages on the same addresses' yes "$r"
+check 'OpenHands publishes no agent page unless asked' '' "$(oh_args 10.9.0.1 | grep -o 3000 || true)"
 check 'OpenHands never listens on every address' '' "$(oh_args 10.9.0.1 | grep -o '0\.0\.0\.0' || true)"
 check 'OpenHands gets a model of the local service through the relay' 'openai/qwen4 http://host.docker.internal:9931/v1 local' "$( (. ./openhands.sh; profile_json qwen4) | jq -r '.llm | "\(.model) \(.base_url) \(.api_key)"')"
 

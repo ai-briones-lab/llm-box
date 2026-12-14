@@ -62,7 +62,9 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   <http://127.0.0.1:8000/canvas>; the script prints the three model settings to enter the
   first time. `--listen ADDRESS` also serves the page on one more address of the box (a
   VPN address, for example): there it asks for the key shown by `sudo ./openhands.sh key`,
-  and it is not encrypted. `sudo ./openhands.sh remove` takes it away.
+  and it is not encrypted. `--preview` also publishes the ports 3000 to 3009 on the same
+  addresses, without a key, to open a page the agent serves (untested).
+  `sudo ./openhands.sh remove` takes it away.
 - Without SSH, optional, untested: `sudo ./wireguard.sh` makes the box a
   [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `sudo vpn add
   <name>` creates a device and shows the QR code for the WireGuard app. A device reaches

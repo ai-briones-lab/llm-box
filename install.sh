@@ -196,13 +196,14 @@ ${device:+device = $device}
 
 ; Qwen4-35B-A3B, settings from https://unsloth.ai/docs/models/qwen4
 ; The quant was chosen by install.sh for $ram GB of RAM and $vram GB of VRAM.
-; llama.cpp decides by itself how much goes on the card (--fit). To tune by hand:
-; n-cpu-moe = N (expert weights of the first N layers stay in RAM), moe-cache-mib = N.
+; llama.cpp decides by itself how much goes on the card (--fit). Do not add an "ot" (override
+; tensor) line: it switches that off, and the whole model then overflows the card (measured on a
+; 16 GB Radeon: 8 tokens/s instead of 20). To tune by hand: n-cpu-moe = N (expert weights of the
+; first N layers stay in RAM).
 [qwen4]
 hf-repo = unsloth/Qwen4-35B-A3B-GGUF:$quant
 load-mode = mmap
 lazy-mode = on
-ot = per_layer_token_embd=CPU
 ; no image input: the projector would take 0.9 GB of the card
 no-mmproj = true
 c = 32768

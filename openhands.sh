@@ -79,6 +79,9 @@ preset_models() {
     jq -e --arg m "$m" 'any(.profiles[]; .name == $m)' <<<"$profiles" >/dev/null ||
       api POST "/api/profiles/$m" "$(profile_json "$m")" >/dev/null
   done
+  # By default the history is only summarised after 240 events: far too late for 32768 tokens.
+  [ "$(api GET /api/settings | jq -r '.agent_settings.condenser.max_tokens // empty')" ] ||
+    api PATCH /api/settings '{"agent_settings_diff":{"condenser":{"max_tokens":22000}}}' >/dev/null || true
   [ "$(jq -r '.active_profile // empty' <<<"$profiles")" ] || api POST /api/profiles/qwen4/activate >/dev/null ||
     echo "No model 'qwen4' in the local service: choose one in the page (Settings > LLM)."
 }

@@ -114,7 +114,7 @@ main() {
   command -v docker >/dev/null || {
     apt-get update -qq
     # Debian 13 ships the 'docker' command apart from the daemon, Debian 12 inside docker.io.
-    cli=''; apt-cache policy docker-cli | grep -q 'Candidate: [0-9]' && cli=docker-cli
+    cli=$(apt-cache policy docker-cli); [[ $cli == *'Candidate: '[0-9]* ]] && cli=docker-cli || cli=''
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker.io $cli
   }
   docker network inspect "$NET" >/dev/null 2>&1 || docker network create --subnet "$SUBNET" --gateway "$GATEWAY" "$NET" >/dev/null

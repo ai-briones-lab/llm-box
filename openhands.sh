@@ -8,7 +8,8 @@
 #   sudo ./openhands.sh key                                      print the page's access key
 #   sudo ./openhands.sh remove                                   stop and remove (projects stay)
 #
-# NOT TESTED on a real machine yet.
+# Run once on Debian 13 (2026-12-14): the page answers and the container reaches the model
+# service. --listen, a working agent session and 'remove' are NOT TESTED yet.
 # What it adds: Debian's Docker, one container 'openhands' (web page on 127.0.0.1:8000, plus
 # every --listen ADDRESS), a Docker network 'llm-box' and a relay 'llm-box-door' that lets
 # that network, and nothing else, reach the model service. The container has Internet access.

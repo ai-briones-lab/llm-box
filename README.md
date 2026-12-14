@@ -54,7 +54,7 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   models only once it runs, and says "No API key found" before that. Later, `/model`
   chooses another model and `/llama` downloads or loads one. Detach with
   `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
-- Agent in a web page, optional, untested: `sudo ./openhands.sh` adds
+- Agent in a web page, optional (installs and starts on Debian 13; little tested beyond that): `sudo ./openhands.sh` adds
   [OpenHands](https://github.com/OpenHands/OpenHands) Agent Canvas (MIT) in a Docker
   container. The agent works on the folders of `/srv/llm-box/projects` with the local
   model; the container has Internet access and reaches the model service through a relay

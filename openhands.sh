@@ -9,7 +9,7 @@
 #   sudo ./openhands.sh remove                                   stop and remove (projects stay)
 #
 # Run once on Debian 13 (2026-12-14): the page answers and the container reaches the model
-# service. --listen, a working agent session and 'remove' are NOT TESTED yet.
+# service, its models are preset. A working agent session and 'remove' are NOT TESTED yet.
 # What it adds: Debian's Docker, one container 'openhands' (web page on 127.0.0.1:8000, plus
 # every --listen ADDRESS), a Docker network 'llm-box' and a relay 'llm-box-door' that lets
 # that network, and nothing else, reach the model service. The container has Internet access.
@@ -47,6 +47,34 @@ run_args() {
   # Agent Canvas hands its key to every browser when this is set: only safe on loopback.
   [ -n "$lan" ] || printf '%s\n' -e AGENT_CANVAS_ALLOW_LAN_SESSION_KEY=true
   printf '%s\n' "$IMAGE:$OPENHANDS_TAG"
+}
+
+# api METHOD PATH [JSON]: call Agent Canvas from inside its container, where its key stays.
+api() {
+  docker exec -e M="$1" -e P="$2" -e D="${3:-}" "$NAME" sh -c '
+    set -- -sf -m 120 -X "$M" -H "X-Session-API-Key: $(cat '"$KEY_FILE"')"
+    [ -z "$D" ] || set -- "$@" -H "Content-Type: application/json" -d "$D"
+    curl "$@" "http://127.0.0.1:18000$P"'
+}
+
+# profile_json MODEL -> the settings of one model of the local service. The input limit
+# keeps a conversation inside the 32768 tokens of context that install.sh gives a model.
+profile_json() {
+  jq -cn --arg m "openai/$1" --arg u "http://host.docker.internal:$LLAMA_PORT/v1" \
+    '{llm: {model: $m, base_url: $u, api_key: "local", max_input_tokens: 28000, max_output_tokens: 4096}}'
+}
+
+# One profile per model of the local service; 'qwen4' is used unless one was chosen already.
+preset_models() {
+  local profiles m i
+  for i in $(seq 30); do profiles=$(api GET /api/profiles) && break; sleep 2; done
+  [ -n "${profiles:-}" ] || { echo 'Agent Canvas does not answer yet: run this script again to preset the models.'; return 0; }
+  for m in $(curl -sf -m 10 "http://127.0.0.1:$LLAMA_PORT/v1/models" | jq -r '.data[].id' | grep -E '^[A-Za-z0-9._-]+$'); do
+    jq -e --arg m "$m" 'any(.profiles[]; .name == $m)' <<<"$profiles" >/dev/null ||
+      api POST "/api/profiles/$m" "$(profile_json "$m")" >/dev/null
+  done
+  [ "$(jq -r '.active_profile // empty' <<<"$profiles")" ] || api POST /api/profiles/qwen4/activate >/dev/null ||
+    echo "No model 'qwen4' in the local service: choose one in the page (Settings > LLM)."
 }
 
 install_door() {
@@ -138,6 +166,8 @@ main() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   mapfile -t args < <(run_args ${LISTEN[@]+"${LISTEN[@]}"})
   docker run "${args[@]}" >/dev/null
+  say 'Models'
+  preset_models
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: openhands' >/dev/null || true
 
   say 'Done'
@@ -148,10 +178,8 @@ EOF
     echo "      http://$a:$WEB_PORT/canvas   (not encrypted; asks for the key: sudo ./openhands.sh key)"
   done
   cat <<EOF
-The first time, in Settings > LLM > Advanced:
-  Model     openai/qwen4          (any name shown by 'model list', after 'openai/')
-  Base URL  http://host.docker.internal:$LLAMA_PORT/v1
-  API key   local                 (any word: the model service asks for none)
+The models of the local service are preset (Settings > LLM): qwen4 unless you chose another.
+Run this script again after adding a model to the service.
 Projects are the folders of $PROJECTS: choose one with "Open Workspace".
 Logs: docker logs $NAME
 EOF

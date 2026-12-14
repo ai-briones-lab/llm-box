@@ -44,6 +44,7 @@ case $(oh_args 10.9.0.1) in
 esac
 check 'OpenHands on another address asks for the key' yes "$r"
 check 'OpenHands never listens on every address' '' "$(oh_args 10.9.0.1 | grep -o '0\.0\.0\.0' || true)"
+check 'OpenHands gets a model of the local service through the relay' 'openai/qwen4 http://host.docker.internal:9931/v1 local' "$( (. ./openhands.sh; profile_json qwen4) | jq -r '.llm | "\(.model) \(.base_url) \(.api_key)"')"
 
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"

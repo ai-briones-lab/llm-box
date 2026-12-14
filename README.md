@@ -5,7 +5,7 @@ serves open-weight models locally and lets a coding agent work on it while you a
 
 ```sh
 sudo apt install git          # as root if sudo is not there yet
-git clone https://github.com/<owner>/llm-box && cd llm-box
+git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
 sudo ./install.sh             # reboot if it says so (NVIDIA driver)
 model get qwen4               # downloads 23 to 36 GB, then loads it
 ```

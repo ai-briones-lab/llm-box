@@ -87,7 +87,7 @@ remove() {
 }
 
 main() {
-  local cmd=install a
+  local cmd=install a cli
   while [ $# -gt 0 ]; do
     case $1 in
       key|remove) cmd=$1 ;;
@@ -113,7 +113,9 @@ main() {
   say 'Docker'
   command -v docker >/dev/null || {
     apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker.io
+    # Debian 13 ships the 'docker' command apart from the daemon, Debian 12 inside docker.io.
+    cli=''; apt-cache policy docker-cli | grep -q 'Candidate: [0-9]' && cli=docker-cli
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker.io $cli
   }
   docker network inspect "$NET" >/dev/null 2>&1 || docker network create --subnet "$SUBNET" --gateway "$GATEWAY" "$NET" >/dev/null
   say 'Door to the model service'

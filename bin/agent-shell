@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Open (or come back to) the tmux session of user 'agent'. Detach with Ctrl-b d: it keeps running.
+if [ "$(id -un)" = agent ]; then exec tmux new-session -A -s agent; fi
+if [ "$(id -u)" = 0 ]; then exec runuser -l agent -c 'tmux new-session -A -s agent'; fi
+exec sudo -iu agent tmux new-session -A -s agent

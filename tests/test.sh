@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# tests/test.sh            the quant choice (no network, no root)
+# LLAMA_BIN=/path/to/llama tests/test.sh
+#                          also drives bin/model against a real router with a 0.5 GB model
+set -euo pipefail
+cd "$(dirname "$0")/.."
+. ./install.sh
+
+failed=0
+check() { # check DESCRIPTION EXPECTED ACTUAL
+  if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected '$2', got '$3'"; failed=1; fi
+}
+
+check '32 GB RAM + 8 GB card takes the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 32 8)"
+check '24 GB RAM + 8 GB card still takes it'        'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 24 8)"
+check '16 GB RAM + 8 GB card takes the 3-bit quant' 'UD-IQ3_XXS 28.7' "$(pick_qwen4_quant 16 8)"
+check '16 GB RAM without a card'                    'UD-IQ2_XXS 23.4' "$(pick_qwen4_quant 16 0)"
+check 'too little memory falls back to the smallest' 'UD-IQ2_XXS 23.4' "$(pick_qwen4_quant 8 8)"
+check '64 GB RAM does not go above the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 64 8)"
+
+if [ -n "${LLAMA_BIN:-}" ]; then
+  work=$(mktemp -d)
+  port=19931
+  trap 'kill $router 2>/dev/null; rm -rf "$work"' EXIT
+  cat > "$work/models.ini" <<'EOF'
+version = 1
+[*]
+dedup-cache-models = true
+[tiny]
+hf-repo = ggml-org/Qwen3.5-0.8B-GGUF:Q4_0
+no-mmproj = true
+c = 4096
+[broken]
+model = /nonexistent.gguf
+EOF
+  HF_HOME=$work/hf "$LLAMA_BIN" serve --models-preset "$work/models.ini" --models-max 1 \
+    --host 127.0.0.1 --port $port > "$work/router.log" 2>&1 &
+  router=$!
+  export LLAMA_BASE_URL=http://127.0.0.1:$port LLM_BOX_INI=$work/models.ini
+  for _ in $(seq 20); do curl -fs "$LLAMA_BASE_URL/health" >/dev/null && break; sleep 0.5; done
+
+  check 'list shows the preset as unloaded' 'unloaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
+  bin/model get tiny
+  check 'get downloads and loads a preset' 'loaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
+  check 'ask returns an answer' 1 "$(bin/model ask tiny 'Reply with the word yes.' | grep -c 'tokens/s')"
+  bin/model unload tiny
+  check 'unload frees it' 'unloaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
+  if bin/model load broken; then check 'a model that cannot load is reported' fail ok; else check 'a model that cannot load is reported' ok ok; fi
+  repo=ggml-org/embeddinggemma-300M-GGUF
+  bin/model get "$repo"
+  check 'get downloads a Hugging Face repository' 1 "$(bin/model list | grep -c "$repo")"
+  bin/model rm "$repo:Q8_0"
+  check 'rm deletes it' 0 "$(bin/model list | grep -c "$repo" || true)"
+fi
+exit $failed

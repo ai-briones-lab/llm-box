@@ -1,0 +1,63 @@
+# llm-box
+
+Turns a fresh Debian 12/13 machine (x86_64) with a small graphics card into a box that
+serves open-weight models locally and lets a coding agent work on it while you are away.
+
+```sh
+sudo apt install git          # as root if sudo is not there yet
+git clone https://github.com/<owner>/llm-box && cd llm-box
+sudo ./install.sh             # reboot if it says so (NVIDIA driver)
+model get qwen4               # downloads 23 to 36 GB, then loads it
+```
+
+## What `install.sh` does
+
+1. Finds the graphics card. NVIDIA: installs Debian's driver (non-free, headless) and the
+   CUDA build of llama.cpp. AMD/Intel: Mesa Vulkan and the Vulkan build. None: CPU build.
+2. Installs the newest [llama.cpp](https://github.com/ggml-org/llama.cpp) release build
+   (checksum verified) in `/opt/llama.cpp`, command `llama`.
+3. Creates the service `llama` (user `llm`, no login): the llama.cpp *router* on
+   `127.0.0.1:9931`. It loads one model at a time, on demand. Models are stored in
+   `/srv/llm/huggingface`.
+4. Writes `/etc/llm-box/models.ini` with a `qwen4` entry: the Qwen4-35B-A3B quant that fits
+   your RAM and card (4-bit from 24 GB of RAM with an 8 GB card, 3-bit with 16 GB).
+5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
+   and a user `agent` without sudo to run it.
+
+Nothing listens on the network: every service is on `127.0.0.1`. Running it again updates
+llama.cpp and keeps your settings and models.
+
+Options: `--nvidia-repo` (driver from NVIDIA's repository, for cards newer than Debian's
+driver, e.g. RTX 50), `--backend cuda|vulkan|cpu`, `--no-agent`. `LLAMA_TAG=b13171` pins a
+llama.cpp build.
+
+## Models
+
+```sh
+model list
+model get ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M   # any GGUF repository on Hugging Face
+model load qwen4          # switch model
+model ask qwen4 "Bonjour ?"
+model rm ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M
+model status
+```
+
+Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models.ini`, then
+`model reload`.
+
+## Working from a distance
+
+- Chat page: `ssh -L 9931:127.0.0.1:9931 <box>`, then open <http://127.0.0.1:9931>.
+- Agent: `ssh <box>`, then `agent-shell` (a tmux session as user `agent`) and `pi`.
+  In Pi, `/model` chooses the model and `/llama` downloads or loads one. Detach with
+  `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
+- Optional, untested: `sudo ./cloudroom.sh` adds
+  [Cloudroom](https://github.com/davidondrej/cloudroom) core with Pi as its harness. Read
+  the header of the script first.
+
+## Tests
+
+`tests/test.sh` checks the quant choice. With `LLAMA_BIN=/path/to/llama` it also drives
+`bin/model` against a real router with a 0.5 GB model.
+
+Licence: GPL v3 or later.

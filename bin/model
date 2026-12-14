@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# model: download, load and remove models of the local llama.cpp router.
+set -euo pipefail
+
+URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
+INI=${LLM_BOX_INI:-/etc/llm-box/models.ini}
+
+usage() {
+  cat <<'EOF'
+model list                     models the router knows, and their state
+model get NAME                 download a model, then load it
+                               NAME = a section of models.ini (qwen4) or a Hugging Face
+                               repository: owner/repo[:quant], e.g. ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M
+model load NAME                load a model (the one loaded before is unloaded)
+model unload NAME              free the memory
+model rm owner/repo[:quant]    delete a downloaded model
+model reload                   read models.ini again
+model status                   service, card memory, disk
+model ask NAME "question"      one question, to check that it answers
+EOF
+}
+
+fail() { echo "model: $*" >&2; exit 1; }
+api() { curl -fsS --max-time "${TIMEOUT:-30}" "$@"; }
+post() { api -H 'Content-Type: application/json' -d "$2" "$URL$1"; }
+body() { jq -cn --arg m "$1" '{model: $m}'; }
+state() { api "$URL/models" | jq -r --arg m "$1" '.data[] | select(.id == $m) | .status.value'; }
+up() { api "$URL/health" >/dev/null 2>&1 || fail "the router does not answer on $URL (systemctl status llama)"; }
+
+# Follow the router's events for one model until it is loaded, downloaded, or has failed.
+follow() {
+  local name=$1 until=$2 kind value last='' loading=''
+  while read -r kind value; do
+    case $kind in
+      progress) printf '\r  downloading %s GB   ' "$value" ;;
+      downloaded) printf '\n  downloaded\n'; [ "$until" = downloaded ] && return 0 ;;
+      download_failed) printf '\n'; fail "download failed: $value" ;;
+      status)
+        [ "$value" = "$last" ] || { printf '\n  %s' "$value"; last=$value; }
+        case $value in
+          loaded) printf '\n'; return 0 ;;
+          loading) loading=1 ;;
+          failed) printf '\n'; fail "$name did not load (journalctl -u llama -n 50)" ;;
+          unloaded) [ -z "$loading" ] || { printf '\n'; fail "$name did not load (journalctl -u llama -n 50)"; } ;;
+        esac ;;
+    esac
+  done < <(curl -fsSN --max-time 86400 "$URL/models/sse" 2>/dev/null | sed -un 's/^data: //p' | jq --unbuffered -r --arg m "$name" '
+    def gb: . / 1e8 | round / 10;
+    select(.model == $m) |
+    if .event == "download_progress" then
+      [(.data.progress // .data)[] | objects] | "progress \(map(.done) | add | gb) / \(map(.total) | add | gb)"
+    elif .event == "download_finished" then "downloaded"
+    elif .event == "download_failed" then "download_failed \(.data)"
+    elif .event == "model_status" or .event == "status_change" then "status \(.data.status)"
+    else empty end')
+}
+
+load() {
+  [ "$(state "$1")" = loaded ] && { echo "$1 is loaded."; return; }
+  # A model of models.ini is downloaded by its first load.
+  follow "$1" loaded &
+  local pid=$!
+  sleep 0.5
+  post '/models/load' "$(body "$1")" >/dev/null || { kill $pid 2>/dev/null; fail "the router refused to load $1"; }
+  wait $pid
+}
+
+cmd=${1:-help}; name=${2:-}
+case $cmd in
+  list)
+    up; api "$URL/models" | jq -r '.data[] | "\(.status.value)\t\(.id)"' | sort -k2 | column -t -s $'\t' ;;
+  get)
+    [ -n "$name" ] || fail 'which model? (model help)'
+    up
+    if [ -z "$(state "$name")" ]; then
+      [[ $name == */* ]] || fail "$name is neither a section of $INI nor an owner/repo name"
+      follow "$name" downloaded &
+      pid=$!
+      sleep 0.5
+      post '/models' "$(body "$name")" >/dev/null || { kill $pid 2>/dev/null; fail "the router refused to download $name"; }
+      wait $pid
+      # The router names a download owner/repo:QUANT.
+      name=$(api "$URL/models?reload=1" | jq -r --arg m "$name" '[.data[].id | select(. == $m or startswith($m + ":"))][0] // empty')
+      [ -n "$name" ] || fail 'the download is not in the list (model list)'
+    fi
+    load "$name" ;;
+  load) [ -n "$name" ] || fail 'which model?'; up; load "$name" ;;
+  unload)
+    [ -n "$name" ] || fail 'which model?'; up
+    post '/models/unload' "$(body "$name")" >/dev/null
+    for _ in $(seq 60); do [ "$(state "$name")" = unloaded ] && break; sleep 0.5; done
+    echo "$name: $(state "$name")" ;;
+  rm)
+    [ -n "$name" ] || fail 'which model?'; up
+    api -X DELETE -G --data-urlencode "model=$name" "$URL/models" >/dev/null ||
+      fail "could not delete $name (a model of models.ini is removed by deleting its section; its files are under the service's Hugging Face cache)"
+    echo "$name deleted." ;;
+  reload) up; api "$URL/models?reload=1" >/dev/null; echo 'models.ini read again.' ;;
+  status)
+    systemctl is-active llama.service 2>/dev/null | sed 's/^/service: /' || true
+    api "$URL/models" 2>/dev/null | jq -r '.data[] | select(.status.value != "unloaded") | "\(.status.value): \(.id)"' || echo "the router does not answer on $URL"
+    nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/card: /' || true
+    free -g | awk '/^Mem/ {print "RAM: " $3 " GB used of " $2 " GB"}'
+    df -h --output=avail,target /srv 2>/dev/null | awk 'NR == 2 {print "disk: " $1 " free on " $2}' ;;
+  ask)
+    [ -n "${3:-}" ] || fail 'usage: model ask NAME "question"'; up
+    TIMEOUT=1800 post '/v1/chat/completions' "$(jq -cn --arg m "$name" --arg q "$3" '{model: $m, messages: [{role: "user", content: $q}]}')" |
+      jq -r '"\(.choices[0].message.content)\n(\(.timings.predicted_per_second | round) tokens/s)"' ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac

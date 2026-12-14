@@ -122,14 +122,15 @@ main() {
   install_door
 
   say "OpenHands Agent Canvas $OPENHANDS_TAG"
-  local new_projects=''
-  [ -d "$PROJECTS" ] || { install -d "$PROJECTS"; new_projects=1; }
   docker pull "$IMAGE:$OPENHANDS_TAG"
+  # The agent writes in /projects as the image's own user, and refuses to start otherwise.
+  if [ ! -d "$PROJECTS" ]; then
+    install -d "$PROJECTS"
+    chown "$(docker run --rm --entrypoint id "$IMAGE:$OPENHANDS_TAG" -u)" "$PROJECTS"
+  fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   mapfile -t args < <(run_args ${LISTEN[@]+"${LISTEN[@]}"})
   docker run "${args[@]}" >/dev/null
-  # The agent writes in /projects as the image's own user.
-  [ -z "$new_projects" ] || chown "$(docker exec "$NAME" id -u):$(docker exec "$NAME" id -g)" "$PROJECTS"
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: openhands' >/dev/null || true
 
   say 'Done'

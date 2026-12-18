@@ -101,8 +101,9 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 - Without SSH, optional: `sudo ./wireguard.sh` makes the box a
   [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `sudo vpn add
   <name>` creates a device and shows the QR code for the WireGuard app. A device reaches
-  the box only, not the rest of your network. Then `sudo ./openhands.sh --listen 10.9.0.1`
-  and open <http://10.9.0.1:8000/canvas>.
+  the box only, not the rest of your network. It works at home; from outside, forward udp
+  51820 on your router and run `sudo ./wireguard.sh --endpoint YOUR_PUBLIC_ADDRESS:51820`.
+  Then `sudo ./web.sh --listen 10.9.0.1` and open <http://10.9.0.1:9932> with the VPN on.
 - Optional, untested: `sudo ./cloudroom.sh` adds
   [Cloudroom](https://github.com/davidondrej/cloudroom) core with Pi as its harness. Read
   the header of the script first.

@@ -333,7 +333,11 @@ EOF
   model status         service, card memory, disk
   agent-shell          a terminal as user 'agent' inside tmux; start the agent with: pi
                        (the first time, type /model in Pi and press Enter on $first)
+  sudo ./report.sh     the state of the box and what to fix; --speed also measures the model
 From your own computer:  ssh -L $PORT:127.0.0.1:$PORT <this machine>  then open http://127.0.0.1:$PORT
+Optional (README, "Working from a distance"):
+  sudo ./wireguard.sh  a VPN for your phone and laptop
+  sudo ./web.sh        the agent in a web page, one container per project
 EOF
 }
 

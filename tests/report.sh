@@ -64,7 +64,7 @@ ok 'and no driver problem is listed' '! grep -q -- "--nvidia-repo\|mokutil" <<<"
 if [ -n "${MODEL_LOADED:-}" ]; then
   out=$("$R" --speed 2>&1)
   ok 'the loaded model is named' "grep -q 'models .*$MODEL_LOADED (loaded)' <<<\"\$out\""
-  ok '--speed measures it' "grep -q 'speed *$MODEL_LOADED: writes [0-9]* tokens/s, reads [0-9]* tokens/s' <<<\"\$out\""
+  ok '--speed measures it' "grep -q 'speed *$MODEL_LOADED: writes [0-9]* tokens/s' <<<\"\$out\""
   ok '--speed checks the cache between messages' "grep -q 'cache *next message: [0-9]* tokens taken from memory' <<<\"\$out\""
   echo "$out" | grep -E '^(speed|cache) |reads the whole'
 elif command -v node >/dev/null; then
@@ -81,7 +81,7 @@ elif command -v node >/dev/null; then
           if (q.url !== "/v1/chat/completions") { r.statusCode = 404; return r.end("{}"); }
           const req = JSON.parse(body), last = req.messages[req.messages.length - 1];
           if (!req.tools) return r.end(JSON.stringify({timings: {predicted_per_second: 41.7, prompt_per_second: 812.2}}));
-          if (last.role === "tool") return r.end(JSON.stringify({choices: [{message: {content: "120 files.", reasoning_content: "Count them."}}], timings: {prompt_n: 900, cache_n: 0}}));
+          if (last.role === "tool") return r.end(JSON.stringify({choices: [{message: {content: "120 files.", reasoning_content: "Count them."}}], timings: {prompt_n: 900, cache_n: 0, prompt_per_second: 512.4}}));
           const answer = req.messages[req.messages.length - 2];
           r.end(JSON.stringify({choices: [{message: {content: "120"}}],
             timings: answer.reasoning_content === "Count them." ? {prompt_n: 920 - cached, cache_n: cached} : {prompt_n: 0, cache_n: -1}}));
@@ -95,7 +95,7 @@ elif command -v node >/dev/null; then
   }
   fake_router 899
   ok 'the loaded model is named' 'grep -q "models *fake (loaded), other (unloaded)" <<<"$out"'
-  ok '--speed reports the router'\''s timings' 'grep -q "speed *fake: writes 42 tokens/s, reads 812 tokens/s" <<<"$out"'
+  ok '--speed reports the router'\''s timings' 'grep -q "speed *fake: writes 42 tokens/s$" <<<"$out" && grep -q "read *512 tokens/s (on a text of 900 tokens)" <<<"$out"'
   ok 'a loaded model is not listed as a problem' '! grep -q "no model loaded" <<<"$out"'
   ok 'the answer goes back with its reasoning, and the cache is reported' 'grep -q "cache *next message: 899 tokens taken from memory, 21 read" <<<"$out"'
   ok 'a cache that holds is not a problem' '! grep -q "reads the whole conversation" <<<"$out"'

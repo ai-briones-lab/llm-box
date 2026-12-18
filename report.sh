@@ -4,8 +4,8 @@
 # report.sh: a short state of the box, to send to whoever helps you (fits one screen, so a
 # photo of it works too). It prints no key, password or token.
 #   sudo ./report.sh            state, and what to do about each problem found
-#   sudo ./report.sh --speed    also measures the loaded model (200 tokens, about a minute) and
-#                               checks it keeps the conversation in memory between messages
+#   sudo ./report.sh --speed    also measures the loaded model (writes 200 tokens, reads 1000; about a
+#                               minute) and checks it keeps the conversation in memory between messages
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -133,7 +133,7 @@ speed_part() {
   r=$(TIMEOUT=600 api -H 'Content-Type: application/json' -d "$(jq -cn --arg m "$LOADED" \
         '{model: $m, max_tokens: 200, messages: [{role: "user", content: "Écris un paragraphe sur les ordinateurs."}]}')" \
         "$URL/v1/chat/completions") || { line speed 'the request failed'; return; }
-  line speed "$LOADED: $(jq -r '"writes \(.timings.predicted_per_second | round) tokens/s, reads \(.timings.prompt_per_second | round) tokens/s"' <<<"$r")"
+  line speed "$LOADED: writes $(jq -r '.timings.predicted_per_second | round' <<<"$r") tokens/s"
   nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/          card memory: /'
 }
 
@@ -144,8 +144,8 @@ speed_part() {
 cache_part() {
   local tools msgs r1 r2 n1 reused again
   tools='[{"type":"function","function":{"name":"bash","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]'
-  msgs=$(jq -cn --arg files "$(seq -f 'file_%g.txt' 120)" '[
-    {role: "system", content: "You are a coding agent. Answer briefly."},
+  msgs=$(jq -cn --arg run "$(date +%s%N)" --arg files "$(seq -f 'file_%g.txt' 120)" '[
+    {role: "system", content: "Run \($run). You are a coding agent. Answer briefly."},
     {role: "user", content: "List the files here."},
     {role: "assistant", content: "", tool_calls: [{id: "c1", type: "function",
       function: {name: "bash", arguments: "{\"command\":\"ls\"}"}}]},
@@ -159,6 +159,9 @@ cache_part() {
             + (if .reasoning_content then {reasoning_content} else {} end)' <<<"$r1")" \
             '. + [$m, {role: "user", content: "How many files are there?"}]' <<<"$msgs")
   r2=$(ask_tools "$msgs" 1) || { line cache 'the request failed'; return; }
+  # The first request reads about a thousand tokens: a fair measure of reading, which an agent
+  # does a lot (its instructions, files, command output). A short question says little.
+  line read "$(jq -r '"\(.timings.prompt_per_second | round) tokens/s (on a text of \(.timings.prompt_n) tokens)"' <<<"$r1")"
   n1=$(jq '.timings.prompt_n + (.timings.cache_n // 0)' <<<"$r1")
   reused=$(jq '.timings.cache_n // 0' <<<"$r2"); again=$(jq '.timings.prompt_n' <<<"$r2")
   line cache "next message: $reused tokens taken from memory, $again read"

@@ -3,6 +3,8 @@
 # llm-box: what is done on this box, what comes next, and how to use it.
 #   llm-box                    the steps, each one done or to do, with the command to type
 #   llm-box report [--speed]   the state of the box, to send to whoever helps you
+#   llm-box web [--listen ADDRESS]   install or start the agent's web page, and say how to open it
+#   llm-box vpn [--endpoint HOST:PORT]   install the VPN, and say how to add a device
 #   llm-box key                the key of the agent's web page
 set -uo pipefail
 
@@ -98,55 +100,58 @@ agent_step() {
 }
 
 vpn_step() {
-  if [ -n "$(ip -brief address show wg0 2>/dev/null)" ]; then
-    VPN_ON=1
+  if vpn_on; then
     step 'VPN for your phone or laptop (WireGuard)' "done, this box is $VPN_ADDRESS in the tunnel" \
       'sudo vpn add NAME   a new device: scan the QR code in the WireGuard app' \
       'sudo vpn list       the devices'
   else
     step 'VPN for your phone or laptop (WireGuard)' 'optional' \
-      "sudo $(script wireguard.sh)" \
-      'It works at home. From outside: forward udp 51820 on your router, and add' \
-      '--endpoint YOUR_PUBLIC_ADDRESS:51820 to that command.'
+      'llm-box vpn         installs it, then says how to add your phone' \
+      'It works at home. From outside: forward udp 51820 on your router, then' \
+      'llm-box vpn --endpoint YOUR_PUBLIC_ADDRESS:51820'
   fi
 }
 
 web_step() {
-  local on a
   if [ -e "$WEB_UNIT" ]; then
-    on=$(grep -o -- '--listen [0-9.]*' "$WEB_UNIT" | awk '{print $2}' | grep -v '^127\.' | paste -sd' ' -)
-    local lines=()
-    for a in $on; do lines+=("http://$a:9932   (with the VPN on)"); done
-    lines+=('or from your computer through SSH (below)' 'llm-box key         the key the page asks for')
-    [ -z "${VPN_ON:-}" ] || [[ " $on " == *" $VPN_ADDRESS "* ]] ||
-      lines+=("To open it through the VPN: sudo $(script web.sh) --listen $VPN_ADDRESS")
-    step 'Agent in a web page' 'done' "${lines[@]}"
+    if vpn_on && ! web_on_vpn; then
+      step 'Agent in a web page' 'done' 'llm-box web         also serves it on the VPN, then says how to open it'
+    else
+      step 'Agent in a web page' 'done' 'llm-box web         how to open it (and starts it if it stopped)'
+    fi
   elif [ "$(. "$OS_RELEASE" 2>/dev/null; echo "${VERSION_ID:-}")" != 13 ]; then
     step 'Agent in a web page' 'optional, needs Debian 13'
-  elif [ -n "${VPN_ON:-}" ]; then
-    step 'Agent in a web page' 'optional' "sudo $(script web.sh) --listen $VPN_ADDRESS" \
-      'One container per project, chat, files, terminal. Takes a few minutes.'
   else
-    step 'Agent in a web page' 'optional' "sudo $(script web.sh)" \
-      "One container per project, chat, files, terminal. After the VPN: add --listen $VPN_ADDRESS."
+    step 'Agent in a web page' 'optional' \
+      "llm-box web         installs it (a few minutes)${VPN_ON:+, on the VPN too}, then says how to open it" \
+      'One container per project: chat, files, terminal.'
   fi
 }
 
-from_your_computer() {
+vpn_on() { [ -n "$(ip -brief address show wg0 2>/dev/null)" ]; }
+web_on_vpn() { grep -q -- "--listen $VPN_ADDRESS:" "$WEB_UNIT" 2>/dev/null; }
+
+# ssh_target -> USER@ADDRESS: how this box is reached from the person's own computer.
+ssh_target() {
   local me=${SUDO_USER:-$(id -un)} lan
-  [ "$me" != root ] || me=YOUR_USER
+  [ "$me" != root ] || [ -n "${SSH_CONNECTION:-}" ] || me=YOUR_USER
   lan=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
-  lan=$me@${lan:-THIS_BOX}
+  echo "$me@${lan:-THIS_BOX}"
+}
+
+from_your_computer() {
+  local to; to=$(ssh_target)
   printf '\nFrom your own computer:\n'
-  printf '   ssh %s\n' "$lan"
-  printf '   chat page:  ssh -L 9931:127.0.0.1:9931 %s   then open http://127.0.0.1:9931\n' "$lan"
+  printf '   ssh %s\n' "$to"
+  printf '   chat page:  ssh -L 9931:127.0.0.1:9931 %s   then open http://127.0.0.1:9931\n' "$to"
   [ ! -e "$WEB_UNIT" ] ||
-    printf '   agent page: ssh -L 9932:127.0.0.1:9932 %s   then open http://127.0.0.1:9932\n' "$lan"
+    printf '   agent page: ssh -L 9932:127.0.0.1:9932 %s   then open http://127.0.0.1:9932\n' "$to"
 }
 
 steps() {
   N=0
   BACKEND=$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null || echo cpu)
+  vpn_on && VPN_ON=1
   echo 'llm-box: what is done, and what comes next'
   install_step; card_step; model_step; agent_step; vpn_step; web_step
   step 'Check' 'any time' 'llm-box report --speed   the state of the box and the speed of the model;' \
@@ -157,18 +162,50 @@ steps() {
 }
 
 as_root() { [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
+need() { [ -x "$CHECKOUT/$1" ] || { echo "llm-box: $1 not found in '$CHECKOUT': run install.sh again from the llm-box folder" >&2; exit 1; }; }
+
+# Installs the page when it is missing, or when the VPN came after it; else starts it if it stopped.
+cmd_web() {
+  need web.sh
+  local args=("$@")
+  [ $# -gt 0 ] || ! vpn_on || args=(--listen "$VPN_ADDRESS")
+  if [ ! -e "$WEB_UNIT" ] || [ $# -gt 0 ] || { vpn_on && ! web_on_vpn; }; then
+    "$CHECKOUT/web.sh" "${args[@]}" || exit 1
+  elif [ "$(systemctl is-active llm-box-web.service 2>/dev/null)" != active ]; then
+    echo 'The page had stopped: starting it.'
+    systemctl restart llm-box-web.service || { echo 'It does not start: llm-box report' >&2; exit 1; }
+  fi
+  local to; to=$(ssh_target)
+  printf '\nThe agent'\''s page:\n'
+  printf '   from your computer: ssh -L 9932:127.0.0.1:9932 %s\n' "$to"
+  printf '                       then open http://127.0.0.1:9932\n'
+  ! web_on_vpn || printf '   through the VPN:    http://%s:9932\n' "$VPN_ADDRESS"
+  printf '   the key it asks for: llm-box key   (keep it to yourself)\n'
+}
+
+cmd_vpn() {
+  need wireguard.sh
+  if ! vpn_on || [ $# -gt 0 ]; then "$CHECKOUT/wireguard.sh" "$@" || exit 1; fi
+  printf '\nThe VPN: this box is %s for your devices.\n' "$VPN_ADDRESS"
+  printf '   sudo vpn add NAME   a new device (phone, laptop): scan the QR code in the WireGuard app\n'
+  printf '   sudo vpn list       the devices\n'
+  printf '   From outside your home: forward udp 51820 on your router, then\n'
+  printf '   llm-box vpn --endpoint YOUR_PUBLIC_ADDRESS:51820\n'
+  if [ ! -e "$WEB_UNIT" ]; then printf '   llm-box web         the agent'\''s page, on the VPN too\n'
+  elif ! web_on_vpn; then printf '   llm-box web         serves the agent'\''s page on the VPN too\n'; fi
+}
 
 main() {
   case ${1:-} in
     ''|help|-h|--help) steps ;;
-    report)
-      [ -x "$CHECKOUT/report.sh" ] || { echo "llm-box: report.sh not found in '${CHECKOUT}': run install.sh again from the llm-box folder" >&2; exit 1; }
-      as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
+    report) need report.sh; as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
+    web) as_root "$@"; shift; cmd_web "$@" ;;
+    vpn) as_root "$@"; shift; cmd_vpn "$@" ;;
     key)
       [ -r "$WEB_KEY" ] || as_root "$@"
-      [ -r "$WEB_KEY" ] || { echo "llm-box: no key: the web page is not installed (sudo $(script web.sh))" >&2; exit 1; }
+      [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }
       cat "$WEB_KEY" ;;
-    *) sed -n '3,6p' "$0"; exit 1 ;;
+    *) sed -n '3,8p' "$0"; exit 1 ;;
   esac
 }
 

@@ -34,7 +34,7 @@ ok 'right after the install it says to restart' 'grep -q "2. Graphics card: TO D
 ok 'with Secure Boot it explains the blue screen' 'grep -q "Enroll MOK, Continue" <<<"$out"'
 ok 'the model waits for the card' 'grep -q "model get qwen4 .*23 to 36 GB" <<<"$out" && grep -q "after step 2" <<<"$out"'
 ok 'the install is done, with its build' 'grep -q "1. Install: done (build 13435, cuda version" <<<"$out"'
-ok 'the scripts are given with the folder they are in' "grep -q 'sudo $t/checkout/wireguard.sh' <<<\"\$out\""
+ok 'the next commands are the short ones' 'grep -q "llm-box vpn " <<<"$out" && grep -q "llm-box web " <<<"$out" && ! grep -q "wireguard.sh\|web.sh" <<<"$out"'
 ok 'the SSH lines use the person and the address of the box' 'grep -q "ssh andres@192.168.20.150$" <<<"$out" && grep -q "ssh -L 9931:127.0.0.1:9931 andres@192.168.20.150" <<<"$out"'
 ok 'without the web page there is no agent page line' '! grep -q "agent page:" <<<"$out"'
 ok 'it fits on one screen' '[ "$(wc -l <<<"$out")" -le 45 ]'
@@ -62,16 +62,56 @@ ok 'the agent is ready when Pi is there' 'stub pi "true"; out=$("$B"); grep -q "
 echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
 out=$("$B")
 ok 'a VPN in place shows how to add a device' 'grep -q "WireGuard): done" <<<"$out" && grep -q "sudo vpn add NAME" <<<"$out"'
-ok 'with the VPN the web page is offered on it' "grep -q 'sudo $t/checkout/web.sh --listen 10.9.0.1' <<<\"\$out\""
+ok 'with the VPN the web page is offered on it' 'grep -q "llm-box web .*on the VPN too" <<<"$out"'
 out=$(OS_RELEASE=$t/debian12 "$B")
 ok 'on Debian 12 the web page is said to need Debian 13' 'grep -q "web page: optional, needs Debian 13" <<<"$out"'
 printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --projects /srv\n' > "$t/web.service"
 out=$(WEB_UNIT=$t/web.service "$B")
-ok 'a web page not on the VPN says how to add it' 'grep -q "Agent in a web page: done" <<<"$out" && grep -q "web.sh --listen 10.9.0.1" <<<"$out"'
+ok 'a web page not on the VPN says how to add it' 'grep -q "Agent in a web page: done" <<<"$out" && grep -q "llm-box web .*also serves it on the VPN" <<<"$out"'
 ok 'and the agent page goes through SSH' 'grep -q "agent page: ssh -L 9932:127.0.0.1:9932 andres@" <<<"$out"'
 printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --listen 10.9.0.1:9932 --projects /srv\n' > "$t/web.service"
 out=$(WEB_UNIT=$t/web.service "$B")
-ok 'a web page on the VPN gives its address and the key command' 'grep -q "http://10.9.0.1:9932" <<<"$out" && grep -q "llm-box key" <<<"$out" && ! grep -q "web.sh --listen" <<<"$out"'
+ok 'a web page on the VPN points to llm-box web to open it' 'grep -q "llm-box web .*how to open it" <<<"$out" && ! grep -q "also serves" <<<"$out"'
+
+# llm-box web and vpn: the scripts of the folder are stand-ins that log how they were called.
+for s in web.sh wireguard.sh; do
+  printf '#!/bin/bash\necho "%s $*" >> %s/calls\n[ ! -e %s/%s.fails ]\n' "$s" "$t" "$t" "$s" > "$t/checkout/$s"; chmod +x "$t/checkout/$s"
+done
+stub systemctl 'case $1 in is-active) cat '"$t"'/web-state ;; restart) echo "restart $2" >> '"$t"'/calls ;; esac'
+echo active > "$t/web-state"
+calls() { cat "$t/calls" 2>/dev/null | paste -sd'|' -; rm -f "$t/calls"; }
+rm "$t/wg0"
+out=$("$B" web); c=$(calls)
+ok 'web installs the page when it is missing' '[ "$c" = "web.sh " ]'
+ok 'then says how to open it through SSH' 'grep -q "ssh -L 9932:127.0.0.1:9932 andres@192.168.20.150" <<<"$out" && grep -q "http://127.0.0.1:9932" <<<"$out"'
+ok 'and how to get the key, without printing it' 'echo secret-key > "$t/key"; out=$("$B" web); rm -f "$t/calls"; grep -q "llm-box key" <<<"$out" && ! grep -q secret-key <<<"$out"'
+echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
+out=$("$B" web); c=$(calls)
+ok 'with the VPN, web installs the page on it too' '[ "$c" = "web.sh --listen 10.9.0.1" ]'
+out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
+ok 'a page already on the VPN and running is left alone' '[ -z "$c" ]'
+ok 'and its VPN address is given' 'grep -q "through the VPN: *http://10.9.0.1:9932" <<<"$out"'
+echo failed > "$t/web-state"
+out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
+ok 'a page that stopped is started again' '[ "$c" = "restart llm-box-web.service" ]'
+echo active > "$t/web-state"
+printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --projects /srv\n' > "$t/web.service"
+out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
+ok 'a page installed before the VPN is put on it' '[ "$c" = "web.sh --listen 10.9.0.1" ]'
+out=$(WEB_UNIT=$t/web.service "$B" web --listen 192.168.20.150); c=$(calls)
+ok 'web passes its options to web.sh' '[ "$c" = "web.sh --listen 192.168.20.150" ]'
+touch "$t/web.sh.fails"
+out=$("$B" web 2>&1); code=$?; c=$(calls)
+ok 'a failed install stops there' '[ $code != 0 ] && ! grep -q "ssh -L 9932" <<<"$out"'
+rm "$t/web.sh.fails"
+
+out=$("$B" vpn); c=$(calls)
+ok 'vpn leaves a VPN in place alone and says how to add a device' '[ -z "$c" ] && grep -q "sudo vpn add NAME" <<<"$out"'
+out=$("$B" vpn --endpoint example.org:51820); c=$(calls)
+ok 'vpn passes its options to wireguard.sh' '[ "$c" = "wireguard.sh --endpoint example.org:51820" ]'
+rm "$t/wg0"
+out=$("$B" vpn); c=$(calls)
+ok 'vpn installs it when it is missing, then offers the web page' '[ "$c" = "wireguard.sh " ] && grep -q "llm-box web .*on the VPN too" <<<"$out"'
 
 echo secret-key > "$t/key"
 out=$("$B" key)

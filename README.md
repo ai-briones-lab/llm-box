@@ -81,13 +81,14 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   chooses another model and `/llama` downloads or loads one. Detach with
   `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
 - Agent in a light web page, optional, Debian 13 (NOT TESTED on a real machine yet):
-  `sudo ./web.sh` adds llm-box-web: pick or create a project, chat with Pi, see the
-  project's files, open the HTML pages the agent writes in a preview frame, and use a
-  terminal, all in one page. Each project runs in its own Podman container (rootless, user
-  `llmbox`), with Internet or without (a switch per project); even with Internet, a
-  firewall table keeps the containers off your local network. Page:
+  `llm-box web` (or `sudo ./web.sh`) adds llm-box-web: pick or create a project, chat
+  with Pi, see the project's files, open the HTML pages the agent writes in a preview
+  frame, and use a terminal, all in one page. Each project runs in its own Podman
+  container (rootless, user `llmbox`), with Internet or without (a switch per project);
+  even with Internet, a firewall table keeps the containers off your local network. Page:
   `ssh -L 9932:127.0.0.1:9932 <box>`, then <http://127.0.0.1:9932>; the key comes from
-  `llm-box key`. `--listen 10.9.0.1` also serves it on the VPN (see below).
+  `llm-box key`. `llm-box web` again says how to open it, starts it if it stopped, and
+  once the VPN is there serves the page on it too.
   `sudo ./web.sh remove` takes it away and keeps the projects.
 - Agent in a web page, optional (installs and starts on Debian 13; little tested beyond that): `sudo ./openhands.sh` adds
   [OpenHands](https://github.com/OpenHands/OpenHands) Agent Canvas (MIT) in a Docker
@@ -100,12 +101,12 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   and it is not encrypted. `--preview` also publishes the ports 3000 to 3009 on the same
   addresses, without a key, to open a page the agent serves (untested).
   `sudo ./openhands.sh remove` takes it away.
-- Without SSH, optional: `sudo ./wireguard.sh` makes the box a
+- Without SSH, optional: `llm-box vpn` (or `sudo ./wireguard.sh`) makes the box a
   [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `sudo vpn add
   <name>` creates a device and shows the QR code for the WireGuard app. A device reaches
   the box only, not the rest of your network. It works at home; from outside, forward udp
-  51820 on your router and run `sudo ./wireguard.sh --endpoint YOUR_PUBLIC_ADDRESS:51820`.
-  Then `sudo ./web.sh --listen 10.9.0.1` and open <http://10.9.0.1:9932> with the VPN on.
+  51820 on your router and run `llm-box vpn --endpoint YOUR_PUBLIC_ADDRESS:51820`.
+  Then `llm-box web` and open <http://10.9.0.1:9932> with the VPN on.
 - Optional, untested: `sudo ./cloudroom.sh` adds
   [Cloudroom](https://github.com/davidondrej/cloudroom) core with Pi as its harness. Read
   the header of the script first.

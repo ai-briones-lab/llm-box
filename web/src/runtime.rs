@@ -203,6 +203,27 @@ impl Runtime {
             .map(|_| ())
     }
 
+    /// Deletes a folder the containers wrote in. Files a container's other users made belong
+    /// to the user's subordinate ids: only `podman unshare` (root of that id range) removes them.
+    pub async fn remove_tree(&self, path: &std::path::Path) -> io::Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        match self {
+            Runtime::Local { .. } => std::fs::remove_dir_all(path),
+            Runtime::Podman(p) => {
+                p.checked(&[
+                    "unshare".into(),
+                    "rm".into(),
+                    "-rf".into(),
+                    "--".into(),
+                    path.display().to_string(),
+                ])
+                .await
+            }
+        }
+    }
+
     pub fn agent_dir(&self, store: &Store, project: &str) -> String {
         match self {
             Runtime::Local { .. } => store.agent_dir(project).display().to_string(),
@@ -359,5 +380,38 @@ mod tests {
         let spec = local.exec(&store, "demo", &argv, &[], false).unwrap();
         assert_eq!(spec.program, "bash");
         assert!(spec.cwd.unwrap().ends_with("p/demo"));
+    }
+
+    #[tokio::test]
+    async fn folders_are_removed_through_podman_unshare() {
+        let (t, store, mut podman) = setup();
+        let log = t.path().join("log");
+        let fake = t.path().join("podman.sh");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$*\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        podman.program = fake.display().to_string();
+        let dir = store.project_dir("demo").unwrap();
+        Runtime::Podman(podman.clone())
+            .remove_tree(&dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().trim(),
+            format!("unshare rm -rf -- {}", dir.display())
+        );
+        Runtime::Podman(podman)
+            .remove_tree(&t.path().join("gone"))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            1,
+            "nothing to remove: podman not called"
+        );
     }
 }

@@ -687,3 +687,147 @@ async fn earlier_conversations_are_listed() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn projects_are_renamed_with_their_files_settings_and_conversations() {
+    let e = env().await;
+    e.app
+        .store
+        .create("site", Settings { internet: true })
+        .unwrap();
+    e.app.store.create("other", Settings::default()).unwrap();
+    std::fs::write(e.app.store.root.join("site/index.html"), "hi").unwrap();
+    let sessions = e.app.store.agent_dir("site").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("one.jsonl"), "{}").unwrap();
+    let rename = |from: &str, to: &str| {
+        send_json(
+            "POST",
+            &format!("/api/projects/{from}/rename"),
+            &e.key,
+            json!({"name": to}),
+        )
+    };
+
+    let (s, _, body) = call(&e.app, rename("site", "web")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let p: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (p["name"].clone(), p["internet"].clone()),
+        (json!("web"), json!(true))
+    );
+    let (_, _, body) = call(&e.app, get("/api/projects", Some(&e.key))).await;
+    let names: Vec<String> = serde_json::from_str::<Vec<Value>>(&body)
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["other", "web"]);
+    assert_eq!(
+        std::fs::read_to_string(e.app.store.root.join("web/index.html")).unwrap(),
+        "hi"
+    );
+    assert!(
+        e.app
+            .store
+            .agent_dir("web")
+            .join("sessions/one.jsonl")
+            .exists()
+    );
+    assert!(!e.app.store.state_dir("site").exists());
+
+    assert_eq!(
+        call(&e.app, rename("web", "other")).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(&e.app, rename("web", "Bad Name")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&e.app, rename("nope", "fine")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(call(&e.app, rename("web", "web")).await.0, StatusCode::OK);
+    assert!(
+        e.app.store.root.join("web/index.html").exists(),
+        "failed renames change nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_working_project_is_not_renamed() {
+    let e = env().await;
+    e.app.store.create("a", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    let mut a = ws(&addr, "/api/projects/a/agent", &e.key).await;
+    a.send(tungstenite::Message::Text(
+        r#"{"id":"p1","type":"prompt","message":"hi"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    next_text(&mut a, |v| v["type"] == "agent_start").await;
+    let (s, _, body) = call(
+        &e.app,
+        send_json(
+            "POST",
+            "/api/projects/a/rename",
+            &e.key,
+            json!({"name": "b"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(body.contains("Project a is working"), "{body}");
+    assert!(e.app.store.root.join("a").is_dir());
+}
+
+#[tokio::test]
+async fn deleting_a_project_removes_its_folder_settings_and_conversations() {
+    let e = env().await;
+    e.app
+        .store
+        .create("site", Settings { internet: true })
+        .unwrap();
+    e.app.store.create("keep", Settings::default()).unwrap();
+    std::fs::create_dir_all(e.app.store.root.join("site/deep/er")).unwrap();
+    std::fs::write(e.app.store.root.join("site/deep/er/f.txt"), "x").unwrap();
+    let addr = serve(e.app.clone()).await;
+    let mut a = ws(&addr, "/api/projects/site/agent", &e.key).await;
+    next_text(&mut a, |v| v["type"] == "hello").await;
+
+    let delete = |name: &str| {
+        Request::delete(format!("/api/projects/{name}"))
+            .header("authorization", format!("Bearer {}", e.key))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(call(&e.app, delete("site")).await.0, StatusCode::NO_CONTENT);
+    assert!(!e.app.store.root.join("site").exists());
+    assert!(!e.app.store.state_dir("site").exists());
+    assert!(e.app.store.root.join("keep").is_dir());
+    let (_, _, body) = call(&e.app, get("/api/projects", Some(&e.key))).await;
+    assert_eq!(serde_json::from_str::<Vec<Value>>(&body).unwrap().len(), 1);
+    assert_eq!(call(&e.app, delete("site")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&e.app, delete("..")).await.0, StatusCode::NOT_FOUND);
+
+    // A new project of the same name starts empty, with its own settings.
+    e.app.store.create("site", Settings::default()).unwrap();
+    assert!(!e.app.store.settings("site").internet);
+    assert_eq!(
+        std::fs::read_dir(e.app.store.root.join("site"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Another site cannot delete through the browser's cookie.
+    let req = Request::delete("/api/projects/keep")
+        .header("authorization", format!("Bearer {}", e.key))
+        .header("origin", "http://evil.example")
+        .header("host", "127.0.0.1:9932")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&e.app, req).await.0, StatusCode::FORBIDDEN);
+    assert!(e.app.store.root.join("keep").is_dir());
+}

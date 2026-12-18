@@ -51,7 +51,14 @@ async function loadProjects() {
   try {
     state.projects = await api('/api/projects');
   } catch (e) { console.error(e); return; }
+  // Deleted or renamed from another page.
+  if (state.current && !state.projects.some((p) => p.name === state.current)) { leaveProject(); return; }
   renderProjects();
+}
+
+// Back to the page with no project open: the simplest way to close every panel and socket.
+function leaveProject() {
+  location.replace(location.pathname);
 }
 
 function renderProjects() {
@@ -83,7 +90,29 @@ function renderProjects() {
         catch (e) { alert(e.message); }
         loadProjects();
       });
-      actions.append(toggle, ss);
+      const rn = el('button', 'small', 'Rename');
+      rn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const to = (prompt(`New name for ${p.name} (lowercase letters, digits and -):`, p.name) || '').trim();
+        if (!to || to === p.name) return;
+        try { await api(`/api/projects/${encodeURIComponent(p.name)}/rename`, { json: { name: to } }); }
+        catch (e) { alert('Could not rename: ' + e.message); return; }
+        state.current = null;
+        await loadProjects();
+        selectProject(to);
+      });
+      const del = el('button', 'small danger', 'Delete');
+      del.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const typed = prompt(`Delete ${p.name} for good: its files, its conversations and its container. `
+          + 'This cannot be undone.\n\nType the name of the project to confirm:');
+        if (typed === null) return;
+        if (typed.trim() !== p.name) { alert('The name does not match: nothing was deleted.'); return; }
+        try { await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'DELETE' }); }
+        catch (e) { alert('Could not delete: ' + e.message); return; }
+        leaveProject();
+      });
+      actions.append(toggle, ss, rn, del);
       li.append(actions);
     }
     li.addEventListener('click', () => selectProject(p.name));

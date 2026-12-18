@@ -174,7 +174,11 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
 pub fn routes(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/api/projects", get(list_projects).post(create_project))
-        .route("/api/projects/{name}", axum::routing::patch(update_project))
+        .route(
+            "/api/projects/{name}",
+            axum::routing::patch(update_project).delete(delete_project),
+        )
+        .route("/api/projects/{name}/rename", post(rename_project))
         .route("/api/projects/{name}/start", post(start_project))
         .route("/api/projects/{name}/stop", post(stop_project))
         .route("/api/projects/{name}/files", get(list_files))
@@ -448,6 +452,62 @@ async fn stop_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> 
         Ok(()) => Json(project_json(&app, &name).await).into_response(),
         Err(e) => io_error(e),
     }
+}
+
+#[derive(Deserialize)]
+struct NewName {
+    name: String,
+}
+
+/// Refused while its agent works: the run would be cut. The container goes (it mounts the old
+/// folders; what the agent installed outside the project folder is lost, as when the internet
+/// switch changes); the next start makes one under the new name.
+async fn rename_project(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    Json(to): Json<NewName>,
+) -> Response {
+    if to.name == name {
+        return Json(project_json(&app, &name).await).into_response();
+    }
+    if let Err(e) = app.store.check_rename(&name, &to.name) {
+        return io_error(e);
+    }
+    if busy_projects(&app).contains(&name) {
+        return text(
+            StatusCode::CONFLICT,
+            format!(
+                "Project {name} is working: wait until it is done, or stop it, then rename it."
+            ),
+        );
+    }
+    app.agents.stop(&name);
+    if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
+        return io_error(e);
+    }
+    match app.store.rename(&name, &to.name) {
+        Ok(()) => Json(project_json(&app, &to.name).await).into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+/// Deletes the project for good: its agent and container, its folder, its settings and
+/// conversations. The page asks the person to type the name first.
+async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    let dir = match app.store.project_dir(&name) {
+        Ok(d) => d,
+        Err(e) => return io_error(e),
+    };
+    app.agents.stop(&name);
+    if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
+        return io_error(e);
+    }
+    for path in [dir, app.store.state_dir(&name)] {
+        if let Err(e) = app.runtime.remove_tree(&path).await {
+            return io_error(e);
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn list_models(State(app): State<Arc<App>>) -> Response {

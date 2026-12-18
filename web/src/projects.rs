@@ -74,23 +74,57 @@ impl Store {
         Ok(names)
     }
 
-    pub fn create(&self, name: &str, settings: Settings) -> io::Result<()> {
+    /// A name a new or renamed project may take.
+    pub fn free_name(&self, name: &str) -> io::Result<()> {
         if !valid_name(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a project name is 1 to 40 lowercase letters, digits or '-', not starting with '-'",
             ));
         }
-        let dir = self.root.join(name);
-        if dir.exists() {
+        if self.root.join(name).exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "this project exists already",
             ));
         }
+        Ok(())
+    }
+
+    pub fn create(&self, name: &str, settings: Settings) -> io::Result<()> {
+        self.free_name(name)?;
+        let dir = self.root.join(name);
         std::fs::create_dir_all(&dir)?;
         std::fs::create_dir_all(self.agent_dir(name))?;
         self.save_settings(name, settings)
+    }
+
+    /// Whether `from` can become `to`; its folder.
+    pub fn check_rename(&self, from: &str, to: &str) -> io::Result<PathBuf> {
+        let dir = self.project_dir(from)?;
+        self.free_name(to)?;
+        if self.state_dir(to).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("the server still holds settings of an earlier project '{to}'"),
+            ));
+        }
+        Ok(dir)
+    }
+
+    /// Moves the project's folder and its server folder (settings, conversations) to a new
+    /// name. Its container must be gone first: it mounts the old folders.
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let dir = self.check_rename(from, to)?;
+        std::fs::rename(&dir, self.root.join(to))?;
+        let state = self.state_dir(from);
+        if state.exists() {
+            if let Err(e) = std::fs::rename(&state, self.state_dir(to)) {
+                let _ = std::fs::rename(self.root.join(to), &dir);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     pub fn settings(&self, name: &str) -> Settings {

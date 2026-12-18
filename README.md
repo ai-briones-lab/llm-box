@@ -86,7 +86,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
 - Agent in a light web page, optional, Debian 13 (NOT TESTED on a real machine yet):
   `llm-box web` (or `sudo ./web.sh`) adds llm-box-web: pick or create a project, chat
-  with Pi, see the project's files, open the HTML pages the agent writes in a preview
+  with Pi (answers shown as Markdown; open a tool call's arrow to watch the file it writes or
+  the lines it changes, as the model types them), see the project's files, open the HTML pages the agent writes in a preview
   frame, and use a terminal, all in one page. Under the selected project, "Rename" moves its
   files and conversations to a new name (not while the agent works) and "Delete" removes
   the project for good, files and conversations included, once its name is typed. Each project runs in its own Podman

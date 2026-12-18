@@ -244,6 +244,113 @@ function renderText(container, text) {
   });
 }
 
+
+// ---------- Markdown ----------
+// The model's answers as Markdown: markdown-it without raw HTML or images (an image would load
+// from anywhere), DOMPurify over its output, and links in a new tab. The page's security policy
+// also keeps any script out.
+const md = window.markdownit && window.DOMPurify
+  ? window.markdownit({ html: false, linkify: true, breaks: true }).disable(['image'])
+  : null;
+// Only links written out (https://…, www.…): a file name such as fizz.py is not a web address.
+if (md) md.linkify.set({ fuzzyLink: false });
+function renderMarkdown(container, text) {
+  if (!md) { renderText(container, text); return; }
+  container.innerHTML = DOMPurify.sanitize(md.render(String(text)), {
+    FORBID_TAGS: ['img', 'style', 'form', 'input', 'button', 'textarea', 'select', 'iframe'],
+  });
+  container.classList.add('markdown');
+  for (const a of container.querySelectorAll('a[href]')) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+  for (const pre of container.querySelectorAll('pre')) pre.classList.add('codeblock');
+  for (const c of container.querySelectorAll('code')) if (!c.closest('pre')) c.classList.add('inline-code');
+  for (const t of container.querySelectorAll('table')) {
+    const wrap = el('div', 'table-wrap'); t.replaceWith(wrap); wrap.append(t);
+  }
+}
+
+// At most one redraw per frame for a block that grows token by token.
+function redraw(block, fn) {
+  if (block.raf) return;
+  block.raf = requestAnimationFrame(() => { block.raf = 0; fn(); });
+}
+
+// The arguments of a tool call still being written, as far as they go: closes the open string,
+// arrays and objects, and drops a key that has no value yet.
+function partialJson(s) {
+  try { return JSON.parse(s); } catch (_) { /* still growing */ }
+  const close = (text) => {
+    const stack = [];
+    let inStr = false, esc = false, hex = 0, cut = text.length, lastComma = -1;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) {
+        if (hex) { hex--; if (!hex) cut = text.length; continue; }
+        if (esc) { esc = false; if (c === 'u') { hex = 4; cut = i - 1; } continue; }
+        if (c === '\\') { esc = true; continue; }
+        if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') inStr = true;
+      else if (c === '{') stack.push('}');
+      else if (c === '[') stack.push(']');
+      else if (c === '}' || c === ']') stack.pop();
+      else if (c === ',') lastComma = i;
+    }
+    let out = text;
+    if (inStr) {
+      if (hex) out = out.slice(0, cut);
+      else if (esc) out = out.slice(0, -1);
+      out += '"';
+    }
+    out = out.replace(/\s+$/, '');
+    if (out.endsWith(',')) out = out.slice(0, -1);
+    // A key without its value yet: no answer, so the caller drops it.
+    if (out.endsWith(':')) return { out: null, lastComma };
+    return { out: out + stack.reverse().join(''), lastComma };
+  };
+  let text = s;
+  for (let tries = 0; tries < 3; tries++) {
+    const { out, lastComma } = close(text);
+    if (out !== null) try { return JSON.parse(out); } catch (_) { /* a key without its value: drop it */ }
+    if (lastComma < 0) break;
+    text = text.slice(0, lastComma);
+  }
+  return s.trimStart().startsWith('{') ? {} : null;
+}
+
+// What a tool call puts into a file, to watch it being written: the content of a write, the
+// replaced and new lines of an edit, a long command. Null for the others.
+function toolInput(name, args) {
+  if (!args || typeof args !== 'object') return null;
+  if (typeof args.content === 'string' && (name === 'write' || name === '')) return [{ text: args.content }];
+  const edits = Array.isArray(args.edits) ? args.edits
+    : (typeof args.oldText === 'string' || typeof args.newText === 'string') ? [args] : null;
+  if (edits) {
+    const parts = [];
+    edits.forEach((e, i) => {
+      if (!e || typeof e !== 'object') return;
+      if (i > 0) parts.push({ text: '⋯\n', cls: 'sep' });
+      if (typeof e.oldText === 'string') parts.push({ text: prefixLines(e.oldText, '- '), cls: 'del' });
+      if (typeof e.newText === 'string') parts.push({ text: prefixLines(e.newText, '+ '), cls: 'add' });
+    });
+    return parts.length ? parts : null;
+  }
+  if (typeof args.command === 'string' && (args.command.includes('\n') || args.command.length > 90)) return [{ text: args.command }];
+  return null;
+}
+function prefixLines(text, p) {
+  return text.replace(/\n$/, '').split('\n').map((l) => p + l).join('\n') + '\n';
+}
+function showToolInput(d, name, args) {
+  const box = d.querySelector('.tool-input');
+  const parts = toolInput(name, args);
+  if (!parts) { box.hidden = true; return; }
+  const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.replaceChildren(...parts.map((p) => (p.cls ? el('span', p.cls, p.text) : document.createTextNode(p.text))));
+  box.hidden = false;
+  if (follow) box.scrollTop = box.scrollHeight;
+}
+
 // ---------- Chat ----------
 const messagesEl = $('messages');
 const nearBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
@@ -418,7 +525,7 @@ const chat = {
   addAssistant(m) {
     const box = el('div', 'msg assistant');
     for (const block of m.content || []) {
-      if (block.type === 'text' && block.text) { const t = el('div', 'text'); renderText(t, block.text); box.append(t); }
+      if (block.type === 'text' && block.text) { const t = el('div', 'text'); renderMarkdown(t, block.text); box.append(t); }
       else if (block.type === 'thinking' && block.thinking) box.append(el('div', 'thinking', block.thinking));
       else if (block.type === 'toolCall') box.append(this.toolBlock(block.id, block.name, block.arguments));
     }
@@ -435,16 +542,18 @@ const chat = {
     const d = el('details', 'tool');
     const s = el('summary');
     s.append(el('span', 'tool-name', name || 'tool'), document.createTextNode(' '), el('span', 'tool-args', shortArgs(args)), el('span', 'tool-state', '…'));
-    d.append(s, el('pre', null, ''));
+    const input = el('pre', 'tool-input');
+    input.hidden = true;
+    d.append(s, input, el('pre', 'tool-output', ''));
     d.dataset.name = name || '';
-    if (args) d.dataset.args = JSON.stringify(args);
+    if (args) { d.dataset.args = JSON.stringify(args); showToolInput(d, name || '', args); }
     if (id) this.tools[id] = d;
     return d;
   },
   finishTool(id, name, result, isError, args) {
     let d = id && this.tools[id];
     if (!d) { d = this.toolBlock(id, name, args); messagesEl.append(d); }
-    d.querySelector('pre').textContent = resultText(result);
+    d.querySelector('.tool-output').textContent = resultText(result);
     d.classList.add(isError ? 'error' : 'done');
     d.querySelector('.tool-state').textContent = isError ? ' failed' : ' ✓';
     let a = args;
@@ -490,8 +599,12 @@ const chat = {
     };
     switch (ev.type) {
       case 'text_start': get('text'); break;
-      case 'text_delta': { const b = get('text'); b.text += ev.delta || ''; b.el.textContent = b.text; break; }
-      case 'text_end': { const b = get('text'); b.text = ev.content ?? b.text; renderText(b.el, b.text); break; }
+      case 'text_delta': {
+        const b = get('text'); b.text += ev.delta || '';
+        redraw(b, () => { renderMarkdown(b.el, b.text); scrollDown(); });
+        break;
+      }
+      case 'text_end': { const b = get('text'); b.text = ev.content ?? b.text; renderMarkdown(b.el, b.text); break; }
       case 'thinking_start': get('thinking'); break;
       case 'thinking_delta': { const b = get('thinking'); b.text += ev.delta || ''; b.el.textContent = b.text; break; }
       case 'thinking_end': { const b = get('thinking'); b.text = ev.content ?? b.text; b.el.textContent = b.text; break; }
@@ -500,20 +613,30 @@ const chat = {
         b.el.dataset.name = ev.toolName || '';
         b.el.querySelector('.tool-name').textContent = ev.toolName || 'tool';
         if (ev.id) { b.id = ev.id; this.tools[ev.id] = b.el; }
+        b.el.querySelector('.tool-state').textContent = ' writing…';
         break;
       }
       case 'toolcall_delta': {
+        // The arguments arrive as JSON text, a few characters at a time: what is already there
+        // (the file's path, its content so far) shows in the block, open or not.
         const b = get('tool'); b.text += ev.delta || '';
-        const s = b.text.length > 90 ? b.text.slice(0, 90) + '…' : b.text;
-        b.el.querySelector('.tool-args').textContent = s;
+        redraw(b, () => {
+          const args = partialJson(b.text);
+          const name = b.el.dataset.name;
+          b.el.querySelector('.tool-args').textContent = args ? shortArgs(args) : '';
+          if (args) showToolInput(b.el, name, args);
+          b.el.querySelector('.tool-state').textContent = ` writing… ${fmtK(b.text.length)} characters`;
+        });
         break;
       }
       case 'toolcall_end': {
         const b = get('tool'); const tc = ev.toolCall || {};
+        if (b.raf) { cancelAnimationFrame(b.raf); b.raf = 0; }
         b.el.dataset.name = tc.name || b.el.dataset.name;
         b.el.querySelector('.tool-name').textContent = tc.name || 'tool';
         b.el.querySelector('.tool-args').textContent = shortArgs(tc.arguments);
-        if (tc.arguments) b.el.dataset.args = JSON.stringify(tc.arguments);
+        b.el.querySelector('.tool-state').textContent = '…';
+        if (tc.arguments) { b.el.dataset.args = JSON.stringify(tc.arguments); showToolInput(b.el, tc.name || '', tc.arguments); }
         if (tc.id) this.tools[tc.id] = b.el;
         break;
       }
@@ -549,7 +672,7 @@ const chat = {
   },
   onToolUpdate(rec) {
     const d = this.tools[rec.toolCallId];
-    if (d && rec.partialResult) { d.querySelector('pre').textContent = resultText(rec.partialResult); scrollDown(); }
+    if (d && rec.partialResult) { d.querySelector('.tool-output').textContent = resultText(rec.partialResult); scrollDown(); }
   },
   onToolEnd(rec) {
     this.finishTool(rec.toolCallId, rec.toolName, rec.result, rec.isError, rec.args);

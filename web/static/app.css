@@ -193,6 +193,34 @@ details.tool pre {
   overflow-wrap: anywhere;
   border-top: 1px solid var(--border);
 }
+/* Answers in Markdown */
+.msg.assistant .text.markdown { white-space: normal; overflow-wrap: anywhere; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown .table-wrap { margin: 0 0 8px; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: 14px 0 6px; line-height: 1.3; }
+.markdown h1 { font-size: 1.35em; }
+.markdown h2 { font-size: 1.2em; }
+.markdown h3 { font-size: 1.07em; }
+.markdown h4, .markdown h5, .markdown h6 { font-size: 1em; }
+.markdown ul, .markdown ol { padding-left: 24px; }
+.markdown li { margin: 2px 0; }
+.markdown li > p { margin: 0; }
+.markdown blockquote { border-left: 3px solid var(--border); padding-left: 10px; color: var(--muted); }
+.markdown hr { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
+.markdown a { color: var(--accent); }
+.markdown .table-wrap { overflow-x: auto; }
+.markdown table { border-collapse: collapse; font-size: 14px; }
+.markdown th, .markdown td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+.markdown th { background: var(--surface-2); }
+.markdown pre.codeblock code { font-family: var(--mono); font-size: 13px; }
+
+/* A tool call: what it writes (watched while the model writes it), then what it answered */
+details.tool pre.tool-input { font-family: var(--mono); }
+details.tool pre.tool-input .del { color: var(--danger); }
+details.tool pre.tool-input .add { color: var(--ok); }
+details.tool pre.tool-input .sep { color: var(--muted); }
+details.tool pre.tool-output:empty { display: none; }
 .open-preview { margin: 4px 0 8px; }
 .sys { color: var(--muted); font-size: 13px; text-align: center; margin: 6px 0 10px; }
 .sys.bad { color: var(--danger); }

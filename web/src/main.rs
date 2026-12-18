@@ -259,6 +259,10 @@ async fn require_key(State(app): State<Arc<App>>, req: Request, next: Next) -> R
 }
 
 const INDEX: &str = include_str!("../static/index.html");
+/// The chat shows what the model writes, which a web page it read may have steered: only this
+/// site's own script files run, whatever ends up in the page. ws: and wss: for older Safari, whose
+/// 'self' does not cover WebSockets. Styles stay open: xterm.js adds its own.
+const PAGE_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
 const LOGIN: &str = include_str!("../static/login.html");
 
 fn html(body: &'static str) -> Response {
@@ -275,7 +279,12 @@ fn html(body: &'static str) -> Response {
 
 async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if authorised(&app, &headers) {
-        html(INDEX)
+        let mut r = html(INDEX);
+        r.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(PAGE_POLICY),
+        );
+        r
     } else {
         Redirect::to("/login").into_response()
     }
@@ -337,6 +346,14 @@ fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
         ),
         "addon-fit.js" => (
             include_bytes!("../static/addon-fit.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "markdown-it.min.js" => (
+            include_bytes!("../static/markdown-it.min.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "purify.min.js" => (
+            include_bytes!("../static/purify.min.js"),
             "text/javascript; charset=utf-8",
         ),
         _ => return None,

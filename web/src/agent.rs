@@ -161,6 +161,28 @@ fn watched(line: &str) -> Option<Watched> {
     changed.then_some(Watched::ConversationChanged)
 }
 
+/// Pi sends the whole message so far with every token, twice (`message` and the event's
+/// `partial`): a long file written by a tool would cross the network again at each token. The
+/// page uses only the token itself.
+pub fn slim(line: String) -> String {
+    if !line.starts_with(r#"{"type":"message_update""#) {
+        return line;
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
+        return line;
+    };
+    if let Some(o) = v.as_object_mut() {
+        o.remove("message");
+    }
+    if let Some(e) = v
+        .get_mut("assistantMessageEvent")
+        .and_then(Value::as_object_mut)
+    {
+        e.remove("partial");
+    }
+    v.to_string()
+}
+
 pub fn status_line(pi: &str, detail: &str) -> String {
     json!({"type": "llmbox_status", "pi": pi, "detail": detail}).to_string()
 }
@@ -315,7 +337,7 @@ async fn run_pi(
                     if !buf.is_empty() {
                         let line = String::from_utf8_lossy(&buf).into_owned();
                         watcher.watch(&line, &app2);
-                        let _ = watcher.events.send(line);
+                        let _ = watcher.events.send(slim(line));
                     }
                 }
             }
@@ -357,6 +379,24 @@ async fn run_pi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_updates_lose_the_whole_message_but_keep_the_token() {
+        // As Pi writes it: "type" first.
+        let line = r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":1,"delta":"lo","partial":{"content":["big"]}},"message":{"content":["big"]}}"#
+            .to_string();
+        let v: Value = serde_json::from_str(&slim(line)).unwrap();
+        assert_eq!(
+            v,
+            json!({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_delta", "contentIndex": 1, "delta": "lo"}})
+        );
+        let end = r#"{"type":"message_end","message":{"content":["big"]}}"#;
+        assert_eq!(slim(end.to_string()), end, "other records pass as they are");
+        assert_eq!(
+            slim("{\"type\":\"message_update\" broken".into()),
+            "{\"type\":\"message_update\" broken"
+        );
+    }
 
     #[test]
     fn follows_runs_and_conversation_changes() {

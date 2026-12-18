@@ -6,15 +6,17 @@ serves open-weight models locally and lets a coding agent work on it while you a
 ```sh
 sudo apt install git          # as root if sudo is not there yet
 git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
-sudo ./install.sh             # reboot if it says so (graphics driver)
-model list                    # the sizes of Qwen 4 and which ones fit this machine
-model get qwen4               # the largest that fits: downloads 23 to 36 GB, then loads it
+sudo ./install.sh             # then follow what it prints
 ```
 
-Something not working, or someone helping you from a distance? `sudo ./report.sh` prints
+The installer ends with the steps that remain (restart for the graphics driver, the model,
+the agent, the optional VPN and web page), each one marked done or to do, with the command
+to type. `llm-box` shows them again at any time, as they stand on the machine then.
+
+Something not working, or someone helping you from a distance? `llm-box report` prints
 the state of the box on one screen (card, driver, service, models, agent, VPN; no key or
-password) and what to do about each problem it finds. `sudo ./report.sh --speed` also
-measures the loaded model.
+password) and what to do about each problem it finds. `llm-box report --speed` also
+measures the loaded model. (`sudo ./report.sh` in this folder does the same.)
 
 ## What `install.sh` does
 
@@ -85,7 +87,7 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   `llmbox`), with Internet or without (a switch per project); even with Internet, a
   firewall table keeps the containers off your local network. Page:
   `ssh -L 9932:127.0.0.1:9932 <box>`, then <http://127.0.0.1:9932>; the key comes from
-  `sudo ./web.sh key`. `--listen 10.9.0.1` also serves it on the VPN (see below).
+  `llm-box key`. `--listen 10.9.0.1` also serves it on the VPN (see below).
   `sudo ./web.sh remove` takes it away and keeps the projects.
 - Agent in a web page, optional (installs and starts on Debian 13; little tested beyond that): `sudo ./openhands.sh` adds
   [OpenHands](https://github.com/OpenHands/OpenHands) Agent Canvas (MIT) in a Docker
@@ -110,7 +112,7 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 
 ## Tests
 
-`tests/test.sh` checks the quant choice, the VPN device manager, `report.sh` and `web.sh`
+`tests/test.sh` checks the quant choice, the VPN device manager, `report.sh`, `llm-box` and `web.sh`
 (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
 there (`cd web && cargo test`: the server with a stand-in router and agent, no container).
 With `LLAMA_BIN=/path/to/llama` it also drives `bin/model` and `report.sh --speed` against

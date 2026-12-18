@@ -197,8 +197,9 @@ The page runs. Open it:
 EOF
   for a in "${LISTEN[@]}"; do echo "  through the VPN: http://$a:$PORT"; done
   cat <<EOF
-It asks for the key:  sudo ./web.sh key
+It asks for the key:  llm-box key
 The connection is not encrypted except through SSH or WireGuard: do not open the port elsewhere.
+What comes next: llm-box
 EOF
 }
 

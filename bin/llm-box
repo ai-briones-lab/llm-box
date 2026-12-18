@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# llm-box: what is done on this box, what comes next, and how to use it.
+#   llm-box                    the steps, each one done or to do, with the command to type
+#   llm-box report [--speed]   the state of the box, to send to whoever helps you
+#   llm-box key                the key of the agent's web page
+set -uo pipefail
+
+CONF=${LLM_BOX_CONF:-/etc/llm-box/llm-box.conf}
+INI=${LLM_BOX_INI:-/etc/llm-box/models.ini}
+LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
+EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
+WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
+WEB_KEY=${WEB_KEY:-/var/lib/llm-box-web/key}
+OS_RELEASE=${OS_RELEASE:-/etc/os-release}
+URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
+VPN_ADDRESS=10.9.0.1
+CHECKOUT='' FIRST_MODEL=''
+# Written by install.sh: where the llm-box folder is, and the agent's first model.
+[ -r "$CONF" ] && . "$CONF"
+
+step() { # step TITLE STATE [LINE...]
+  N=$((N + 1)); printf '\n%s. %s: %s\n' "$N" "$1" "$2"; shift 2
+  local l; for l in "$@"; do printf '   %s\n' "$l"; done
+}
+script() { if [ -n "$CHECKOUT" ]; then echo "$CHECKOUT/$1"; else echo "./$1 (in the llm-box folder)"; fi; }
+secure_boot_on() {
+  local f; f=$(echo "$EFIVARS"/SecureBoot-*)
+  [ -r "$f" ] && [ "$(od -An -t u1 -j4 -N1 "$f" | tr -d ' ')" = 1 ]
+}
+# install.sh rewrites $CONF at each run: a boot older than it means no reboot since.
+rebooted_since_install() {
+  local boot; boot=${BOOT_TIME:-$(awk '/^btime/ {print $2}' /proc/stat)}
+  [ ! -e "$CONF" ] || [ "$boot" -gt "$(stat -c %Y "$CONF")" ]
+}
+
+install_step() {
+  local bin=$LLAMA_ROOT/current/llama-server
+  if [ -x "$bin" ]; then
+    step 'Install' "done ($("$bin" --version 2>&1 | grep -m1 -o 'build [0-9]*'), $BACKEND version of llama.cpp)"
+  else
+    step 'Install' 'to do' "sudo $(script install.sh)"
+  fi
+}
+
+card_step() {
+  local dev
+  [ -x "$LLAMA_ROOT/current/llama-server" ] || return 0
+  if [ "$BACKEND" = cpu ]; then
+    step 'Graphics card' 'none used, models run on the processor'; return
+  fi
+  dev=$("$LLAMA_ROOT/current/llama-server" --list-devices 2>/dev/null | sed -n 's/^ *[A-Za-z]*[0-9]*: //p' | grep -v llvmpipe | head -1)
+  if [ -n "$dev" ]; then CARD_OK=1; step 'Graphics card' "done ($dev)"; return; fi
+  if rebooted_since_install; then
+    step 'Graphics card' 'TO DO, the driver does not work' \
+      'llm-box report      says why, and what to do; send its output to whoever helps you'
+  elif secure_boot_on; then
+    step 'Graphics card' 'TO DO, restart to load the driver' 'sudo reboot' \
+      'A blue screen appears (MOK management, Secure Boot): choose Enroll MOK, Continue,' \
+      'Yes, type the password you chose during the install, then Reboot.'
+  else
+    step 'Graphics card' 'TO DO, restart to load the driver' 'sudo reboot'
+  fi
+}
+
+model_step() {
+  local first=${FIRST_MODEL:-qwen4} have loaded
+  have=$(grep -oE '^\[[^]*]+\]' "$INI" 2>/dev/null | tr -d '[]' | paste -sd' ' -)
+  if [ -n "$have" ]; then
+    loaded=$(curl -fsS --max-time 3 "$URL/models" 2>/dev/null |
+             jq -r '[.data[] | select(.status.value == "loaded") | .id][0] // empty' 2>/dev/null)
+    [[ " $have " == *" $first "* ]] || first=${have%% *}
+    step 'Model' "done ($have${loaded:+; loaded now: $loaded})" \
+      'model list          every model, and what fits this machine' \
+      "model ask $first \"Bonjour ?\"   a first question"
+  else
+    local wait='' size
+    case $first in
+      qwen4) size='23 to 36 GB' ;;
+      lfm2.5-24b-a2b) size='14.5 GB' ;;
+      *) size='a few GB' ;;
+    esac
+    [ "$BACKEND" = cpu ] || [ -n "${CARD_OK:-}" ] || wait='after step 2: the size depends on the card'
+    step 'Model' 'to do' \
+      "model get $first     chooses the size for this machine, downloads it ($size), loads it" \
+      'model list          every model, and what fits this machine' ${wait:+"$wait"}
+  fi
+}
+
+agent_step() {
+  if command -v pi >/dev/null; then
+    step 'Agent in a terminal' 'ready' \
+      'agent-shell, then pi.  The first time, type /model in Pi and press Enter on' \
+      "${FIRST_MODEL:-qwen4}.  Ctrl-b then d leaves it working; agent-shell brings you back."
+  else
+    step 'Agent in a terminal' 'not installed (install.sh was run with --no-agent)'
+  fi
+}
+
+vpn_step() {
+  if [ -n "$(ip -brief address show wg0 2>/dev/null)" ]; then
+    VPN_ON=1
+    step 'VPN for your phone or laptop (WireGuard)' "done, this box is $VPN_ADDRESS in the tunnel" \
+      'sudo vpn add NAME   a new device: scan the QR code in the WireGuard app' \
+      'sudo vpn list       the devices'
+  else
+    step 'VPN for your phone or laptop (WireGuard)' 'optional' \
+      "sudo $(script wireguard.sh)" \
+      'It works at home. From outside: forward udp 51820 on your router, and add' \
+      '--endpoint YOUR_PUBLIC_ADDRESS:51820 to that command.'
+  fi
+}
+
+web_step() {
+  local on a
+  if [ -e "$WEB_UNIT" ]; then
+    on=$(grep -o -- '--listen [0-9.]*' "$WEB_UNIT" | awk '{print $2}' | grep -v '^127\.' | paste -sd' ' -)
+    local lines=()
+    for a in $on; do lines+=("http://$a:9932   (with the VPN on)"); done
+    lines+=('or from your computer through SSH (below)' 'llm-box key         the key the page asks for')
+    [ -z "${VPN_ON:-}" ] || [[ " $on " == *" $VPN_ADDRESS "* ]] ||
+      lines+=("To open it through the VPN: sudo $(script web.sh) --listen $VPN_ADDRESS")
+    step 'Agent in a web page' 'done' "${lines[@]}"
+  elif [ "$(. "$OS_RELEASE" 2>/dev/null; echo "${VERSION_ID:-}")" != 13 ]; then
+    step 'Agent in a web page' 'optional, needs Debian 13'
+  elif [ -n "${VPN_ON:-}" ]; then
+    step 'Agent in a web page' 'optional' "sudo $(script web.sh) --listen $VPN_ADDRESS" \
+      'One container per project, chat, files, terminal. Takes a few minutes.'
+  else
+    step 'Agent in a web page' 'optional' "sudo $(script web.sh)" \
+      "One container per project, chat, files, terminal. After the VPN: add --listen $VPN_ADDRESS."
+  fi
+}
+
+from_your_computer() {
+  local me=${SUDO_USER:-$(id -un)} lan
+  [ "$me" != root ] || me=YOUR_USER
+  lan=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  lan=$me@${lan:-THIS_BOX}
+  printf '\nFrom your own computer:\n'
+  printf '   ssh %s\n' "$lan"
+  printf '   chat page:  ssh -L 9931:127.0.0.1:9931 %s   then open http://127.0.0.1:9931\n' "$lan"
+  [ ! -e "$WEB_UNIT" ] ||
+    printf '   agent page: ssh -L 9932:127.0.0.1:9932 %s   then open http://127.0.0.1:9932\n' "$lan"
+}
+
+steps() {
+  N=0
+  BACKEND=$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null || echo cpu)
+  echo 'llm-box: what is done, and what comes next'
+  install_step; card_step; model_step; agent_step; vpn_step; web_step
+  step 'Check' 'any time' 'llm-box report --speed   the state of the box and the speed of the model;' \
+    '                         send its output to whoever helps you'
+  from_your_computer
+  printf '\nUpdate: cd %s && git pull && sudo ./install.sh   (keeps settings and models)\n' "${CHECKOUT:-llm-box}"
+  echo 'This list again: llm-box'
+}
+
+as_root() { [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
+
+main() {
+  case ${1:-} in
+    ''|help|-h|--help) steps ;;
+    report)
+      [ -x "$CHECKOUT/report.sh" ] || { echo "llm-box: report.sh not found in '${CHECKOUT}': run install.sh again from the llm-box folder" >&2; exit 1; }
+      as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
+    key)
+      [ -r "$WEB_KEY" ] || as_root "$@"
+      [ -r "$WEB_KEY" ] || { echo "llm-box: no key: the web page is not installed (sudo $(script web.sh))" >&2; exit 1; }
+      cat "$WEB_KEY" ;;
+    *) sed -n '3,6p' "$0"; exit 1 ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

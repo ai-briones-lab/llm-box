@@ -1,0 +1,86 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Tests of bin/llm-box (the steps after install.sh) with stand-ins for the machine's tools.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+mkdir -p "$t/bin" "$t/efi" "$t/llama/current" "$t/checkout"
+stub() { printf '#!/bin/bash\n%s\n' "$2" > "$t/bin/$1"; chmod +x "$t/bin/$1"; }
+stub ip 'case "$*" in "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.20.1 dev eno1 src 192.168.20.150 uid 1000" ;; *wg0*) cat '"$t"'/wg0 2>/dev/null ;; esac'
+stub curl 'exit 7'
+# sudo runs the command as "root": an id that answers 0.
+mkdir -p "$t/root"; printf '#!/bin/bash\necho 0\n' > "$t/root/id"; chmod +x "$t/root/id"
+stub sudo 'PATH='"$t"'/root:$PATH "$@"'
+llama() { # llama DEVICE_LINE: the llama-server stand-in lists that device
+  printf '#!/bin/bash\ncase $1 in --version) echo "version: 1.2.0 (build 13435)" ;; --list-devices) printf "Available devices:\\n%s\\n" ;; esac\n' "$1" \
+    > "$t/llama/current/llama-server"
+  chmod +x "$t/llama/current/llama-server"
+}
+llama ''; echo cuda > "$t/llama/current/.backend"
+printf 'CHECKOUT=%q\nFIRST_MODEL=qwen4\n' "$t/checkout" > "$t/conf"
+echo VERSION_ID=13 > "$t/debian13"; echo VERSION_ID=12 > "$t/debian12"
+printf 'version = 1\n[*]\nparallel = 1\n' > "$t/models.ini"
+printf '#!/bin/bash\necho "report $*"\n' > "$t/checkout/report.sh"; chmod +x "$t/checkout/report.sh"
+export PATH="$t/bin:$PATH" EFIVARS="$t/efi" LLAMA_ROOT="$t/llama" LLM_BOX_CONF="$t/conf" \
+  LLM_BOX_INI="$t/models.ini" WEB_UNIT="$t/none" WEB_KEY="$t/key" OS_RELEASE="$t/debian13" SUDO_USER=andres
+B="$here/../bin/llm-box"
+before=$(( $(stat -c %Y "$t/conf") - 60 )); after=$(( $(stat -c %Y "$t/conf") + 60 ))
+pass=0; fail=0
+ok() { if eval "$2"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; echo "$out" | sed 's/^/    /'; fi; }
+
+printf '\x07\x00\x00\x00\x01' > "$t/efi/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+out=$(BOOT_TIME=$before "$B")
+ok 'right after the install it says to restart' 'grep -q "2. Graphics card: TO DO, restart" <<<"$out" && grep -q "sudo reboot" <<<"$out"'
+ok 'with Secure Boot it explains the blue screen' 'grep -q "Enroll MOK, Continue" <<<"$out"'
+ok 'the model waits for the card' 'grep -q "model get qwen4 .*23 to 36 GB" <<<"$out" && grep -q "after step 2" <<<"$out"'
+ok 'the install is done, with its build' 'grep -q "1. Install: done (build 13435, cuda version" <<<"$out"'
+ok 'the scripts are given with the folder they are in' "grep -q 'sudo $t/checkout/wireguard.sh' <<<\"\$out\""
+ok 'the SSH lines use the person and the address of the box' 'grep -q "ssh andres@192.168.20.150$" <<<"$out" && grep -q "ssh -L 9931:127.0.0.1:9931 andres@192.168.20.150" <<<"$out"'
+ok 'without the web page there is no agent page line' '! grep -q "agent page:" <<<"$out"'
+ok 'it fits on one screen' '[ "$(wc -l <<<"$out")" -le 45 ]'
+rm "$t/efi/"*
+out=$(BOOT_TIME=$before "$B")
+ok 'without Secure Boot no blue screen is mentioned' '! grep -q "Enroll MOK" <<<"$out" && grep -q "sudo reboot" <<<"$out"'
+out=$(BOOT_TIME=$after "$B")
+ok 'a driver failing after the restart points to the report' 'grep -q "TO DO, the driver does not work" <<<"$out" && grep -q "llm-box report " <<<"$out" && ! grep -q "sudo reboot" <<<"$out"'
+
+llama '  CUDA0: NVIDIA GeForce RTX 3080 (10240 MiB, 9800 MiB free)'
+out=$(BOOT_TIME=$after "$B")
+ok 'a working card is done' 'grep -q "2. Graphics card: done (NVIDIA GeForce RTX 3080" <<<"$out"'
+ok 'then the model is the next thing, without waiting' 'grep -q "3. Model: to do" <<<"$out" && ! grep -q "after step 2" <<<"$out"'
+printf '[qwen4]\nhf-repo = unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL\n' >> "$t/models.ini"
+out=$("$B")
+ok 'a model in models.ini is done' 'grep -q "3. Model: done (qwen4)" <<<"$out" && grep -q "model ask qwen4" <<<"$out"'
+
+echo cpu > "$t/llama/current/.backend"; llama ''
+out=$("$B")
+ok 'without a card the processor is used, nothing to do' 'grep -q "2. Graphics card: none used" <<<"$out"'
+echo cuda > "$t/llama/current/.backend"
+
+ok 'the agent is ready when Pi is there' 'stub pi "true"; out=$("$B"); grep -q "Agent in a terminal: ready" <<<"$out" && grep -q "Enter on" <<<"$out"'
+
+echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
+out=$("$B")
+ok 'a VPN in place shows how to add a device' 'grep -q "WireGuard): done" <<<"$out" && grep -q "sudo vpn add NAME" <<<"$out"'
+ok 'with the VPN the web page is offered on it' "grep -q 'sudo $t/checkout/web.sh --listen 10.9.0.1' <<<\"\$out\""
+out=$(OS_RELEASE=$t/debian12 "$B")
+ok 'on Debian 12 the web page is said to need Debian 13' 'grep -q "web page: optional, needs Debian 13" <<<"$out"'
+printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --projects /srv\n' > "$t/web.service"
+out=$(WEB_UNIT=$t/web.service "$B")
+ok 'a web page not on the VPN says how to add it' 'grep -q "Agent in a web page: done" <<<"$out" && grep -q "web.sh --listen 10.9.0.1" <<<"$out"'
+ok 'and the agent page goes through SSH' 'grep -q "agent page: ssh -L 9932:127.0.0.1:9932 andres@" <<<"$out"'
+printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --listen 10.9.0.1:9932 --projects /srv\n' > "$t/web.service"
+out=$(WEB_UNIT=$t/web.service "$B")
+ok 'a web page on the VPN gives its address and the key command' 'grep -q "http://10.9.0.1:9932" <<<"$out" && grep -q "llm-box key" <<<"$out" && ! grep -q "web.sh --listen" <<<"$out"'
+
+echo secret-key > "$t/key"
+out=$("$B" key)
+ok 'key prints the key' '[ "$out" = secret-key ]'
+rm "$t/key"; out=$("$B" key 2>&1)
+ok 'key without the page says to install it' 'grep -q "web page is not installed" <<<"$out"'
+out=$("$B" report --speed)
+ok 'report runs report.sh from the folder, with its option' '[ "$out" = "report --speed" ]'
+out=$("$B" nonsense 2>&1)
+ok 'an unknown word shows the usage' 'grep -q "llm-box report" <<<"$out"'
+echo "llm-box tests: $pass passed, $fail failed"
+[ $fail = 0 ]

@@ -265,6 +265,14 @@ install_agent() {
   fi
 }
 
+# The command llm-box: what is done and what comes next. It needs this folder (report.sh,
+# web.sh) and the agent's first model. The file's date also tells it whether the machine
+# restarted since this install.
+install_guide() {
+  install -m 755 "$HERE/bin/llm-box" /usr/local/bin/llm-box
+  printf 'CHECKOUT=%q\nFIRST_MODEL=%q\n' "$HERE" "$(default_model)" > "$CONF_DIR/llm-box.conf"
+}
+
 main() {
   while [ $# -gt 0 ]; do
     case $1 in
@@ -299,46 +307,19 @@ main() {
   say 'Service'
   install_service
   if [ -n "$WITH_AGENT" ]; then say 'Coding agent (Pi)'; install_agent; fi
+  install_guide
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box install' >/dev/null || true
 
   say 'Done'
-  if [ -n "$REBOOT_NEEDED" ]; then
-    echo 'The graphics driver was installed: REBOOT NOW (sudo reboot). The service starts by itself afterwards.'
-    case $KEY_STATE in
-      queued)
-        echo 'Secure Boot: at the reboot a blue screen (MOK management) appears. Choose: Enroll MOK,'
-        echo 'Continue, Yes, type the password you just chose, Reboot. Without it the driver will not load.' ;;
-      manual)
-        echo 'Secure Boot is on: enrol the driver key first, or the driver will not load:'
-        echo '  sudo mokutil --import /var/lib/dkms/mok.pub   (choose a password, reboot, confirm on the blue screen)' ;;
-      missing)
-        echo 'Secure Boot is on and DKMS made no signing key: the driver will not load. Send: sudo ./report.sh' ;;
-    esac
-    if [ "$BACKEND" = cuda ]; then
-      echo "If 'nvidia-smi' still fails after the reboot, the card is newer than Debian's driver:"
-      echo '  sudo ./install.sh --nvidia-repo   (adds the NVIDIA package repository), then reboot again.'
-    fi
-    echo 'Then:'
-  fi
-  local first; first=$(default_model)
-  cat <<EOF
-  model list           the models and what fits this machine
-EOF
-  case $first in
-    qwen4) echo '  model get qwen4      chooses the largest size that fits, downloads it (23 to 36 GB) and loads it' ;;
-    lfm2.5-24b-a2b) echo '  model get lfm2.5-24b-a2b   downloads (14.5 GB) and loads the model made for machines without a card' ;;
-    *) echo "  model get $first   downloads and loads a small model (this machine is too small for the others)" ;;
+  [ -z "$REBOOT_NEEDED" ] || echo 'The graphics driver was installed: restart now (step 2 below).'
+  case $KEY_STATE in
+    manual)
+      echo 'Secure Boot is on: enrol the driver key before restarting, or the driver will not load:'
+      echo '  sudo mokutil --import /var/lib/dkms/mok.pub   (choose a one-time password)' ;;
+    missing)
+      echo 'Secure Boot is on and DKMS made no signing key: the driver will not load. Send: llm-box report' ;;
   esac
-  cat <<EOF
-  model status         service, card memory, disk
-  agent-shell          a terminal as user 'agent' inside tmux; start the agent with: pi
-                       (the first time, type /model in Pi and press Enter on $first)
-  sudo ./report.sh     the state of the box and what to fix; --speed also measures the model
-From your own computer:  ssh -L $PORT:127.0.0.1:$PORT <this machine>  then open http://127.0.0.1:$PORT
-Optional (README, "Working from a distance"):
-  sudo ./wireguard.sh  a VPN for your phone and laptop
-  sudo ./web.sh        the agent in a web page, one container per project
-EOF
+  /usr/local/bin/llm-box
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

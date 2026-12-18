@@ -6,7 +6,7 @@ serves open-weight models locally and lets a coding agent work on it while you a
 ```sh
 sudo apt install git          # as root if sudo is not there yet
 git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
-sudo ./install.sh             # reboot if it says so (NVIDIA driver)
+sudo ./install.sh             # if it says to reboot: reboot, then run it once more
 model get qwen4               # downloads 23 to 36 GB, then loads it
 ```
 
@@ -20,15 +20,19 @@ measures the loaded model.
 1. Finds the graphics card. NVIDIA: installs Debian's driver (non-free, headless) and the
    CUDA build of llama.cpp. With Secure Boot on, it also queues the driver's signing key
    (`mokutil --import`: you choose a one-time password, then confirm it on the blue screen
-   at the next boot; Enroll MOK, Continue, Yes). AMD/Intel: Mesa Vulkan, the Radeon firmware and the
-   Vulkan build; next to an integrated Intel chip, models go on the card only. None: CPU build.
+   at the next boot; Enroll MOK, Continue, Yes). AMD or Intel Arc card: Mesa Vulkan, the Radeon
+   firmware and the Vulkan build; next to an integrated Intel chip, models go on the card only.
+   No card, or only the graphics built into the processor or a server board: CPU build.
 2. Installs the newest [llama.cpp](https://github.com/ggml-org/llama.cpp) release build
    (checksum verified) in `/opt/llama.cpp`, command `llama`.
 3. Creates the service `llama` (user `llm`, no login): the llama.cpp *router* on
    `127.0.0.1:9931`. It loads one model at a time, on demand. Models are stored in
    `/srv/llm/huggingface`.
 4. Writes `/etc/llm-box/models.ini` with a `qwen4` entry: the Qwen4-35B-A3B quant that fits
-   your RAM and card (4-bit from 24 GB of RAM with an 8 GB card, 3-bit with 16 GB).
+   your RAM and card (4-bit from 24 GB of RAM with an 8 GB card, 3-bit with 16 GB; without a
+   card, 4-bit from 29 GB of RAM; below about 16 GB it warns that Qwen 4 will not fit).
+   Before a new driver works, the card's memory cannot be read: it assumes 8 GB, and the
+   next run of `install.sh` reads the card and chooses again (or set `VRAM_GB=10`).
 5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
    and a user `agent` without sudo to run it.
 

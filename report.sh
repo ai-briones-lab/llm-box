@@ -87,6 +87,9 @@ service_part() {
     line models "the router does not answer on $URL"
   fi
   [ -r "$INI" ] && line presets "$(grep -oE '^\[[^]*]+\]|^hf-repo *= *.*' "$INI" | sed 's/^hf-repo *= *//' | paste -sd' ' | cut -c1-150)"
+  if grep -q "^; llm-box: guessed" "$INI" 2>/dev/null; then
+    problem "Qwen 4's size was chosen before the card could be read: sudo ./install.sh once more"
+  fi
 }
 
 agent_part() {

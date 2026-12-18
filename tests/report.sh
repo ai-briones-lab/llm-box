@@ -40,6 +40,10 @@ out=$("$R" 2>&1)
 ok 'with Secure Boot on it says to enrol the key' 'grep -q "mokutil --import" <<<"$out"'
 rm "$t/efi/"*
 
+printf "[qwen4]\n; llm-box: guessed (card memory unknown)\nhf-repo = x:UD-IQ3_XXS\n" > "$t/models.ini"
+out=$(LLM_BOX_INI=$t/models.ini "$R" 2>&1)
+ok 'settings chosen on a guess say to run install.sh again' 'grep -q "install.sh once more" <<<"$out"'
+
 stub nvidia-smi 'echo "NVIDIA GeForce RTX 3080, 550.163.01, 812 MiB, 10240 MiB, 41"'
 out=$("$R" 2>&1)
 ok 'a working driver shows the card'\''s memory' 'grep -q "nvidia *NVIDIA GeForce RTX 3080, 550.163.01, 812 MiB, 10240 MiB" <<<"$out"'

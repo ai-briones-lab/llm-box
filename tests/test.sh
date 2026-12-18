@@ -43,6 +43,38 @@ rm "$kt/mok.pub" "$kt/enrolled"
 check 'a missing key is reported' 'missing' "$(enrol yes)"
 rm -rf "$kt"
 
+# Which build of llama.cpp a machine gets, from what lspci shows.
+backend_for() { (lines=$1; lspci() { printf "%b\n" "$lines"; }; detect_backend); }
+check 'an NVIDIA card gets CUDA, even next to an Intel chip' cuda "$(backend_for '00:02.0 VGA compatible controller: Intel Corporation CometLake-S GT2 [UHD Graphics 630]\n01:00.0 VGA compatible controller: NVIDIA Corporation GA102 [GeForce RTX 3080]')"
+check 'a Radeon gets Vulkan' vulkan "$(backend_for '03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Vega 10 XTX [Radeon Pro WX 9100]')"
+check 'an Intel Arc card gets Vulkan' vulkan "$(backend_for '03:00.0 VGA compatible controller: Intel Corporation DG2 [Arc A770]')"
+check 'the Intel chip of the processor alone gets the CPU build' cpu "$(backend_for '00:02.0 VGA compatible controller: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics]')"
+check 'a server display chip gets the CPU build' cpu "$(backend_for '02:00.0 VGA compatible controller: ASPEED Technology, Inc. ASPEED Graphics Family')"
+check 'no display at all gets the CPU build' cpu "$(backend_for '')"
+
+# write_presets: the card's memory is guessed before the driver works, then read on the next run.
+pt=$(mktemp -d)
+presets() { # presets BACKEND RAM VRAM_READ [VRAM_GB] -> what it printed, models.ini in $pt
+  (CONF_DIR=$pt BACKEND=$1 RAM_GB=$2 VRAM_GB=${4:-} read_vram=$3; gpu_vram_gb() { echo "$read_vram"; }; write_presets 2>&1; echo "guessed=${PRESETS_GUESSED:-no}")
+}
+quant_in() { sed -n 's/^hf-repo = .*:\(.*\)/\1/p' "$pt/models.ini"; }
+out=$(presets cuda 16 '')
+check 'before the driver works the memory is guessed and marked' 'UD-IQ3_XXS|1|guessed=1' "$(quant_in)|$(grep -c "^$GUESS_MARK" "$pt/models.ini")|${out##*$'\n'}"
+out=$(presets cuda 16 10)
+check 'the next run reads the card and chooses again' 'UD-IQ4_XS|0|yes' "$(quant_in)|$(grep -c "^$GUESS_MARK" "$pt/models.ini")|$([ -e "$pt/models.ini.guessed" ] && echo yes)"
+out=$(presets cuda 16 12)
+check 'settings chosen from the real card are kept' 'UD-IQ4_XS|Keeping' "$(quant_in)|$(grep -o Keeping <<<"$out")"
+rm -f "$pt"/*
+presets cuda 16 '' 10 >/dev/null
+check 'VRAM_GB is used as given, not marked as a guess' 'UD-IQ4_XS|0' "$(quant_in)|$(grep -c "^$GUESS_MARK" "$pt/models.ini")"
+rm -f "$pt"/*
+out=$(presets cpu 32 '')
+check 'without a card nothing is guessed' 'UD-Q4_K_XL|guessed=no' "$(quant_in)|${out##*$'\n'}"
+rm -f "$pt"/*
+out=$(presets cpu 8 '')
+check 'a machine too small for Qwen 4 is told so' 1 "$(grep -c 'will not load here' <<<"$out")"
+rm -rf "$pt"
+
 two='Available devices:
   Vulkan0: Intel(R) UHD Graphics 630 (CML GT2) (31935 MiB, 31000 MiB free)
   Vulkan1: AMD Radeon Pro WX 9100 (RADV VEGA10) (16368 MiB, 16100 MiB free)'

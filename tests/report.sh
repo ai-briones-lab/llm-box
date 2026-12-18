@@ -49,6 +49,23 @@ if [ -n "${MODEL_LOADED:-}" ]; then
   out=$("$R" --speed 2>&1)
   ok 'the loaded model is named' "grep -q 'models .*$MODEL_LOADED (loaded)' <<<\"\$out\""
   ok '--speed measures it' "grep -q 'speed *$MODEL_LOADED: writes [0-9]* tokens/s, reads [0-9]* tokens/s' <<<\"\$out\""
+elif command -v node >/dev/null; then
+  # A stand-in router: one model loaded, fixed timings.
+  node -e '
+    const s = require("http").createServer((q, r) => {
+      r.setHeader("Content-Type", "application/json");
+      if (q.url === "/models") r.end(JSON.stringify({data: [{id: "fake", status: {value: "loaded"}}, {id: "other", status: {value: "unloaded"}}]}));
+      else if (q.url === "/v1/chat/completions") r.end(JSON.stringify({timings: {predicted_per_second: 41.7, prompt_per_second: 812.2}}));
+      else { r.statusCode = 404; r.end("{}"); }
+    });
+    s.listen(0, "127.0.0.1", () => console.log(s.address().port));' > "$t/port" &
+  fake=$!
+  for _ in $(seq 50); do [ -s "$t/port" ] && break; sleep 0.1; done
+  out=$(LLAMA_BASE_URL=http://127.0.0.1:$(cat "$t/port") "$R" --speed 2>&1)
+  kill $fake
+  ok 'the loaded model is named' 'grep -q "models *fake (loaded), other (unloaded)" <<<"$out"'
+  ok '--speed reports the router'\''s timings' 'grep -q "speed *fake: writes 42 tokens/s, reads 812 tokens/s" <<<"$out"'
+  ok 'a loaded model is not listed as a problem' '! grep -q "no model loaded" <<<"$out"'
 else
   out=$("$R" --speed 2>&1)
   ok 'without a router --speed says there is nothing to measure' 'grep -q "nothing to measure" <<<"$out"'

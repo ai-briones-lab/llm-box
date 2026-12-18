@@ -15,6 +15,7 @@ BACKEND=''
 NVIDIA_REPO=''
 WITH_AGENT=1
 REBOOT_NEEDED=''
+KEY_STATE=
 
 say() { printf '\n== %s\n' "$*"; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
@@ -50,9 +51,29 @@ detect_backend() {
 
 secure_boot_on() {
   local f
-  f=$(echo /sys/firmware/efi/efivars/SecureBoot-*)
+  f=$(echo "${EFIVARS:-/sys/firmware/efi/efivars}"/SecureBoot-*)
   [ -r "$f" ] && [ "$(od -An -t u1 -j4 -N1 "$f" | tr -d ' ')" = 1 ]
 }
+
+# With Secure Boot on, the kernel loads the driver only once DKMS's signing key is enrolled in
+# the firmware: mokutil queues it here, and the firmware asks to confirm at the next boot.
+enrol_dkms_key() {
+  local key=${DKMS_KEY:-/var/lib/dkms/mok.pub}
+  secure_boot_on || return 0
+  [ -r "$key" ] || { warn "Secure Boot is on but $key is missing: the driver will not load"; KEY_STATE=missing; return 0; }
+  command -v mokutil >/dev/null || apt_install mokutil
+  if mokutil --test-key "$key" 2>&1 | grep -q 'already'; then
+    echo 'The driver signing key is already enrolled (or queued).'; return 0
+  fi
+  if interactive; then
+    echo 'Secure Boot is on: the driver signing key must be enrolled.'
+    echo 'Choose a one-time password now; you type it again on the blue screen after the reboot.'
+    if mokutil --import "$key"; then KEY_STATE=queued; return 0; fi
+    warn 'mokutil did not queue the key'
+  fi
+  KEY_STATE=manual
+}
+interactive() { [ -t 0 ]; }
 
 install_nvidia_debian() {
   if ! apt-cache policy nvidia-kernel-dkms | grep -q 'Candidate: [0-9]'; then
@@ -85,7 +106,7 @@ install_gpu_driver() {
     cuda)
       if nvidia-smi >/dev/null 2>&1; then echo 'NVIDIA driver already works.'; return; fi
       if [ -n "$NVIDIA_REPO" ]; then install_nvidia_vendor; else install_nvidia_debian; fi
-      nvidia-smi >/dev/null 2>&1 || REBOOT_NEEDED=1 ;;
+      nvidia-smi >/dev/null 2>&1 || { REBOOT_NEEDED=1; enrol_dkms_key; } ;;
     vulkan)
       apt_install mesa-vulkan-drivers libvulkan1
       if lspci | grep -Ei 'vga|3d controller|display' | grep -Eqi 'amd|ati|radeon'; then
@@ -328,10 +349,17 @@ main() {
     if [ "$BACKEND" != cuda ]; then
       echo "The card's memory could not be read before the reboot. After it, redo the model settings:"
       echo "  sudo rm $CONF_DIR/models.ini && sudo ./install.sh"
-    elif secure_boot_on; then
-      echo 'Secure Boot is on: the driver module must be enrolled first, or it will not load:'
-      echo '  sudo mokutil --import /var/lib/dkms/mok.pub   (choose a password, reboot, confirm on the blue screen)'
     fi
+    case $KEY_STATE in
+      queued)
+        echo 'Secure Boot: at the reboot a blue screen (MOK management) appears. Choose: Enroll MOK,'
+        echo 'Continue, Yes, type the password you just chose, Reboot. Without it the driver will not load.' ;;
+      manual)
+        echo 'Secure Boot is on: enrol the driver key first, or the driver will not load:'
+        echo '  sudo mokutil --import /var/lib/dkms/mok.pub   (choose a password, reboot, confirm on the blue screen)' ;;
+      missing)
+        echo 'Secure Boot is on and DKMS made no signing key: the driver will not load. Send: sudo ./report.sh' ;;
+    esac
     if [ "$BACKEND" = cuda ]; then
       echo "If 'nvidia-smi' still fails after the reboot, the card is newer than Debian's driver:"
       echo '  sudo ./install.sh --nvidia-repo   (adds the NVIDIA package repository), then reboot again.'

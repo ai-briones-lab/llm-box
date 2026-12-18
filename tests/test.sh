@@ -27,6 +27,22 @@ check 'the memory of an AMD card is read from the kernel driver' 16 "$(PATH=/non
 check 'no readable card gives nothing' '' "$(SYS_DRM=$drm/none gpu_vram_gb)"
 rm -rf "$drm"
 
+# enrol_dkms_key with a stand-in mokutil that logs its calls.
+kt=$(mktemp -d); mkdir "$kt/bin" "$kt/efi"; echo key > "$kt/mok.pub"
+printf '#!/bin/bash\necho "$*" >> %s/calls\n[ "$1" = --test-key ] && cat %s/enrolled 2>/dev/null\nexit 0\n' "$kt" "$kt" > "$kt/bin/mokutil"; chmod +x "$kt/bin/mokutil"
+enrol() { (PATH=$kt/bin:$PATH EFIVARS=$kt/efi DKMS_KEY=$kt/mok.pub; tty=$1; interactive() { [ "$tty" = yes ]; }
+  apt_install() { :; }; enrol_dkms_key >/dev/null 2>&1; echo "${KEY_STATE:-none}"); }
+check 'without Secure Boot no key is enrolled' 'none' "$(enrol yes; cat "$kt/calls" 2>/dev/null)"
+printf '\x07\x00\x00\x00\x01' > "$kt/efi/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+check 'with Secure Boot the key is queued for the next boot' "queued|--import $kt/mok.pub" "$(enrol yes)|$(grep import "$kt/calls")"
+rm -f "$kt/calls"
+check 'without a terminal it says to run mokutil by hand' 'manual|' "$(enrol no)|$(grep import "$kt/calls" || true)"
+echo "$kt/mok.pub is already enrolled" > "$kt/enrolled"; rm -f "$kt/calls"
+check 'a key already enrolled is left alone' 'none|' "$(enrol yes)|$(grep import "$kt/calls" || true)"
+rm "$kt/mok.pub" "$kt/enrolled"
+check 'a missing key is reported' 'missing' "$(enrol yes)"
+rm -rf "$kt"
+
 two='Available devices:
   Vulkan0: Intel(R) UHD Graphics 630 (CML GT2) (31935 MiB, 31000 MiB free)
   Vulkan1: AMD Radeon Pro WX 9100 (RADV VEGA10) (16368 MiB, 16100 MiB free)'

@@ -18,7 +18,9 @@ measures the loaded model.
 ## What `install.sh` does
 
 1. Finds the graphics card. NVIDIA: installs Debian's driver (non-free, headless) and the
-   CUDA build of llama.cpp. AMD/Intel: Mesa Vulkan, the Radeon firmware and the
+   CUDA build of llama.cpp. With Secure Boot on, it also queues the driver's signing key
+   (`mokutil --import`: you choose a one-time password, then confirm it on the blue screen
+   at the next boot; Enroll MOK, Continue, Yes). AMD/Intel: Mesa Vulkan, the Radeon firmware and the
    Vulkan build; next to an integrated Intel chip, models go on the card only. None: CPU build.
 2. Installs the newest [llama.cpp](https://github.com/ggml-org/llama.cpp) release build
    (checksum verified) in `/opt/llama.cpp`, command `llama`.

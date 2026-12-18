@@ -6,8 +6,9 @@ serves open-weight models locally and lets a coding agent work on it while you a
 ```sh
 sudo apt install git          # as root if sudo is not there yet
 git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
-sudo ./install.sh             # if it says to reboot: reboot, then run it once more
-model get qwen4               # downloads 23 to 36 GB, then loads it
+sudo ./install.sh             # reboot if it says so (graphics driver)
+model list                    # the sizes of Qwen 4 and which ones fit this machine
+model get qwen4               # the largest that fits: downloads 23 to 36 GB, then loads it
 ```
 
 Something not working, or someone helping you from a distance? `sudo ./report.sh` prints
@@ -28,11 +29,12 @@ measures the loaded model.
 3. Creates the service `llama` (user `llm`, no login): the llama.cpp *router* on
    `127.0.0.1:9931`. It loads one model at a time, on demand. Models are stored in
    `/srv/llm/huggingface`.
-4. Writes `/etc/llm-box/models.ini` with a `qwen4` entry: the Qwen4-35B-A3B quant that fits
-   your RAM and card (4-bit from 24 GB of RAM with an 8 GB card, 3-bit with 16 GB; without a
-   card, 4-bit from 29 GB of RAM; below about 16 GB it warns that Qwen 4 will not fit).
-   Before a new driver works, the card's memory cannot be read: it assumes 8 GB, and the
-   next run of `install.sh` reads the card and chooses again (or set `VRAM_GB=10`).
+4. Writes `/etc/llm-box/models.ini`, the settings of the models. Qwen 4 is not in it yet:
+   `model get qwen4` adds it, once the graphics driver works, with the largest Qwen4-35B-A3B
+   quant that fits the RAM and the card (4-bit from 24 GB of RAM with an 8 GB card, 3-bit
+   with 16 GB; without a card, 4-bit from 29 GB of RAM; none below 16 GB).
+   `model get qwen4:UD-IQ3_XXS` chooses a size by hand; `model list` shows them all, with
+   what each runs on here (card, card + RAM, processor + RAM, too big).
 5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
    and a user `agent` without sudo to run it.
 
@@ -46,7 +48,8 @@ llama.cpp build.
 ## Models
 
 ```sh
-model list
+model list                # models of the service; Qwen 4 sizes for this machine
+model get qwen4:UD-IQ2_XXS   # another size of Qwen 4 (writes it in models.ini, may ask sudo)
 model get ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M   # any GGUF repository on Hugging Face
 model load qwen4          # switch model
 model ask qwen4 "Bonjour ?"

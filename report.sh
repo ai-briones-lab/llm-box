@@ -62,8 +62,8 @@ llama_part() {
   if [ ! -x "$bin" ]; then
     line llama 'not installed'; problem 'llama.cpp missing: sudo ./install.sh'; return
   fi
-  ver=$("$bin" --version 2>&1 | grep -m1 -o 'version: [^ ]*' || true)
-  line llama "${ver:-version ?} ($(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null || echo '?') build)"
+  ver=$("$bin" --version 2>&1 | grep -m1 -o 'build [0-9]*' || true)
+  line llama "${ver:-build ?}, $(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null || echo '?') version"
   devs=$("$bin" --list-devices 2>/dev/null | sed -n 's/^ *\([A-Za-z]*[0-9]*: .*\)/\1/p' | head -3)
   [ -n "$devs" ] || { devs='none (runs on the processor only)'
     [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" = cpu ] || problem 'llama.cpp sees no graphics card'; }
@@ -87,9 +87,6 @@ service_part() {
     line models "the router does not answer on $URL"
   fi
   [ -r "$INI" ] && line presets "$(grep -oE '^\[[^]*]+\]|^hf-repo *= *.*' "$INI" | sed 's/^hf-repo *= *//' | paste -sd' ' | cut -c1-150)"
-  if grep -q "^; llm-box: guessed" "$INI" 2>/dev/null; then
-    problem "Qwen 4's size was chosen before the card could be read: sudo ./install.sh once more"
-  fi
 }
 
 agent_part() {

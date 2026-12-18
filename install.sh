@@ -7,6 +7,8 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# gpu_vram_gb, shared with the model command.
+. "$HERE/bin/model"
 LLAMA_ROOT=/opt/llama.cpp
 LLM_HOME=/srv/llm
 CONF_DIR=/etc/llm-box
@@ -16,32 +18,11 @@ NVIDIA_REPO=''
 WITH_AGENT=1
 REBOOT_NEEDED=''
 KEY_STATE=
-PRESETS_GUESSED=''
-GUESS_MARK='; llm-box: guessed'
 
 say() { printf '\n== %s\n' "$*"; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
 fail() { printf 'install.sh failed: %s\n' "$*" >&2; exit 1; }
 apt_install() { DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"; }
-
-# Resident size (GB, VRAM + RAM, the n-gram table stays on disk) and download size of the
-# Unsloth Qwen4-35B-A3B quants, from https://unsloth.ai/docs/models/qwen4 (2026-12-08).
-QWEN4_QUANTS='UD-Q4_K_XL 24.7 36.2
-UD-IQ4_XS 20.5 32.0
-UD-IQ3_XXS 17.2 28.7
-UD-IQ2_M 15.1 26.6
-UD-IQ2_XXS 11.9 23.4'
-
-# pick_qwen4_quant RAM_GB VRAM_GB -> "QUANT DOWNLOAD_GB", the best quant that fits.
-# 4 GB of RAM stay for the system and 1 GB of VRAM for the context.
-pick_qwen4_quant() {
-  local ram=$1 vram=$2
-  awk -v ram="$ram" -v vram="$vram" '
-    BEGIN { budget = (ram > 4 ? ram - 4 : 0) + (vram > 1 ? vram - 1 : 0) }
-    { last = $1 " " $3 }
-    !found && $2 <= budget { print $1, $3; found = 1 }
-    END { if (!found) print last }' <<<"$QWEN4_QUANTS"
-}
 
 detect_backend() {
   local gpus
@@ -125,16 +106,6 @@ install_gpu_driver() {
   esac
 }
 
-# Memory of the largest card in GB: NVIDIA through its tool, AMD through the kernel driver.
-gpu_vram_gb() {
-  local mib
-  mib=$({
-    nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | grep -E '^[0-9]+$' || true
-    cat "${SYS_DRM:-/sys/class/drm}"/card*/device/mem_info_vram_total 2>/dev/null | awk '{printf "%d\n", $1 / 1048576}' || true
-  } | sort -n | tail -1)
-  [ -z "$mib" ] || awk -v m="$mib" 'BEGIN {printf "%d", m / 1024 + 0.5}'
-}
-
 # Reads the output of 'llama-server --list-devices'. When a real card sits next to an
 # integrated Intel chip, prints the card's name: otherwise llama.cpp spreads the model over
 # both and the slow chip sets the pace. The chip reports shared RAM, so size cannot decide.
@@ -196,65 +167,22 @@ install_llama() {
 
 write_presets() {
   install -d "$CONF_DIR"
-  local ram vram quant size device='' guessed=''
-  vram=$(gpu_vram_gb)
-  if [ -e "$CONF_DIR/models.ini" ]; then
-    # A first run before the driver worked had to guess the card's memory: size again now.
-    if grep -q "^$GUESS_MARK" "$CONF_DIR/models.ini" && { [ "${vram:-0}" != 0 ] || [ -n "${VRAM_GB:-}" ]; }; then
-      cp "$CONF_DIR/models.ini" "$CONF_DIR/models.ini.guessed"
-      echo "The card's memory can be read now: model settings written again ($CONF_DIR/models.ini.guessed keeps the old ones)."
-    else
-      echo "Keeping $CONF_DIR/models.ini."; return
-    fi
-  fi
-  ram=${RAM_GB:-$(awk '/MemTotal/ {printf "%d", $2 / 1048576 + 0.5}' /proc/meminfo)}
+  if [ -e "$CONF_DIR/models.ini" ]; then echo "Keeping $CONF_DIR/models.ini."; return; fi
+  local device=''
   if [ "$BACKEND" = vulkan ]; then
     device=$("$LLAMA_ROOT/current/llama-server" --list-devices 2>/dev/null | pick_vulkan_device) || true
     [ -z "$device" ] || echo "Several graphics devices: models go on $device only."
-  fi
-  if [ -z "$vram" ] || [ "$vram" = 0 ]; then
-    if [ "$BACKEND" = cpu ]; then vram=0
-    elif [ -n "${VRAM_GB:-}" ]; then vram=$VRAM_GB
-    else
-      vram=8; guessed=1; PRESETS_GUESSED=1
-      echo "Could not read the card's memory yet: assuming $vram GB (install.sh corrects it when run again once the driver works, or set VRAM_GB)."
-    fi
-  fi
-  read -r quant size <<<"$(pick_qwen4_quant "$ram" "$vram")"
-  echo "RAM $ram GB, VRAM $vram GB -> Qwen4-35B-A3B $quant (download $size GB)."
-  # Same budget as pick_qwen4_quant; 12 = the smallest quant.
-  if [ $(( (ram > 4 ? ram - 4 : 0) + (vram > 1 ? vram - 1 : 0) )) -lt 12 ]; then
-    warn "even the smallest Qwen 4 needs about 16 GB of RAM (less with a graphics card): it will not load here. Use a smaller model, e.g. model get ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M"
   fi
   cat > "$CONF_DIR/models.ini" <<EOF
 version = 1
 
 ; One section per model. Keys are llama.cpp options without the leading dashes
 ; (see: llama serve --help). After editing: model reload
+; Qwen 4 is added by "model get qwen4", which chooses its size for this machine (model list).
 [*]
 dedup-cache-models = true
 parallel = 1
 ${device:+device = $device}
-
-; Qwen4-35B-A3B, settings from https://unsloth.ai/docs/models/qwen4
-; The quant was chosen by install.sh for $ram GB of RAM and $vram GB of VRAM.
-${guessed:+$GUESS_MARK (card memory unknown at install: run install.sh again once the driver works)
-}; llama.cpp decides by itself how much goes on the card (--fit). Do not add an "ot" (override
-; tensor) line: it switches that off, and the whole model then overflows the card (measured on a
-; 16 GB Radeon: 8 tokens/s instead of 20). To tune by hand: n-cpu-moe = N (expert weights of the
-; first N layers stay in RAM).
-[qwen4]
-hf-repo = unsloth/Qwen4-35B-A3B-GGUF:$quant
-load-mode = mmap
-lazy-mode = on
-; no image input: the projector would take 0.9 GB of the card
-no-mmproj = true
-c = 32768
-temp = 1.0
-top-p = 0.95
-top-k = 20
-min-p = 0.0
-; faster, no thinking: reasoning = off, temp = 0.7, top-p = 0.8, presence-penalty = 1.5
 EOF
 }
 
@@ -368,10 +296,6 @@ main() {
   say 'Done'
   if [ -n "$REBOOT_NEEDED" ]; then
     echo 'The graphics driver was installed: REBOOT NOW (sudo reboot). The service starts by itself afterwards.'
-    if [ -n "$PRESETS_GUESSED" ]; then
-      echo "After the reboot, run 'sudo ./install.sh' once more: it reads the card's memory and"
-      echo 'chooses the size of Qwen 4 for it. Do that before "model get qwen4".'
-    fi
     case $KEY_STATE in
       queued)
         echo 'Secure Boot: at the reboot a blue screen (MOK management) appears. Choose: Enroll MOK,'
@@ -389,7 +313,8 @@ main() {
     echo 'Then:'
   fi
   cat <<EOF
-  model get qwen4      download and load Qwen 4 (large: see the size above)
+  model list           the sizes of Qwen 4 and which ones fit this machine
+  model get qwen4      chooses the largest size that fits, downloads it (23 to 36 GB) and loads it
   model status         service, card memory, disk
   agent-shell          a terminal as user 'agent' inside tmux; start the agent with: pi
                        (the first time, type /model in Pi and press Enter on qwen4)

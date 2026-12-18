@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# tests/test.sh            the quant choice (no network, no root)
+# tests/test.sh            choices of install.sh and bin/model, report.sh, vpn (no network, no root)
 # LLAMA_BIN=/path/to/llama tests/test.sh
 #                          also drives bin/model against a real router with a 0.5 GB model
 set -euo pipefail
@@ -16,7 +16,7 @@ check '32 GB RAM + 8 GB card takes the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qw
 check '24 GB RAM + 8 GB card still takes it'        'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 24 8)"
 check '16 GB RAM + 8 GB card takes the 3-bit quant' 'UD-IQ3_XXS 28.7' "$(pick_qwen4_quant 16 8)"
 check '16 GB RAM without a card'                    'UD-IQ2_XXS 23.4' "$(pick_qwen4_quant 16 0)"
-check 'too little memory falls back to the smallest' 'UD-IQ2_XXS 23.4' "$(pick_qwen4_quant 8 8)"
+check 'too little memory: no size fits' '' "$(pick_qwen4_quant 8 8)"
 check '64 GB RAM does not go above the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 64 8)"
 
 check '31 GB RAM + 16 GB card takes the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 31 16)"
@@ -52,28 +52,41 @@ check 'the Intel chip of the processor alone gets the CPU build' cpu "$(backend_
 check 'a server display chip gets the CPU build' cpu "$(backend_for '02:00.0 VGA compatible controller: ASPEED Technology, Inc. ASPEED Graphics Family')"
 check 'no display at all gets the CPU build' cpu "$(backend_for '')"
 
-# write_presets: the card's memory is guessed before the driver works, then read on the next run.
-pt=$(mktemp -d)
-presets() { # presets BACKEND RAM VRAM_READ [VRAM_GB] -> what it printed, models.ini in $pt
-  (CONF_DIR=$pt BACKEND=$1 RAM_GB=$2 VRAM_GB=${4:-} read_vram=$3; gpu_vram_gb() { echo "$read_vram"; }; write_presets 2>&1; echo "guessed=${PRESETS_GUESSED:-no}")
+# model get qwen4 chooses the size; model list says what fits. Stand-ins for the machine.
+mt=$(mktemp -d); mkdir -p "$mt/llama/current"
+printf 'version = 1\n[*]\nparallel = 1\n' > "$mt/models.ini"
+in_model() { # in_model BACKEND RAM CARD_READ COMMAND...: runs a function of bin/model on $mt
+  local backend=$1 ram=$2 read_card=$3; shift 3
+  echo "$backend" > "$mt/llama/current/.backend"
+  (LLAMA_ROOT=$mt/llama INI=$mt/models.ini RAM_GB=$ram VRAM_GB=''
+   gpu_vram_gb() { echo "$read_card"; }; api() { :; }; "$@") 2>&1
 }
-quant_in() { sed -n 's/^hf-repo = .*:\(.*\)/\1/p' "$pt/models.ini"; }
-out=$(presets cuda 16 '')
-check 'before the driver works the memory is guessed and marked' 'UD-IQ3_XXS|1|guessed=1' "$(quant_in)|$(grep -c "^$GUESS_MARK" "$pt/models.ini")|${out##*$'\n'}"
-out=$(presets cuda 16 10)
-check 'the next run reads the card and chooses again' 'UD-IQ4_XS|0|yes' "$(quant_in)|$(grep -c "^$GUESS_MARK" "$pt/models.ini")|$([ -e "$pt/models.ini.guessed" ] && echo yes)"
-out=$(presets cuda 16 12)
-check 'settings chosen from the real card are kept' 'UD-IQ4_XS|Keeping' "$(quant_in)|$(grep -o Keeping <<<"$out")"
-rm -f "$pt"/*
-presets cuda 16 '' 10 >/dev/null
-check 'VRAM_GB is used as given, not marked as a guess' 'UD-IQ4_XS|0' "$(quant_in)|$(grep -c "^$GUESS_MARK" "$pt/models.ini")"
-rm -f "$pt"/*
-out=$(presets cpu 32 '')
-check 'without a card nothing is guessed' 'UD-Q4_K_XL|guessed=no' "$(quant_in)|${out##*$'\n'}"
-rm -f "$pt"/*
-out=$(presets cpu 8 '')
-check 'a machine too small for Qwen 4 is told so' 1 "$(grep -c 'will not load here' <<<"$out")"
-rm -rf "$pt"
+hf_repo() { grep '^hf-repo' "$mt/models.ini" | paste -sd' '; }
+check 'a 10 GB card cannot hold even the smallest Qwen 4 alone' 'card + RAM' "$(runs_on 11.9 32 10)"
+check 'a 24 GB card holds the 4-bit-XS one alone' 'card' "$(runs_on 20.5 32 24)"
+check 'without a card it runs on the processor' 'processor + RAM' "$(runs_on 11.9 32 0)"
+check 'too big is said' 'too big' "$(runs_on 24.7 16 0)"
+in_model cuda 32 10 choose_qwen4 qwen4 >/dev/null
+check 'get qwen4 writes the largest size that fits' "hf-repo = $QWEN4_REPO:UD-Q4_K_XL" "$(hf_repo)"
+check 'and keeps the settings that were there' 1 "$(grep -c '^parallel = 1' "$mt/models.ini")"
+before=$(md5sum < "$mt/models.ini")
+in_model cuda 8 10 choose_qwen4 qwen4 >/dev/null
+check 'a size already chosen is kept' "$before" "$(md5sum < "$mt/models.ini")"
+in_model cuda 32 10 choose_qwen4 qwen4:UD-IQ2_XXS >/dev/null
+check 'get qwen4:SIZE changes the size in the same section' "hf-repo = $QWEN4_REPO:UD-IQ2_XXS|1|1" \
+  "$(hf_repo)|$(grep -c '^\[qwen4\]' "$mt/models.ini")|$(grep -c '^c = 32768' "$mt/models.ini")"
+check 'an unknown size is refused' 1 "$(in_model cuda 32 10 choose_qwen4 qwen4:Q9 | grep -c 'has no size Q9')"
+check 'the table marks the size in use and the largest that fits' 'card + RAM largest that fits|card + RAM in use' \
+  "$(in_model cuda 32 10 qwen4_table | awk '/qwen4:UD-Q4_K_XL|qwen4:UD-IQ2_XXS/ {$1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print}' | paste -sd'|')"
+check 'the CPU build counts no card' 1 "$(in_model cpu 32 10 qwen4_table | grep -c 'no graphics card in use')"
+printf 'version = 1\n[*]\n' > "$mt/models.ini"
+check 'an unreadable card stops the automatic choice' 1 "$(in_model cuda 32 '' choose_qwen4 qwen4 | grep -c 'driver not working')"
+in_model cuda 32 '' choose_qwen4 qwen4:UD-IQ3_XXS >/dev/null
+check 'but a size can still be given' "hf-repo = $QWEN4_REPO:UD-IQ3_XXS" "$(hf_repo)"
+printf 'version = 1\n[*]\n' > "$mt/models.ini"
+check 'a machine too small for Qwen 4 is told so' 1 "$(in_model cpu 8 '' choose_qwen4 qwen4 | grep -c 'no size of Qwen 4 fits')"
+check 'and nothing is written' '' "$(hf_repo)"
+rm -rf "$mt"
 
 two='Available devices:
   Vulkan0: Intel(R) UHD Graphics 630 (CML GT2) (31935 MiB, 31000 MiB free)

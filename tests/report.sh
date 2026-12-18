@@ -16,7 +16,7 @@ stub ip 'echo "wg0 UNKNOWN 10.9.0.1/24"'
 stub wg 'case "$*" in "show wg0 peers") echo SECRETPEERKEYaaaa=; echo SECRETPEERKEYbbbb= ;; "show wg0 latest-handshakes") printf "SECRETPEERKEYaaaa=\t1734500000\nSECRETPEERKEYbbbb=\t0\n" ;; esac'
 stub ss 'echo "LISTEN 0 4096 127.0.0.1:9931 0.0.0.0:*"; echo "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"'
 stub systemctl 'case $1 in is-active) echo active ;; is-enabled) echo enabled ;; esac'
-printf '#!/bin/bash\ncase $1 in --version) echo "version: 13435 (abc)" ;; --list-devices) printf "Available devices:\\n  CUDA0: NVIDIA GeForce RTX 3080 (10240 MiB, 9800 MiB free)\\n" ;; esac\n' \
+printf '#!/bin/bash\ncase $1 in --version) echo "version: 1.2.0-dev (build 13435, commit 0c93da0d7)" ;; --list-devices) printf "Available devices:\\n  CUDA0: NVIDIA GeForce RTX 3080 (10240 MiB, 9800 MiB free)\\n" ;; esac\n' \
   > "$t/llama/current/llama-server"; chmod +x "$t/llama/current/llama-server"; echo cuda > "$t/llama/current/.backend"
 export PATH="$t/bin:$PATH" EFIVARS="$t/efi" LLAMA_ROOT="$t/llama" LLM_BOX_INI="$t/none"
 export LLAMA_BASE_URL=${LLAMA_BASE_URL:-http://127.0.0.1:1}
@@ -33,16 +33,13 @@ ok 'no WireGuard key is printed' '! grep -q SECRET <<<"$out"'
 ok 'the devices are counted, and the ones seen' 'grep -q "10.9.0.1/24, 2 device(s), 1 seen" <<<"$out"'
 ok 'what listens outside the machine is shown' 'grep -q "listens *0.0.0.0:22$" <<<"$out"'
 ok 'the card seen by llama.cpp is shown' 'grep -q "device *CUDA0: NVIDIA GeForce RTX 3080" <<<"$out"'
+ok 'the llama.cpp build is shown' 'grep -q "llama *build 13435, cuda version" <<<"$out"'
 ok 'it fits on one screen' '[ "$(wc -l <<<"$out")" -le 30 ]'
 
 printf '\x07\x00\x00\x00\x01' > "$t/efi/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 out=$("$R" 2>&1)
 ok 'with Secure Boot on it says to enrol the key' 'grep -q "mokutil --import" <<<"$out"'
 rm "$t/efi/"*
-
-printf "[qwen4]\n; llm-box: guessed (card memory unknown)\nhf-repo = x:UD-IQ3_XXS\n" > "$t/models.ini"
-out=$(LLM_BOX_INI=$t/models.ini "$R" 2>&1)
-ok 'settings chosen on a guess say to run install.sh again' 'grep -q "install.sh once more" <<<"$out"'
 
 stub nvidia-smi 'echo "NVIDIA GeForce RTX 3080, 550.163.01, 812 MiB, 10240 MiB, 41"'
 out=$("$R" 2>&1)

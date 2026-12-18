@@ -5,12 +5,24 @@ set -euo pipefail
 
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
 INI=${LLM_BOX_INI:-/etc/llm-box/models.ini}
+LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
+
+# Qwen4-35B-A3B quants by Unsloth: name, resident size in GB (card + RAM; the n-gram table
+# stays on disk), download size in GB. From https://unsloth.ai/docs/models/qwen4 (2026-12-08).
+QWEN4_REPO=unsloth/Qwen4-35B-A3B-GGUF
+QWEN4_QUANTS='UD-Q4_K_XL 24.7 36.2
+UD-IQ4_XS 20.5 32.0
+UD-IQ3_XXS 17.2 28.7
+UD-IQ2_M 15.1 26.6
+UD-IQ2_XXS 11.9 23.4'
 
 usage() {
   cat <<'EOF'
-model list                     models the router knows, and their state
+model list                     models the router knows, and the sizes of Qwen 4 that fit this machine
 model get NAME                 download a model, then load it
-                               NAME = a section of models.ini (qwen4) or a Hugging Face
+                               qwen4: the largest size of Qwen 4 that fits this machine;
+                               qwen4:SIZE: that size (model list shows them);
+                               another section of models.ini, or a Hugging Face
                                repository: owner/repo[:quant], e.g. ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M
 model load NAME                load a model (the one loaded before is unloaded)
 model unload NAME              free the memory
@@ -27,6 +39,127 @@ post() { api -H 'Content-Type: application/json' -d "$2" "$URL$1"; }
 body() { jq -cn --arg m "$1" '{model: $m}'; }
 state() { api "$URL/models" | jq -r --arg m "$1" '.data[] | select(.id == $m) | .status.value'; }
 up() { api "$URL/health" >/dev/null 2>&1 || fail "the router does not answer on $URL (systemctl status llama)"; }
+
+ram_gb() { echo "${RAM_GB:-$(awk '/MemTotal/ {printf "%d", $2 / 1048576 + 0.5}' /proc/meminfo)}"; }
+
+# Memory of the largest card in GB: NVIDIA through its tool, AMD through the kernel driver.
+gpu_vram_gb() {
+  local mib
+  mib=$({
+    nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | grep -E '^[0-9]+$' || true
+    cat "${SYS_DRM:-/sys/class/drm}"/card*/device/mem_info_vram_total 2>/dev/null | awk '{printf "%d\n", $1 / 1048576}' || true
+  } | sort -n | tail -1)
+  [ -z "$mib" ] || awk -v m="$mib" 'BEGIN {printf "%d", m / 1024 + 0.5}'
+}
+
+# Card memory for the models: 0 with the CPU build of llama.cpp, empty when a card is there but
+# its memory cannot be read (driver not working yet). VRAM_GB overrides.
+card_gb() {
+  if [ -n "${VRAM_GB:-}" ]; then echo "$VRAM_GB"
+  elif [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" = cpu ]; then echo 0
+  else gpu_vram_gb; fi
+}
+
+# What a model of RESIDENT GB runs on: 4 GB of RAM stay for the system, 1 GB of the card for
+# the context. llama.cpp's --fit splits a model between card and RAM by itself.
+runs_on() { # RESIDENT RAM_GB CARD_GB
+  awk -v s="$1" -v ram="$2" -v card="$3" 'BEGIN {
+    c = card > 1 ? card - 1 : 0; r = ram > 4 ? ram - 4 : 0
+    if (c > 0 && s <= c) print "card"
+    else if (s <= c + r) print (c > 0 ? "card + RAM" : "processor + RAM")
+    else print "too big" }'
+}
+
+# pick_qwen4_quant RAM_GB CARD_GB -> "QUANT DOWNLOAD_GB", the largest quant that fits, or nothing.
+pick_qwen4_quant() {
+  local quant resident download
+  while read -r quant resident download; do
+    [ "$(runs_on "$resident" "$1" "$2")" = 'too big' ] || { echo "$quant $download"; return; }
+  done <<<"$QWEN4_QUANTS"
+}
+
+ini_quant() { # the quant of the [qwen4] section of models.ini, empty if there is none
+  awk '/^\[/ {in4 = ($0 == "[qwen4]")} in4 && /^hf-repo *=/ {n = split($0, a, ":"); print a[n]}' "$INI" 2>/dev/null
+}
+
+qwen4_section() {
+  cat <<EOF
+
+; Qwen4-35B-A3B, settings from https://unsloth.ai/docs/models/qwen4. Size chosen by
+; "model get qwen4"; another size: model get qwen4:SIZE (model list shows them).
+; llama.cpp decides by itself how much goes on the card (--fit). Do not add an "ot" (override
+; tensor) line: it switches that off, and the whole model then overflows the card (measured on a
+; 16 GB Radeon: 8 tokens/s instead of 20). To tune by hand: n-cpu-moe = N (expert weights of the
+; first N layers stay in RAM).
+[qwen4]
+hf-repo = $QWEN4_REPO:$1
+load-mode = mmap
+lazy-mode = on
+; no image input: the projector would take 0.9 GB of the card
+no-mmproj = true
+c = 32768
+temp = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0.0
+; faster, no thinking: reasoning = off, temp = 0.7, top-p = 0.8, presence-penalty = 1.5
+EOF
+}
+
+# Writes the [qwen4] section with QUANT: a new section, or the hf-repo line of the one there.
+write_qwen4() {
+  local new
+  if [ -n "$(ini_quant)" ]; then
+    new=$(awk -v repo="$QWEN4_REPO:$1" '/^\[/ {in4 = ($0 == "[qwen4]")}
+      in4 && /^hf-repo *=/ {print "hf-repo = " repo; next} {print}' "$INI")
+  else
+    new="$(cat "$INI")"$'\n'"$(qwen4_section "$1")"
+  fi
+  if [ -w "$INI" ]; then printf '%s\n' "$new" > "$INI"
+  else
+    echo "Writing the choice in $INI (needs sudo)."
+    printf '%s\n' "$new" | sudo tee "$INI" >/dev/null
+  fi
+}
+
+# model get qwen4[:QUANT]: decides the size and writes it in models.ini before the download.
+choose_qwen4() {
+  local want=${1#qwen4} cur ram card download
+  want=${want#:}
+  cur=$(ini_quant)
+  ram=$(ram_gb); card=$(card_gb)
+  if [ -z "$want" ]; then
+    [ -z "$cur" ] || return 0
+    [ -n "$card" ] || fail "cannot read the graphics card's memory (driver not working? sudo ./report.sh), or choose a size: model list"
+    read -r want download <<<"$(pick_qwen4_quant "$ram" "$card")"
+    [ -n "$want" ] || fail "no size of Qwen 4 fits $ram GB of RAM $( [ "$card" = 0 ] && echo "without a graphics card" || echo "and a $card GB card"): use a smaller model (model help)"
+    echo "RAM $ram GB, card $card GB: Qwen 4 $want ($(runs_on "$(awk -v q="$want" '$1 == q {print $2}' <<<"$QWEN4_QUANTS")" "$ram" "$card"), download $download GB)."
+  else
+    grep -q "^$want " <<<"$QWEN4_QUANTS" || fail "Qwen 4 has no size $want (model list)"
+  fi
+  [ "$want" != "$cur" ] || return 0
+  write_qwen4 "$want"
+  [ -z "$cur" ] || echo "If $cur was downloaded, its files stay on disk (model status shows the free space)."
+  api "$URL/models?reload=1" >/dev/null
+}
+
+qwen4_table() {
+  local ram card best cur quant resident download where mark
+  ram=$(ram_gb); card=$(card_gb); cur=$(ini_quant)
+  best=$(pick_qwen4_quant "$ram" "${card:-0}"); best=${best%% *}
+  if [ "$card" = 0 ]; then echo "Qwen 4 on this machine (RAM $ram GB, no graphics card in use):"
+  elif [ -n "$card" ]; then echo "Qwen 4 on this machine (RAM $ram GB, card $card GB):"
+  else echo "Qwen 4 on this machine (RAM $ram GB, card memory unknown: driver not working?):"; fi
+  printf '  %-22s %7s %9s  %-16s\n' NAME 'MEMORY' 'DOWNLOAD' 'RUNS ON'
+  while read -r quant resident download; do
+    if [ -n "$card" ]; then where=$(runs_on "$resident" "$ram" "$card"); else where='?'; fi
+    mark=''
+    [ "$quant" != "$best" ] || [ -z "$card" ] || mark='largest that fits'
+    [ "$quant" != "$cur" ] || mark="in use${mark:+, $mark}"
+    printf '  %-22s %5s GB %6s GB  %-16s %s\n' "qwen4:$quant" "$resident" "$download" "$where" "$mark"
+  done <<<"$QWEN4_QUANTS"
+  echo '  "card" is fastest; "+ RAM" works, slower. Choose: model get qwen4 (largest that fits) or qwen4:NAME'
+}
 
 # Follow the router's events for one model until it is loaded, downloaded, or has failed.
 follow() {
@@ -66,47 +199,58 @@ load() {
   wait $pid
 }
 
-cmd=${1:-help}; name=${2:-}
-case $cmd in
-  list)
-    up; api "$URL/models" | jq -r '.data[] | "\(.status.value)\t\(.id)"' | sort -k2 | column -t -s $'\t' ;;
-  get)
-    [ -n "$name" ] || fail 'which model? (model help)'
-    up
-    if [ -z "$(state "$name")" ]; then
-      [[ $name == */* ]] || fail "$name is neither a section of $INI nor an owner/repo name"
-      follow "$name" downloaded &
-      pid=$!
-      sleep 0.5
-      post '/models' "$(body "$name")" >/dev/null || { kill $pid 2>/dev/null; fail "the router refused to download $name"; }
-      wait $pid
-      # The router names a download owner/repo:QUANT.
-      name=$(api "$URL/models?reload=1" | jq -r --arg m "$name" '[.data[].id | select(. == $m or startswith($m + ":"))][0] // empty')
-      [ -n "$name" ] || fail 'the download is not in the list (model list)'
-    fi
-    load "$name" ;;
-  load) [ -n "$name" ] || fail 'which model?'; up; load "$name" ;;
-  unload)
-    [ -n "$name" ] || fail 'which model?'; up
-    post '/models/unload' "$(body "$name")" >/dev/null
-    for _ in $(seq 60); do [ "$(state "$name")" = unloaded ] && break; sleep 0.5; done
-    echo "$name: $(state "$name")" ;;
-  rm)
-    [ -n "$name" ] || fail 'which model?'; up
-    api -X DELETE -G --data-urlencode "model=$name" "$URL/models" >/dev/null ||
-      fail "could not delete $name (a model of models.ini is removed by deleting its section; its files are under the service's Hugging Face cache)"
-    echo "$name deleted." ;;
-  reload) up; api "$URL/models?reload=1" >/dev/null; echo 'models.ini read again.' ;;
-  status)
-    systemctl is-active llama.service 2>/dev/null | sed 's/^/service: /' || true
-    api "$URL/models" 2>/dev/null | jq -r '.data[] | select(.status.value != "unloaded") | "\(.status.value): \(.id)"' || echo "the router does not answer on $URL"
-    nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/card: /' || true
-    free -g | awk '/^Mem/ {print "RAM: " $3 " GB used of " $2 " GB"}'
-    df -h --output=avail,target /srv 2>/dev/null | awk 'NR == 2 {print "disk: " $1 " free on " $2}' ;;
-  ask)
-    [ -n "${3:-}" ] || fail 'usage: model ask NAME "question"'; up
-    TIMEOUT=1800 post '/v1/chat/completions' "$(jq -cn --arg m "$name" --arg q "$3" '{model: $m, messages: [{role: "user", content: $q}]}')" |
-      jq -r '"\(.choices[0].message.content)\n(\(.timings.predicted_per_second | round) tokens/s)"' ;;
-  help|-h|--help) usage ;;
-  *) usage >&2; exit 1 ;;
-esac
+main() {
+  local cmd=${1:-help} name=${2:-} pid
+  case $cmd in
+    list)
+      if api "$URL/health" >/dev/null 2>&1; then
+        echo 'Known by the model service:'
+        api "$URL/models" | jq -r '.data[] | "  \(.status.value)\t\(.id)"' | sort -k2 | column -t -s $'\t'
+      else
+        echo "The model service does not answer on $URL (systemctl status llama)."
+      fi
+      echo; qwen4_table ;;
+    get)
+      [ -n "$name" ] || fail 'which model? (model help)'
+      up
+      if [[ $name == qwen4 || $name == qwen4:* ]]; then choose_qwen4 "$name"; name=qwen4; fi
+      if [ -z "$(state "$name")" ]; then
+        [[ $name == */* ]] || fail "$name is neither a section of $INI nor an owner/repo name"
+        follow "$name" downloaded &
+        pid=$!
+        sleep 0.5
+        post '/models' "$(body "$name")" >/dev/null || { kill $pid 2>/dev/null; fail "the router refused to download $name"; }
+        wait $pid
+        # The router names a download owner/repo:QUANT.
+        name=$(api "$URL/models?reload=1" | jq -r --arg m "$name" '[.data[].id | select(. == $m or startswith($m + ":"))][0] // empty')
+        [ -n "$name" ] || fail 'the download is not in the list (model list)'
+      fi
+      load "$name" ;;
+    load) [ -n "$name" ] || fail 'which model?'; up; load "$name" ;;
+    unload)
+      [ -n "$name" ] || fail 'which model?'; up
+      post '/models/unload' "$(body "$name")" >/dev/null
+      for _ in $(seq 60); do [ "$(state "$name")" = unloaded ] && break; sleep 0.5; done
+      echo "$name: $(state "$name")" ;;
+    rm)
+      [ -n "$name" ] || fail 'which model?'; up
+      api -X DELETE -G --data-urlencode "model=$name" "$URL/models" >/dev/null ||
+        fail "could not delete $name (a model of models.ini is removed by deleting its section; its files are under the service's Hugging Face cache)"
+      echo "$name deleted." ;;
+    reload) up; api "$URL/models?reload=1" >/dev/null; echo 'models.ini read again.' ;;
+    status)
+      systemctl is-active llama.service 2>/dev/null | sed 's/^/service: /' || true
+      api "$URL/models" 2>/dev/null | jq -r '.data[] | select(.status.value != "unloaded") | "\(.status.value): \(.id)"' || echo "the router does not answer on $URL"
+      nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/card: /' || true
+      free -g | awk '/^Mem/ {print "RAM: " $3 " GB used of " $2 " GB"}'
+      df -h --output=avail,target /srv 2>/dev/null | awk 'NR == 2 {print "disk: " $1 " free on " $2}' ;;
+    ask)
+      [ -n "${3:-}" ] || fail 'usage: model ask NAME "question"'; up
+      TIMEOUT=1800 post '/v1/chat/completions' "$(jq -cn --arg m "$name" --arg q "$3" '{model: $m, messages: [{role: "user", content: $q}]}')" |
+        jq -r '"\(.choices[0].message.content)\n(\(.timings.predicted_per_second | round) tokens/s)"' ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 1 ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

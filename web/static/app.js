@@ -211,6 +211,7 @@ const chat = {
     if (this.ws) { this.ws.onclose = null; this.ws.close(); this.ws = null; }
     this.project = null;
     setBusy(false);
+    showUsage(null);
     setComposer(false);
   },
   open() {
@@ -253,7 +254,7 @@ const chat = {
       case 'response': return this.onResponse(rec);
       case 'llmbox_status': return this.onStatus(rec);
       case 'agent_start': setBusy(true); return;
-      case 'agent_settled': setBusy(false); this.live = null; return;
+      case 'agent_settled': setBusy(false); this.live = null; this.send({ type: 'get_session_stats' }); return;
       case 'message_start': return this.onMessageStart(rec.message);
       case 'message_update': return this.onMessageUpdate(rec.assistantMessageEvent);
       case 'message_end': return this.onMessageEnd(rec.message);
@@ -261,6 +262,7 @@ const chat = {
       case 'tool_execution_update': return this.onToolUpdate(rec);
       case 'tool_execution_end': return this.onToolEnd(rec);
       case 'compaction_start': sysLine('Compacting the conversation…'); return;
+      case 'compaction_end': this.send({ type: 'get_session_stats' }); return;
       case 'auto_retry_start': sysLine('Model error, retrying…'); return;
       default: return;
     }
@@ -276,12 +278,13 @@ const chat = {
     }
     if (!mine) return;
     const data = rec.data || {};
-    if (kind === 'get_messages') this.renderHistory(data.messages || []);
+    if (kind === 'get_messages') { this.renderHistory(data.messages || []); this.send({ type: 'get_session_stats' }); }
+    else if (kind === 'get_session_stats') showUsage(data);
     else if (kind === 'get_state') {
       if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; setModelSelect(data.model.id); }
       setBusy(!!data.isStreaming);
     } else if (kind === 'set_model') {
-      if (data.id) { state.currentModel = data.id; setModelSelect(data.id); sysLine(`Model: ${data.id}`); }
+      if (data.id) { state.currentModel = data.id; setModelSelect(data.id); sysLine(`Model: ${data.id}`); this.send({ type: 'get_session_stats' }); }
     } else if (kind === 'new_session') {
       this.send({ type: 'get_messages' });
     }
@@ -321,6 +324,8 @@ const chat = {
     }
     if (m.stopReason === 'error' && m.errorMessage) box.append(el('div', 'sys bad', m.errorMessage));
     if (m.stopReason === 'aborted') box.append(el('div', 'sys', 'Stopped.'));
+    const u = usageLine(m);
+    if (u) box.append(el('div', 'usage-line', u));
     messagesEl.append(box);
     return box;
   },
@@ -463,6 +468,46 @@ function setBusy(b) {
   $('stop-btn').disabled = !b;
 }
 function setConn(text) { $('conn').textContent = text; }
+
+const fmtInt = (n) => Math.round(n || 0).toLocaleString('en-US').replace(/,/g, ' ');
+const fmtK = (n) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+function fmtDuration(ms) {
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(1)} s`;
+  return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+}
+
+// Under each answer: what the model read (and how much of it came from llama.cpp's memory of the
+// conversation), what it wrote, and how long it took.
+function usageLine(m) {
+  const u = m.usage;
+  if (!u || !(u.input || u.output || u.cacheRead)) return '';
+  const read = (u.input || 0) + (u.cacheRead || 0);
+  let s = `read ${fmtInt(read)} tokens`;
+  if (u.cacheRead) s += ` (${fmtInt(u.cacheRead)} from memory)`;
+  s += `, wrote ${fmtInt(u.output)}`;
+  if (m.durationMs) s += `, ${fmtDuration(m.durationMs)}`;
+  return s;
+}
+
+// Status line: how full the model's context is, and the totals of this conversation (tooltip).
+function showUsage(d) {
+  const box = $('usage');
+  const c = d && d.contextUsage;
+  if (!c || !c.contextWindow) { box.hidden = true; return; }
+  const pct = c.percent == null ? null : Math.min(100, Math.round(c.percent));
+  $('usage-bar').style.width = `${pct || 0}%`;
+  box.classList.toggle('high', pct != null && pct >= 80);
+  $('usage-text').textContent = pct == null
+    ? `context ? of ${fmtK(c.contextWindow)}`
+    : `context ${fmtK(c.tokens || 0)} of ${fmtK(c.contextWindow)} (${pct}%)`;
+  const t = d.tokens || {};
+  box.title = `This conversation: ${d.userMessages || 0} messages from you, ${d.toolCalls || 0} commands run.\n`
+    + `The model read ${fmtInt((t.input || 0) + (t.cacheRead || 0))} tokens in all (${fmtInt(t.cacheRead)} of them from memory) `
+    + `and wrote ${fmtInt(t.output)}.\n`
+    + `The context is what the model sees at each step; when it is nearly full, Pi summarises the older messages.`;
+  box.hidden = false;
+}
 function setComposer(on) {
   $('input').disabled = !on;
   $('send-btn').disabled = !on;

@@ -187,6 +187,13 @@ details.tool pre {
 
 .status-line { display: flex; gap: 12px; padding: 0 16px; min-height: 20px; font-size: 13px; color: var(--muted); }
 .conn { margin-left: auto; }
+.usage { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; cursor: help; }
+.usage:not([hidden]) + .conn { margin-left: 0; }
+.usage .meter { width: 60px; height: 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; }
+.usage .meter span { display: block; height: 100%; width: 0; background: var(--accent); }
+.usage.high { color: var(--danger); }
+.usage.high .meter span { background: var(--danger); }
+.usage-line { color: var(--muted); font-size: 12px; margin-top: 4px; }
 .busy { display: inline-flex; align-items: center; gap: 6px; }
 .spinner {
   width: 12px; height: 12px;

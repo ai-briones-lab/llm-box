@@ -5,7 +5,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
@@ -16,7 +19,8 @@ use tokio::{
 
 use crate::{App, llama, sessions};
 
-/// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused.
+/// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused;
+/// the model is the box's, changed through PUT /api/model.
 pub const ALLOWED: &[&str] = &[
     "prompt",
     "steer",
@@ -24,7 +28,6 @@ pub const ALLOWED: &[&str] = &[
     "abort",
     "get_messages",
     "get_state",
-    "set_model",
     "set_thinking_level",
     "get_available_models",
     "new_session",
@@ -62,6 +65,13 @@ pub struct Agent {
     sessions_dir: String,
     status: Mutex<String>,
     kill: Notify,
+    /// A run (prompt, follow-ups, retries) or a compaction is going on: it uses the model.
+    running: AtomicBool,
+    compacting: AtomicBool,
+    /// The models written in Pi's models.json when it started: the only ones it can switch to.
+    models: Mutex<Vec<String>>,
+    /// Why the server stopped it, said to the pages instead of the exit code.
+    stopped_for: Mutex<Option<String>>,
 }
 
 impl Agent {
@@ -83,6 +93,72 @@ impl Agent {
             .await
             .map_err(|_| "the agent has stopped".to_string())
     }
+
+    pub fn busy(&self) -> bool {
+        self.running.load(Ordering::SeqCst) || self.compacting.load(Ordering::SeqCst)
+    }
+
+    pub fn knows(&self, model: &str) -> bool {
+        self.models.lock().unwrap().iter().any(|m| m == model)
+    }
+
+    /// Puts Pi on the box's model (a command of the server's own, not checked like a page's).
+    pub fn use_model(&self, model: &str) {
+        let cmd = json!({"id": MODEL_CMD_ID, "type": "set_model", "provider": llama::PROVIDER, "modelId": model});
+        let _ = self.input.try_send(cmd.to_string());
+    }
+
+    /// Keeps track of what Pi does, from one of its records, before the pages get it.
+    fn watch(&self, line: &str, app: &App) {
+        match watched(line) {
+            Some(Watched::Running(on)) => self.running.store(on, Ordering::SeqCst),
+            Some(Watched::Compacting(on)) => self.compacting.store(on, Ordering::SeqCst),
+            // Pi takes back the model saved in a conversation it opens: put it on the box's.
+            Some(Watched::ConversationChanged) => {
+                if let Some(m) = app.model.current() {
+                    if self.knows(&m) {
+                        self.use_model(&m);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// The id of the server's own set_model commands; pages ignore responses to ids they did not send.
+pub const MODEL_CMD_ID: &str = "llmbox-model";
+
+#[derive(Debug, PartialEq)]
+enum Watched {
+    Running(bool),
+    Compacting(bool),
+    ConversationChanged,
+}
+
+/// Pi's records the server follows. Most lines are message updates, often long: only short
+/// lines or ones starting with a watched type are parsed.
+fn watched(line: &str) -> Option<Watched> {
+    for (prefix, w) in [
+        (r#"{"type":"agent_start""#, Watched::Running(true)),
+        (r#"{"type":"agent_settled""#, Watched::Running(false)),
+        (r#"{"type":"compaction_start""#, Watched::Compacting(true)),
+        (r#"{"type":"compaction_end""#, Watched::Compacting(false)),
+    ] {
+        if line.starts_with(prefix) {
+            return Some(w);
+        }
+    }
+    if line.len() > 4096 || !line.contains(r#""type":"response""#) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let changed = matches!(
+        v["command"].as_str(),
+        Some("new_session" | "switch_session")
+    ) && v["success"] == true
+        && v["data"]["cancelled"] != true;
+    changed.then_some(Watched::ConversationChanged)
 }
 
 pub fn status_line(pi: &str, detail: &str) -> String {
@@ -113,10 +189,27 @@ impl Agents {
             sessions_dir: format!("{}/sessions", app.runtime.agent_dir(&app.store, project)),
             status: Mutex::new(status_line("starting", "")),
             kill: Notify::new(),
+            running: AtomicBool::new(false),
+            compacting: AtomicBool::new(false),
+            models: Mutex::new(Vec::new()),
+            stopped_for: Mutex::new(None),
         });
         map.insert(project.to_string(), agent.clone());
         tokio::spawn(run(app.clone(), project.to_string(), agent.clone(), rx));
         agent
+    }
+
+    pub fn all(&self) -> Vec<(String, Arc<Agent>)> {
+        let map = self.running.lock().unwrap();
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Stops the agent so that the pages, reconnecting, start a new one.
+    pub fn restart(&self, project: &str, why: &str) {
+        if let Some(a) = self.running.lock().unwrap().remove(project) {
+            *a.stopped_for.lock().unwrap() = Some(why.to_string());
+            a.kill.notify_one();
+        }
     }
 
     pub fn stop(&self, project: &str) {
@@ -138,6 +231,7 @@ async fn run(app: Arc<App>, project: String, agent: Arc<Agent>, rx: mpsc::Receiv
         Ok(d) => d,
         Err(e) => e.to_string(),
     };
+    let detail = agent.stopped_for.lock().unwrap().take().unwrap_or(detail);
     agent.set_status("exited", &detail);
     app.agents.forget(&project, &agent);
 }
@@ -154,11 +248,13 @@ async fn run_pi(
         eprintln!("[{project}] router model list failed: {e}");
         vec![]
     });
+    let chosen = app.model.resolve(&models, app.default_model.as_deref());
+    *agent.models.lock().unwrap() = models.iter().map(|m| m.id.clone()).collect();
     llama::write_agent_config(
         &app.store.agent_dir(project),
         &app.runtime.router_for_agent(),
         &models,
-        app.default_model.as_deref(),
+        chosen.as_deref(),
     )?;
     let agent_dir = app.runtime.agent_dir(&app.store, project);
     let mut argv = app.pi.clone();
@@ -181,6 +277,10 @@ async fn run_pi(
         .kill_on_drop(true)
         .spawn()?;
     agent.set_status("running", "");
+    // --continue reopens the last conversation on its own model.
+    if let Some(m) = chosen {
+        agent.use_model(&m);
+    }
 
     let mut stdin = child.stdin.take().expect("piped");
     let stdout = child.stdout.take().expect("piped");
@@ -198,7 +298,8 @@ async fn run_pi(
             }
         }
     });
-    let events = agent.events.clone();
+    let watcher = agent.clone();
+    let app2 = app.clone();
     let reader = tokio::spawn(async move {
         // Records end with LF only: a line reader that also splits on U+2028 would break JSON.
         let mut r = BufReader::new(stdout);
@@ -212,7 +313,9 @@ async fn run_pi(
                         buf.pop();
                     }
                     if !buf.is_empty() {
-                        let _ = events.send(String::from_utf8_lossy(&buf).into_owned());
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        watcher.watch(&line, &app2);
+                        let _ = watcher.events.send(line);
                     }
                 }
             }
@@ -256,6 +359,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn follows_runs_and_conversation_changes() {
+        assert_eq!(
+            watched(r#"{"type":"agent_start"}"#),
+            Some(Watched::Running(true))
+        );
+        assert_eq!(
+            watched(r#"{"type":"agent_settled","aborted":false}"#),
+            Some(Watched::Running(false))
+        );
+        assert_eq!(
+            watched(r#"{"type":"compaction_end","reason":"manual"}"#),
+            Some(Watched::Compacting(false))
+        );
+        for changed in [
+            r#"{"id":"r1","type":"response","command":"new_session","success":true,"data":{"cancelled":false}}"#,
+            r#"{"id":"r2","type":"response","command":"switch_session","success":true}"#,
+        ] {
+            assert_eq!(
+                watched(changed),
+                Some(Watched::ConversationChanged),
+                "{changed}"
+            );
+        }
+        for not in [
+            r#"{"id":"r3","type":"response","command":"new_session","success":true,"data":{"cancelled":true}}"#,
+            r#"{"id":"r4","type":"response","command":"switch_session","success":false,"error":"x"}"#,
+            r#"{"id":"r5","type":"response","command":"get_state","success":true}"#,
+            r#"{"type":"message_update","text":"{\"type\":\"agent_start\"}"}"#,
+        ] {
+            assert_eq!(watched(not), None, "{not}");
+        }
+    }
+
+    #[test]
     fn switch_session_takes_a_file_of_the_sessions_folder() {
         let v = check(
             r#"{"type":"switch_session","id":"r1","session":"2026_x.jsonl","sessionPath":"/etc/passwd"}"#,
@@ -270,6 +407,7 @@ mod tests {
             r#"{"type":"switch_session","session":"../key.jsonl"}"#,
             r#"{"type":"switch_session","sessionPath":"/etc/passwd"}"#,
             r#"{"type":"bash","command":"ls"}"#,
+            r#"{"type":"set_model","provider":"llm-box","modelId":"big"}"#,
         ] {
             assert!(check(bad, "/agent/sessions").is_err(), "{bad}");
         }

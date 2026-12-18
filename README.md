@@ -90,6 +90,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   frame, and use a terminal, all in one page. Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch per project);
   even with Internet, a firewall table keeps the containers off your local network. The
+  model menu chooses one model for every project (the box holds one at a time); it waits
+  until no agent is working, then loads it and switches every project to it. The
   "Thinking" button next to the model turns the model's reasoning on or off for the
   conversation (off by default: faster answers; it works over `reasoning = off` in
   `models.ini`, and does nothing on models whose chat template has no thinking switch). Page:

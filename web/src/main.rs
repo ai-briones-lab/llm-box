@@ -4,6 +4,7 @@
 
 mod agent;
 mod auth;
+mod boxmodel;
 mod llama;
 mod projects;
 mod runtime;
@@ -71,6 +72,7 @@ pub struct App {
     pub pi: Vec<String>,
     pub default_model: Option<String>,
     pub agents: Agents,
+    pub model: boxmodel::BoxModel,
 }
 
 #[tokio::main]
@@ -122,6 +124,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         pi: args.pi.split_whitespace().map(String::from).collect(),
         default_model: args.default_model.clone(),
         agents: Agents::default(),
+        model: boxmodel::BoxModel::load(args.state.join("model")),
     })
 }
 
@@ -137,6 +140,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/agent", get(agent_socket))
         .route("/api/projects/{name}/terminal", get(terminal_socket))
         .route("/api/models", get(list_models))
+        .route("/api/model", get(get_model).put(set_model))
         .layer(middleware::from_fn_with_state(app.clone(), require_key));
     Router::new()
         .route("/", get(index))
@@ -395,6 +399,82 @@ async fn list_models(State(app): State<Arc<App>>) -> Response {
         Ok(m) => Json(m).into_response(),
         Err(e) => text(StatusCode::BAD_GATEWAY, format!("model service: {e}")),
     }
+}
+
+/// Projects whose agent is using the model right now.
+fn busy_projects(app: &App) -> Vec<String> {
+    let mut busy: Vec<String> = app
+        .agents
+        .all()
+        .into_iter()
+        .filter(|(_, a)| a.busy())
+        .map(|(name, _)| name)
+        .collect();
+    busy.sort();
+    busy
+}
+
+async fn get_model(State(app): State<Arc<App>>) -> Response {
+    let models = llama::models(&app.router).await.unwrap_or_default();
+    let model = app
+        .model
+        .resolve(&models, app.default_model.as_deref())
+        .or_else(|| app.model.current());
+    Json(json!({"model": model, "busy": busy_projects(&app)})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ModelChoice {
+    model: String,
+}
+
+/// Puts every project on one model. Refused while an agent works: the router would have to
+/// unload the model under it.
+async fn set_model(State(app): State<Arc<App>>, Json(choice): Json<ModelChoice>) -> Response {
+    let models = match llama::models(&app.router).await {
+        Ok(m) => m,
+        Err(e) => return text(StatusCode::BAD_GATEWAY, format!("model service: {e}")),
+    };
+    let Some(model) = models.iter().find(|m| m.id == choice.model) else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            format!("the model service has no model '{}'", choice.model),
+        );
+    };
+    let busy = busy_projects(&app);
+    if !busy.is_empty() {
+        return text(
+            StatusCode::CONFLICT,
+            format!(
+                "{} working with the model: wait until it is done, or stop it, then choose again.",
+                match busy.as_slice() {
+                    [one] => format!("Project {one} is"),
+                    _ => format!("Projects {} are", busy.join(", ")),
+                }
+            ),
+        );
+    }
+    if let Err(e) = app.model.set(&model.id) {
+        return io_error(e);
+    }
+    if model.status == "unloaded" || model.status == "failed" {
+        let body = json!({"model": model.id});
+        if let Err(e) = llama::post_json(&app.router, "/models/load", &body).await {
+            eprintln!("loading {}: {e}", model.id);
+        }
+    }
+    let note = json!({"type": "llmbox_model", "model": model.id}).to_string();
+    for (name, agent) in app.agents.all() {
+        let _ = agent.events.send(note.clone());
+        if agent.knows(&model.id) {
+            agent.use_model(&model.id);
+        } else {
+            // Added to the router after this Pi started: a new Pi reads the new list.
+            app.agents
+                .restart(&name, &format!("restarting with {}", model.id));
+        }
+    }
+    Json(json!({"model": model.id})).into_response()
 }
 
 #[derive(Deserialize)]

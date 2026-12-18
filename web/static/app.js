@@ -20,7 +20,8 @@ const state = {
   viewBase: null,    // "/view/<token>/<name>/"
   filesPath: '',
   busy: false,
-  currentModel: null,
+  currentModel: null, // the model of this project's agent, from get_state
+  boxModel: null,     // the model of the box, for every project
   sessionFile: null,  // file name of the conversation Pi has open
   models: {},        // id -> {id, loaded, context, compact_at} from the router
 };
@@ -123,18 +124,25 @@ async function selectProject(name) {
 }
 
 // ---------- Models ----------
+// One model for the whole box (the router holds one at a time): the server keeps the choice
+// and puts every project's agent on it.
 async function loadModels() {
   const sel = $('model-select');
   let models = [];
-  try { models = await api('/api/models'); } catch (e) { console.error(e); }
+  try {
+    const [list, box] = await Promise.all([api('/api/models'), api('/api/model')]);
+    models = list;
+    if (box.model) state.boxModel = box.model;
+  } catch (e) { console.error(e); }
   state.models = Object.fromEntries(models.map((m) => [m.id, m]));
   sel.replaceChildren();
   for (const m of models) {
-    const o = el('option', null, m.id + (m.loaded ? ' (loaded)' : ''));
+    const note = m.loaded ? ' (loaded)' : m.status === 'loading' ? ' (loading…)' : '';
+    const o = el('option', null, m.id + note);
     o.value = m.id;
     sel.append(o);
   }
-  if (state.currentModel) setModelSelect(state.currentModel);
+  if (state.boxModel) setModelSelect(state.boxModel);
 }
 function setModelSelect(id) {
   const sel = $('model-select');
@@ -143,8 +151,36 @@ function setModelSelect(id) {
   }
   sel.value = id;
 }
-$('model-select').addEventListener('change', () => {
-  chat.send({ type: 'set_model', provider: 'llm-box', modelId: $('model-select').value });
+// Follows a model the router is loading until it is there (a big one takes a while).
+let loadingTimer = null;
+function followLoading() {
+  clearInterval(loadingTimer);
+  const until = Date.now() + 15 * 60 * 1000;
+  loadingTimer = setInterval(async () => {
+    await loadModels();
+    const m = state.models[state.boxModel];
+    if (!m || m.loaded || m.status === 'failed' || Date.now() > until) {
+      clearInterval(loadingTimer);
+      if (m && m.status === 'failed') sysLine(`The model ${m.id} did not load (llm-box report on the box).`, true);
+    }
+  }, 3000);
+}
+function boxModelChanged(id) {
+  state.boxModel = id;
+  sysLine(`Model for every project: ${id}`);
+  loadModels();
+  followLoading();
+  chat.send({ type: 'get_state' });
+}
+$('model-select').addEventListener('change', async () => {
+  const id = $('model-select').value;
+  try {
+    await api('/api/model', { method: 'PUT', json: { model: id } });
+    if (id !== state.boxModel) boxModelChanged(id);
+  } catch (e) {
+    sysLine(e.message, true);
+    if (state.boxModel) setModelSelect(state.boxModel);
+  }
 });
 
 // Pi has levels off..max; llama.cpp's chat templates only know thinking on or off.
@@ -268,6 +304,7 @@ const chat = {
     switch (rec.type) {
       case 'response': return this.onResponse(rec);
       case 'llmbox_status': return this.onStatus(rec);
+      case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
       case 'agent_start': setBusy(true); return;
       case 'agent_settled': setBusy(false); this.live = null; this.send({ type: 'get_session_stats' }); return;
       case 'message_start': return this.onMessageStart(rec.message);
@@ -295,18 +332,21 @@ const chat = {
     if (!mine && (kind === 'new_session' || kind === 'switch_session' || kind === 'set_thinking_level')) {
       this.send({ type: 'get_messages' }); this.send({ type: 'get_state' }); return;
     }
+    // The server puts the agent on the box's model (on start, after a model change or a conversation switch).
+    if (rec.id === 'llmbox-model' && kind === 'set_model') {
+      if (rec.data && rec.data.id) { state.currentModel = rec.data.id; this.send({ type: 'get_session_stats' }); }
+      return;
+    }
     if (!mine) return;
     if (rec.id === usage.req) { usage.req = null; usage.messages = (rec.data || {}).messages || []; renderUsagePanel(); return; }
     const data = rec.data || {};
     if (kind === 'get_messages') { this.renderHistory(data.messages || []); this.send({ type: 'get_session_stats' }); }
     else if (kind === 'get_session_stats') showUsage(data);
     else if (kind === 'get_state') {
-      if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; setModelSelect(data.model.id); }
+      if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; }
       setBusy(!!data.isStreaming);
       setThinking(data.thinkingLevel);
       state.sessionFile = (data.sessionFile || '').split('/').pop();
-    } else if (kind === 'set_model') {
-      if (data.id) { state.currentModel = data.id; setModelSelect(data.id); sysLine(`Model: ${data.id}`); this.send({ type: 'get_session_stats' }); this.send({ type: 'get_state' }); }
     } else if (kind === 'set_thinking_level') {
       this.send({ type: 'get_state' });
     } else if (kind === 'new_session' || kind === 'switch_session') {

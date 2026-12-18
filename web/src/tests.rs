@@ -13,18 +13,40 @@ use tower::ServiceExt;
 
 use super::*;
 
-/// Answers /models like the llama.cpp router, with one loaded model.
-async fn fake_router() -> String {
+/// The stand-in router's model list (changed by tests) and the request lines it got.
+#[derive(Clone)]
+struct FakeRouter {
+    models: Arc<std::sync::Mutex<Value>>,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// Answers /models like the llama.cpp router, with one loaded model at first, and 200 to the rest.
+async fn fake_router() -> (String, FakeRouter) {
+    let state = FakeRouter {
+        models: Arc::new(std::sync::Mutex::new(
+            json!({"data": [{"id": "tiny", "status": {"value": "loaded", "args": ["--ctx-size", "4096"]}}]}),
+        )),
+        log: Arc::default(),
+    };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
+    let st = state.clone();
     tokio::spawn(async move {
         loop {
             let (mut s, _) = l.accept().await.unwrap();
+            let st = st.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf).await;
-                let body = json!({"data": [{"id": "tiny", "status": {"value": "loaded", "args": ["--ctx-size", "4096"]}}]})
-                    .to_string();
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first = req.lines().next().unwrap_or("").to_string();
+                let body = if first.starts_with("GET /models") {
+                    st.models.lock().unwrap().to_string()
+                } else {
+                    let b = req.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+                    st.log.lock().unwrap().push(format!("{first} {b}"));
+                    json!({"success": true}).to_string()
+                };
                 let _ = s
                     .write_all(
                         format!(
@@ -37,25 +59,29 @@ async fn fake_router() -> String {
             });
         }
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), state)
 }
 
 struct Env {
     _dir: tempfile::TempDir,
     app: Arc<App>,
     key: String,
+    router: FakeRouter,
 }
 
 async fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
-    // A stand-in Pi: answers each command with a response carrying it, and says where it runs.
+    // A stand-in Pi: answers each command with a response carrying it, and says where it runs;
+    // a prompt starts a run, an abort ends it.
     let fake_pi = dir.path().join("fake-pi.sh");
     std::fs::write(
         &fake_pi,
         "printf '{\"type\":\"hello\",\"cwd\":\"%s\",\"agent\":\"%s\"}\\n' \"$PWD\" \"$PI_CODING_AGENT_DIR\"\n\
-         while IFS= read -r line; do printf '{\"type\":\"response\",\"got\":%s}\\n' \"$line\"; done\n",
+         while IFS= read -r line; do printf '{\"type\":\"response\",\"got\":%s}\\n' \"$line\"\n\
+         case $line in *'\"type\":\"prompt\"'*) echo '{\"type\":\"agent_start\"}' ;; *'\"type\":\"abort\"'*) echo '{\"type\":\"agent_settled\"}' ;; esac; done\n",
     )
     .unwrap();
+    let (router_url, router) = fake_router().await;
     let args = Args::parse_from([
         "llm-box-web",
         "--runtime",
@@ -65,7 +91,7 @@ async fn env() -> Env {
         "--state",
         dir.path().join("state").to_str().unwrap(),
         "--router",
-        &fake_router().await,
+        &router_url,
         "--pi",
         &format!("sh {}", fake_pi.display()),
     ]);
@@ -76,6 +102,7 @@ async fn env() -> Env {
         .to_string();
     Env {
         _dir: dir,
+        router,
         app,
         key,
     }
@@ -247,7 +274,7 @@ async fn models_come_from_the_router() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
-        json!([{"id": "tiny", "loaded": true, "context": 4096, "compact_at": 3072}])
+        json!([{"id": "tiny", "loaded": true, "status": "loaded", "context": 4096, "compact_at": 3072}])
     );
 }
 
@@ -386,10 +413,10 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
     ))
     .await
     .unwrap();
-    let got = next_text(&mut a, |v| v["type"] == "response").await;
+    let got = next_text(&mut a, |v| v["got"]["id"] == "c1-1").await;
     assert_eq!(got["got"]["id"], "c1-1");
     assert_eq!(
-        next_text(&mut b, |v| v["type"] == "response").await["got"]["message"],
+        next_text(&mut b, |v| v["got"]["id"] == "c1-1").await["got"]["message"],
         "hi"
     );
 
@@ -398,7 +425,7 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
     ))
     .await
     .unwrap();
-    let got = next_text(&mut a, |v| v["type"] == "response").await;
+    let got = next_text(&mut a, |v| v["got"]["id"] == "c1-t").await;
     assert_eq!(got["got"]["level"], "medium");
 
     a.send(tungstenite::Message::Text(
@@ -406,7 +433,7 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
     ))
     .await
     .unwrap();
-    let refused = next_text(&mut a, |v| v["type"] == "response").await;
+    let refused = next_text(&mut a, |v| v["type"] == "response" && v["success"] == false).await;
     assert_eq!(refused["success"], false);
     assert!(refused["error"].as_str().unwrap().contains("not allowed"));
 
@@ -425,6 +452,89 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
     })
     .await;
     assert_eq!(st["pi"], "exited");
+}
+
+#[tokio::test]
+async fn one_model_for_every_project() {
+    let e = env().await;
+    e.app.store.create("a", Settings::default()).unwrap();
+    e.app.store.create("b", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    let is_ours = |v: &Value, m: &str| v["got"]["id"] == "llmbox-model" && v["got"]["modelId"] == m;
+
+    let mut a = ws(&addr, "/api/projects/a/agent", &e.key).await;
+    next_text(&mut a, |v| is_ours(v, "tiny")).await;
+    let (_, _, body) = call(&e.app, get("/api/model", Some(&e.key))).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"model": "tiny", "busy": []})
+    );
+    let (s, _, _) = call(
+        &e.app,
+        send_json("PUT", "/api/model", &e.key, json!({"model": "nope"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // A model added after a's Pi started; b's Pi starts with it in its list.
+    e.router.models.lock().unwrap()["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "big", "status": {"value": "unloaded", "args": []}}));
+    let mut b = ws(&addr, "/api/projects/b/agent", &e.key).await;
+    next_text(&mut b, |v| is_ours(v, "tiny")).await;
+
+    a.send(tungstenite::Message::Text(
+        r#"{"id":"p1","type":"prompt","message":"hi"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    next_text(&mut a, |v| v["type"] == "agent_start").await;
+    let put_big = || send_json("PUT", "/api/model", &e.key, json!({"model": "big"}));
+    let (s, _, body) = call(&e.app, put_big()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(body.contains("Project a is working"), "{body}");
+    let (_, _, body) = call(&e.app, get("/api/model", Some(&e.key))).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["busy"],
+        json!(["a"])
+    );
+
+    a.send(tungstenite::Message::Text(
+        r#"{"id":"p2","type":"abort"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    let (s, _, body) = call(&e.app, put_big()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    assert_eq!(
+        next_text(&mut b, |v| v["type"] == "llmbox_model").await["model"],
+        "big"
+    );
+    next_text(&mut b, |v| is_ours(v, "big")).await;
+    let st = next_text(&mut a, |v| {
+        v["type"] == "llmbox_status" && v["pi"] == "exited"
+    })
+    .await;
+    assert_eq!(st["detail"], "restarting with big");
+    assert!(
+        e.router
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("POST /models/load") && l.contains(r#""model":"big""#))
+    );
+    assert_eq!(
+        std::fs::read_to_string(e.app.store.state.join("model")).unwrap(),
+        "big\n"
+    );
+
+    // a's page comes back: its new Pi knows big and is put on it.
+    let mut a = ws(&addr, "/api/projects/a/agent", &e.key).await;
+    next_text(&mut a, |v| is_ours(v, "big")).await;
 }
 
 #[tokio::test]

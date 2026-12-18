@@ -18,6 +18,8 @@ const DEFAULT_CONTEXT: u64 = 32768;
 pub struct Model {
     pub id: String,
     pub loaded: bool,
+    /// The router's word: loaded, loading, unloaded, failed…
+    pub status: String,
     pub context: u64,
     /// Context tokens above which Pi summarises the older messages.
     pub compact_at: u64,
@@ -48,12 +50,37 @@ pub fn host_port(url: &str) -> io::Result<String> {
 
 /// A plain HTTP/1.0 GET: enough for the router on the loopback, without an HTTP client crate.
 pub async fn get_json(router: &str, path: &str) -> io::Result<Value> {
+    request(router, "GET", path, None).await
+}
+
+pub async fn post_json(router: &str, path: &str, body: &Value) -> io::Result<Value> {
+    request(router, "POST", path, Some(body)).await
+}
+
+async fn request(
+    router: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> io::Result<Value> {
     let hp = host_port(router)?;
     let mut s = tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(&hp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "router did not answer"))??;
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let content = if method == "GET" {
+        String::new()
+    } else {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    };
     s.write_all(
-        format!("GET {path} HTTP/1.0\r\nHost: {hp}\r\nAccept: application/json\r\n\r\n").as_bytes(),
+        format!(
+            "{method} {path} HTTP/1.0\r\nHost: {hp}\r\nAccept: application/json\r\n{content}\r\n{body}"
+        )
+        .as_bytes(),
     )
     .await?;
     let mut buf = Vec::new();
@@ -85,8 +112,11 @@ pub fn parse_models(v: &Value) -> Vec<Model> {
         .filter_map(|m| {
             let id = m.get("id")?.as_str()?.to_string();
             let status = m.get("status");
-            let loaded =
-                status.and_then(|s| s.get("value")).and_then(Value::as_str) == Some("loaded");
+            let state = status
+                .and_then(|s| s.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or("unloaded")
+                .to_string();
             let args: Vec<&str> = status
                 .and_then(|s| s.get("args"))
                 .and_then(Value::as_array)
@@ -100,7 +130,8 @@ pub fn parse_models(v: &Value) -> Vec<Model> {
                 .unwrap_or(DEFAULT_CONTEXT);
             Some(Model {
                 id,
-                loaded,
+                loaded: state == "loaded",
+                status: state,
                 context,
                 compact_at: context - compaction(context).0,
             })
@@ -240,12 +271,14 @@ mod tests {
                 Model {
                     id: "tiny".into(),
                     loaded: true,
+                    status: "loaded".into(),
                     context: 16384,
                     compact_at: 12288
                 },
                 Model {
                     id: "big".into(),
                     loaded: false,
+                    status: "unloaded".into(),
                     context: DEFAULT_CONTEXT,
                     compact_at: 24576
                 },

@@ -42,7 +42,9 @@ measures the loaded model.
    measured yet: `smollm3-3b` (SmolLM3 3B, Hugging Face; French), `apertus-4b` (Apertus v1.1
    4B, Swiss AI; many languages; community GGUF), both for machines of 8 GB, and `olmo3-7b`
    (OLMo 3 7B, Allen AI; mainly English; about 9 GB of RAM). On a machine too small for
-   the others, `smollm3-3b` is the agent's first model.
+   the others, `smollm3-3b` is the agent's first model. Larger, for a graphics card:
+   `apertus-8b` (Apertus v1.5 8B, 5.7 GB, fits a 10 GB card; community GGUF) and
+   `olmo31-32b` (OLMo 3.1 32B, 19.5 GB, the largest fully open one; slow on a small card).
 5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
    and a user `agent` without sudo to run it.
 

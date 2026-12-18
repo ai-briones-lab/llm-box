@@ -23,7 +23,7 @@ model get NAME                 download a model, then load it
                                qwen4: the largest size of Qwen 4 that fits this machine;
                                qwen4:SIZE: that size (model list shows them);
                                lfm2.5-24b-a2b: fast on a machine without a graphics card;
-                               smollm3-3b, apertus-4b, olmo3-7b: small, fully open;
+                               smollm3-3b, apertus-4b, olmo3-7b, apertus-8b, olmo31-32b: fully open;
                                another section of models.ini, or a Hugging Face
                                repository: owner/repo[:quant], e.g. unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 model load NAME                load a model (the one loaded before is unloaded)
@@ -127,11 +127,13 @@ save_ini() {
 }
 
 # Other models with settings of their own: NAME REPO:QUANT MEMORY_GB DOWNLOAD_GB, then a note.
-# MEMORY = file + about 0.5 GB for the context (c = 8192), until measured.
+# MEMORY = file + about 0.5 GB for the context (c = 8192; 1 to 1.5 GB for c = 16384), until measured.
 OTHER_MODELS='lfm2.5-24b-a2b LiquidAI/LFM2.5-24B-A2B-GGUF:Q4_K_M 14.5 14.5 fast without a card (LFM licence)
 smollm3-3b ggml-org/SmolLM3-3B-GGUF:Q4_K_M 2.5 1.9 small, fully open, French (not measured yet)
 apertus-4b jondale/Apertus-v1.1-4B-Instruct-GGUF:Q4_K_M 3.0 2.4 small, fully open, Swiss, many languages (not measured yet)
-olmo3-7b unsloth/Olmo-3-7B-Instruct-GGUF:Q4_K_M 5.0 4.5 fully open, mainly English (not measured yet)'
+olmo3-7b unsloth/Olmo-3-7B-Instruct-GGUF:Q4_K_M 5.0 4.5 fully open, mainly English (not measured yet)
+apertus-8b faruk-zahiragic/Apertus-v1.5-8B-GGUF:Q4_K_M 6.7 5.7 fully open, Swiss, French, fits a 10 GB card (not measured yet)
+olmo31-32b unsloth/Olmo-3.1-32B-Instruct-GGUF:Q4_K_M 21.0 19.5 largest fully open, mainly English, slow on a small card (not measured yet)'
 
 other_section() { # the models.ini section of a model of OTHER_MODELS
   case $1 in
@@ -183,6 +185,31 @@ EOF
 hf-repo = unsloth/Olmo-3-7B-Instruct-GGUF:Q4_K_M
 load-mode = mmap
 c = 8192
+EOF
+    ;;
+    apertus-8b) cat <<'EOF'
+
+; Apertus v1.5 8B (Swiss AI, July 2026; Apache 2.0 with an acceptable use policy). Fully open:
+; weights, data (opt-outs of site owners respected), recipes; many languages, French included.
+; Fits a 10 GB card entirely. Community GGUF (Swiss AI publishes none); its image part is left
+; out (no-mmproj) until tried. Not measured on a real machine yet.
+[apertus-8b]
+hf-repo = faruk-zahiragic/Apertus-v1.5-8B-GGUF:Q4_K_M
+load-mode = mmap
+no-mmproj = true
+c = 16384
+EOF
+    ;;
+    olmo31-32b) cat <<'EOF'
+
+; OLMo 3.1 32B Instruct (Allen AI, Apache 2.0). Fully open: weights, data (Dolma 3, Dolci),
+; code, checkpoints. Mainly English. Dense: every token uses the whole model, so the part in
+; RAM makes it slow on a small card (a few tokens/s expected, not measured). A smaller file of
+; the same repository, faster here and a little worse: UD-IQ3_XXS (12.7 GB).
+[olmo31-32b]
+hf-repo = unsloth/Olmo-3.1-32B-Instruct-GGUF:Q4_K_M
+load-mode = mmap
+c = 16384
 EOF
     ;;
   esac

@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# report.sh: a short state of the box, to send to whoever helps you (fits one screen, so a
+# photo of it works too). It prints no key, password or token.
+#   sudo ./report.sh            state, and what to do about each problem found
+#   sudo ./report.sh --speed    also measures the loaded model (200 tokens, about a minute)
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
+INI=${LLM_BOX_INI:-/etc/llm-box/models.ini}
+LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
+EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
+SPEED=''
+PROBLEMS=()
+
+line() { printf '%-9s %s\n' "$1" "$2"; }
+problem() { PROBLEMS+=("$1"); }
+api() { curl -fsS --max-time "${TIMEOUT:-10}" "$@" 2>/dev/null; }
+
+system_part() {
+  local os cpu threads ram srv sb=off f
+  os=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-?}")
+  cpu=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo | tr -s ' ')
+  threads=$(nproc)
+  ram=$(awk '/MemTotal/ {printf "%d", $2 / 1048576 + 0.5}' /proc/meminfo)
+  srv=$(df -h --output=avail /srv 2>/dev/null | awk 'NR == 2 {print $1}')
+  f=$(echo "$EFIVARS"/SecureBoot-*)
+  [ -r "$f" ] && [ "$(od -An -t u1 -j4 -N1 "$f" | tr -d ' ')" = 1 ] && sb=on
+  line system "$os, kernel $(uname -r), Secure Boot $sb"
+  line cpu "$cpu, $threads threads, RAM $ram GB, /srv ${srv:-?} free"
+  [ -n "${HERE:-}" ] && line llm-box "$(git -C "$HERE" log -1 --format='%h %cs' 2>/dev/null || echo 'not a git checkout')"
+  SECURE_BOOT=$sb
+}
+
+card_part() {
+  local gpus smi
+  gpus=$(lspci 2>/dev/null | grep -Ei 'vga|3d controller|display' | sed 's/^[0-9a-f:.]* //; s/ controller//')
+  while IFS= read -r g; do [ -n "$g" ] && line card "$g"; done <<<"$gpus"
+  [ -n "$gpus" ] || line card 'none found (lspci)'
+  grep -qi nvidia <<<"$gpus" || return 0
+  if smi=$(nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total,temperature.gpu \
+             --format=csv,noheader 2>&1); then
+    line nvidia "$smi"
+  else
+    line nvidia "nvidia-smi fails: $(head -1 <<<"$smi")"
+    line dkms "$(dkms status 2>/dev/null | grep -i nvidia | head -2 | tr '\n' ' ' || true)"
+    line module "$(lsmod 2>/dev/null | grep -c '^nvidia') nvidia modules loaded"
+    dmesg 2>/dev/null | grep -iE 'nvidia|nvrm|lockdown' | grep -iE 'error|fail|lockdown|key|reject|restricted' | tail -3 |
+      while IFS= read -r l; do line kernel "${l:0:110}"; done
+    if [ "${SECURE_BOOT:-off}" = on ]; then
+      problem 'Secure Boot is on: sudo mokutil --import /var/lib/dkms/mok.pub, reboot, confirm on the blue screen'
+    else
+      problem 'NVIDIA driver not working: reboot if not done since install.sh, else: sudo ./install.sh --nvidia-repo'
+    fi
+  fi
+}
+
+llama_part() {
+  local bin=$LLAMA_ROOT/current/llama-server ver devs
+  if [ ! -x "$bin" ]; then
+    line llama 'not installed'; problem 'llama.cpp missing: sudo ./install.sh'; return
+  fi
+  ver=$("$bin" --version 2>&1 | grep -m1 -o 'version: [^ ]*' || true)
+  line llama "${ver:-version ?} ($(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null || echo '?') build)"
+  devs=$("$bin" --list-devices 2>/dev/null | sed -n 's/^ *\([A-Za-z]*[0-9]*: .*\)/\1/p' | head -3)
+  [ -n "$devs" ] || { devs='none (runs on the processor only)'
+    [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" = cpu ] || problem 'llama.cpp sees no graphics card'; }
+  while IFS= read -r d; do line device "$d"; done <<<"$devs"
+}
+
+service_part() {
+  local state
+  state=$(systemctl is-active llama.service 2>/dev/null); state=${state:-unknown}
+  line service "llama $state, $(systemctl is-enabled llama.service 2>/dev/null || echo 'not enabled') at boot"
+  if [ "$state" != active ]; then
+    journalctl -u llama.service -n 4 --no-pager -o cat 2>/dev/null | while IFS= read -r l; do line log "${l:0:110}"; done
+    problem 'model service down: journalctl -u llama -n 50'
+  fi
+  local models
+  if models=$(api "$URL/models"); then
+    LOADED=$(jq -r '[.data[] | select(.status.value == "loaded") | .id][0] // empty' <<<"$models")
+    line models "$(jq -r '[.data[] | "\(.id) (\(.status.value))"] | join(", ")' <<<"$models" | cut -c1-150)"
+    [ -n "$LOADED" ] || problem 'no model loaded: model get qwen4 (downloads it the first time)'
+  else
+    line models "the router does not answer on $URL"
+  fi
+  [ -r "$INI" ] && line presets "$(grep -oE '^\[[^]*]+\]|^hf-repo *= *.*' "$INI" | sed 's/^hf-repo *= *//' | paste -sd' ' | cut -c1-150)"
+}
+
+agent_part() {
+  local pi
+  if pi=$(command -v pi); then
+    line agent "Pi $("$pi" --version 2>/dev/null | head -1), user agent $(id agent >/dev/null 2>&1 && echo exists || echo MISSING)"
+  else
+    line agent 'Pi not installed'
+  fi
+}
+
+network_part() {
+  local wg peers
+  if wg=$(ip -brief address show wg0 2>/dev/null) && [ -n "$wg" ]; then
+    peers=$(wg show wg0 peers 2>/dev/null | wc -l)
+    line vpn "$(awk '{print $3}' <<<"$wg"), $peers device(s), $(wg show wg0 latest-handshakes 2>/dev/null | awk '$2 > 0' | wc -l) seen"
+  else
+    line vpn 'no WireGuard (wireguard.sh not run)'
+  fi
+  local open
+  open=$(ss -tlnH 2>/dev/null | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|::1)' | sort -u | paste -sd' ')
+  line listens "${open:-nothing outside this machine}"
+}
+
+speed_part() {
+  [ -n "${LOADED:-}" ] || { line speed 'no model loaded, nothing to measure'; return; }
+  local r
+  r=$(TIMEOUT=600 api -H 'Content-Type: application/json' -d "$(jq -cn --arg m "$LOADED" \
+        '{model: $m, max_tokens: 200, messages: [{role: "user", content: "Écris un paragraphe sur les ordinateurs."}]}')" \
+        "$URL/v1/chat/completions") || { line speed 'the request failed'; return; }
+  line speed "$LOADED: $(jq -r '"writes \(.timings.predicted_per_second | round) tokens/s, reads \(.timings.prompt_per_second | round) tokens/s"' <<<"$r")"
+  nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/          card memory: /'
+}
+
+main() {
+  case ${1:-} in
+    --speed) SPEED=1 ;;
+    '') ;;
+    *) sed -n '4,7p' "$0"; exit 1 ;;
+  esac
+  [ "$(id -u)" = 0 ] || echo '(not root: some details missing; sudo ./report.sh shows all)'
+  echo "llm-box report, $(date '+%F %H:%M')"
+  system_part; card_part; llama_part; service_part; agent_part; network_part
+  [ -z "$SPEED" ] || speed_part
+  if [ ${#PROBLEMS[@]} -eq 0 ]; then
+    echo 'No problem found.'
+  else
+    printf 'To do:\n'; printf '  - %s\n' "${PROBLEMS[@]}"
+  fi
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

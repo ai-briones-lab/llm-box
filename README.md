@@ -10,6 +10,11 @@ sudo ./install.sh             # reboot if it says so (NVIDIA driver)
 model get qwen4               # downloads 23 to 36 GB, then loads it
 ```
 
+Something not working, or someone helping you from a distance? `sudo ./report.sh` prints
+the state of the box on one screen (card, driver, service, models, agent, VPN; no key or
+password) and what to do about each problem it finds. `sudo ./report.sh --speed` also
+measures the loaded model.
+
 ## What `install.sh` does
 
 1. Finds the graphics card. NVIDIA: installs Debian's driver (non-free, headless) and the
@@ -65,7 +70,7 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   and it is not encrypted. `--preview` also publishes the ports 3000 to 3009 on the same
   addresses, without a key, to open a page the agent serves (untested).
   `sudo ./openhands.sh remove` takes it away.
-- Without SSH, optional, untested: `sudo ./wireguard.sh` makes the box a
+- Without SSH, optional: `sudo ./wireguard.sh` makes the box a
   [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `sudo vpn add
   <name>` creates a device and shows the QR code for the WireGuard app. A device reaches
   the box only, not the rest of your network. Then `sudo ./openhands.sh --listen 10.9.0.1`
@@ -76,7 +81,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 
 ## Tests
 
-`tests/test.sh` checks the quant choice. With `LLAMA_BIN=/path/to/llama` it also drives
-`bin/model` against a real router with a 0.5 GB model.
+`tests/test.sh` checks the quant choice, the VPN device manager and `report.sh` (with
+stand-ins for the machine's tools). With `LLAMA_BIN=/path/to/llama` it also drives `bin/model`
+and `report.sh --speed` against a real router with a 0.5 GB model.
 
 Licence: GPL v3 or later.

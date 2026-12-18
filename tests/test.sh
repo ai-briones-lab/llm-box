@@ -53,6 +53,7 @@ check 'OpenHands gets a model of the local service through the relay' 'openai/qw
 
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
+check 'the report reads the machine without leaking keys' 'report tests: 13 passed, 0 failed' "$(bash tests/report.sh 2>&1 | tail -1)"
 
 if [ -n "${LLAMA_BIN:-}" ]; then
   work=$(mktemp -d)
@@ -79,6 +80,7 @@ EOF
   bin/model get tiny
   check 'get downloads and loads a preset' 'loaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
   check 'ask returns an answer' 1 "$(bin/model ask tiny 'Reply with the word yes.' | grep -c 'tokens/s')"
+  check 'the report measures the loaded model' 'report tests: 14 passed, 0 failed' "$(MODEL_LOADED=tiny bash tests/report.sh 2>&1 | tail -1)"
   bin/model unload tiny
   check 'unload frees it' 'unloaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
   if bin/model load broken; then check 'a model that cannot load is reported' fail ok; else check 'a model that cannot load is reported' ok ok; fi

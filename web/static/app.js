@@ -21,6 +21,7 @@ const state = {
   filesPath: '',
   busy: false,
   currentModel: null,
+  models: {},        // id -> {id, loaded, context, compact_at} from the router
 };
 
 // ---------- HTTP ----------
@@ -125,6 +126,7 @@ async function loadModels() {
   const sel = $('model-select');
   let models = [];
   try { models = await api('/api/models'); } catch (e) { console.error(e); }
+  state.models = Object.fromEntries(models.map((m) => [m.id, m]));
   sel.replaceChildren();
   for (const m of models) {
     const o = el('option', null, m.id + (m.loaded ? ' (loaded)' : ''));
@@ -262,7 +264,7 @@ const chat = {
       case 'tool_execution_update': return this.onToolUpdate(rec);
       case 'tool_execution_end': return this.onToolEnd(rec);
       case 'compaction_start': sysLine('Compacting the conversation…'); return;
-      case 'compaction_end': this.send({ type: 'get_session_stats' }); return;
+      case 'compaction_end': return this.onCompactionEnd(rec);
       case 'auto_retry_start': sysLine('Model error, retrying…'); return;
       default: return;
     }
@@ -277,6 +279,7 @@ const chat = {
       return;
     }
     if (!mine) return;
+    if (rec.id === usage.req) { usage.req = null; usage.messages = (rec.data || {}).messages || []; renderUsagePanel(); return; }
     const data = rec.data || {};
     if (kind === 'get_messages') { this.renderHistory(data.messages || []); this.send({ type: 'get_session_stats' }); }
     else if (kind === 'get_session_stats') showUsage(data);
@@ -306,6 +309,7 @@ const chat = {
       if (m.role === 'user') this.addUser(messageText(m.content));
       else if (m.role === 'assistant') this.addAssistant(m);
       else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.toolName, { content: m.content }, m.isError, null);
+      else if (m.role === 'compactionSummary') messagesEl.append(this.summaryBlock(m.summary));
     }
     scrollDown(true);
   },
@@ -456,6 +460,22 @@ const chat = {
     scrollDown();
     if (activeTab === 'files') loadFiles(state.filesPath);
   },
+  onCompactionEnd(rec) {
+    const r = rec.result;
+    if (r) {
+      sysLine(`Older messages summarised: about ${fmtK(r.tokensBefore || 0)} tokens before, ${fmtK(r.estimatedTokensAfter || 0)} after.`);
+      messagesEl.append(this.summaryBlock(r.summary));
+      scrollDown();
+    } else if (rec.aborted) sysLine('Summary stopped.');
+    // A summary asked from the page reports its failure in the command's answer.
+    else if (rec.reason !== 'manual') sysLine(`Summary failed: ${rec.errorMessage || 'unknown error'}`, true);
+    this.send({ type: 'get_session_stats' });
+  },
+  summaryBlock(text) {
+    const d = el('details', 'tool summary');
+    d.append(el('summary', null, 'Summary of the earlier messages (what the model now sees of them)'), el('pre', null, text || ''));
+    return d;
+  },
 };
 
 function sysLine(text, bad) {
@@ -466,11 +486,13 @@ function setBusy(b) {
   state.busy = b;
   $('busy').hidden = !b;
   $('stop-btn').disabled = !b;
+  if (usage.open) renderUsagePanel();
 }
 function setConn(text) { $('conn').textContent = text; }
 
+const plural = (n, word) => `${n || 0} ${word}${n === 1 ? '' : 's'}`;
 const fmtInt = (n) => Math.round(n || 0).toLocaleString('en-US').replace(/,/g, ' ');
-const fmtK = (n) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+const fmtK = (n) => (n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 function fmtDuration(ms) {
   const s = ms / 1000;
   if (s < 60) return `${s.toFixed(1)} s`;
@@ -490,24 +512,156 @@ function usageLine(m) {
   return s;
 }
 
-// Status line: how full the model's context is, and the totals of this conversation (tooltip).
+// ---------- Context usage ----------
+// The meter in the status line, and the panel it opens: what fills the model's context (the
+// text it reads again at each step), and where Pi will summarise the older messages.
+const usage = {
+  stats: null,     // Pi's get_session_stats
+  messages: null,  // the messages in the context, asked for when the panel is open
+  req: null,       // id of that get_messages request (answered here, not drawn in the chat)
+  open: false,
+};
+
+const USAGE_PARTS = [
+  ['system', 'Instructions and tools', 'what Pi tells the model before the conversation: its role, its tools, the project\'s AGENTS.md'],
+  ['summary', 'Summary of earlier messages', 'written by the model when the context was full'],
+  ['user', 'Your messages', ''],
+  ['answer', 'Answers', 'the model\'s text, reasoning and commands'],
+  ['tools', 'Command output', 'what the commands printed, read back by the model'],
+];
+
+// About 4 characters a token: only used to split the measured total between the parts.
+const estTokens = (s) => Math.ceil((s || '').length / 4);
+function messagePart(m) {
+  switch (m.role) {
+    case 'user': case 'custom': return ['user', estTokens(messageText(m.content))];
+    case 'assistant': {
+      let n = 0;
+      for (const b of m.content || []) {
+        if (b.type === 'text') n += estTokens(b.text);
+        else if (b.type === 'thinking') n += estTokens(b.thinking);
+        else if (b.type === 'toolCall') n += estTokens(b.name) + estTokens(JSON.stringify(b.arguments || {}));
+      }
+      return ['answer', n];
+    }
+    case 'toolResult': return ['tools', estTokens(messageText(m.content))];
+    case 'bashExecution': return m.excludeFromContext ? null : ['tools', estTokens(m.command) + estTokens(m.output)];
+    case 'compactionSummary': case 'branchSummary': return ['summary', estTokens(m.summary)];
+    default: return null;
+  }
+}
+
+// The total is measured by the model (Pi's contextUsage). The instructions are what the first
+// answer since the last summary read beyond the messages before it; the rest is shared between
+// the messages in proportion to their size.
+function usageParts(total, messages) {
+  const est = [];
+  let since = 0;
+  messages.forEach((m, i) => { if (m.role === 'compactionSummary') since = i; });
+  let system = null;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'assistant' && i > since && m.usage && (m.usage.input || m.usage.cacheRead)) {
+      const before = est.reduce((a, [, n]) => a + n, 0);
+      system = Math.max(0, m.usage.input + (m.usage.cacheRead || 0) + (m.usage.cacheWrite || 0) - before);
+      break;
+    }
+    const p = messagePart(m);
+    if (p) est.push(p);
+  }
+  const all = messages.map(messagePart).filter(Boolean);
+  const sum = all.reduce((a, [, n]) => a + n, 0);
+  if (total == null) total = (system || 0) + sum;
+  if (system == null || system > total) system = Math.max(0, total - sum);
+  const factor = sum ? (total - system) / sum : 0;
+  const parts = { system, summary: 0, user: 0, answer: 0, tools: 0 };
+  for (const [k, n] of all) parts[k] += n * factor;
+  return parts;
+}
+
 function showUsage(d) {
+  usage.stats = d;
   const box = $('usage');
   const c = d && d.contextUsage;
-  if (!c || !c.contextWindow) { box.hidden = true; return; }
+  if (!c || !c.contextWindow) { box.hidden = true; closeUsagePanel(); return; }
   const pct = c.percent == null ? null : Math.min(100, Math.round(c.percent));
   $('usage-bar').style.width = `${pct || 0}%`;
   box.classList.toggle('high', pct != null && pct >= 80);
   $('usage-text').textContent = pct == null
     ? `context ? of ${fmtK(c.contextWindow)}`
     : `context ${fmtK(c.tokens || 0)} of ${fmtK(c.contextWindow)} (${pct}%)`;
-  const t = d.tokens || {};
-  box.title = `This conversation: ${d.userMessages || 0} messages from you, ${d.toolCalls || 0} commands run.\n`
-    + `The model read ${fmtInt((t.input || 0) + (t.cacheRead || 0))} tokens in all (${fmtInt(t.cacheRead)} of them from memory) `
-    + `and wrote ${fmtInt(t.output)}.\n`
-    + `The context is what the model sees at each step; when it is nearly full, Pi summarises the older messages.`;
   box.hidden = false;
+  if (usage.open) usage.req = chat.send({ type: 'get_messages' });
 }
+
+function renderUsagePanel() {
+  const d = usage.stats;
+  const c = d && d.contextUsage;
+  if (!c) return;
+  const win = c.contextWindow;
+  const model = state.models[state.currentModel];
+  const compactAt = model && model.compact_at;
+  const total = c.tokens;
+  const parts = usageParts(total, usage.messages || []);
+  const used = total ?? Object.values(parts).reduce((a, b) => a + b, 0);
+  const pc = (n) => `${(100 * n / win).toFixed(1)}%`;
+
+  $('up-used').textContent = total == null ? 'Used: known after the next answer' : `${Math.round(100 * used / win)}% used`;
+  $('up-total').textContent = `${fmtK(Math.round(used))} / ${fmtK(win)}`;
+
+  const bar = $('up-bar');
+  bar.replaceChildren();
+  const seg = (cls, n) => { if (n > 0) { const s = el('span', cls); s.style.width = pc(n); bar.append(s); } };
+  for (const [k] of USAGE_PARTS) seg(`p-${k}`, parts[k]);
+  const reserve = compactAt ? win - compactAt : 0;
+  seg('p-free', Math.max(0, win - reserve - used));
+  seg('p-reserve', Math.min(reserve, win - used));
+
+  $('up-compact').textContent = compactAt
+    ? `Above ${fmtK(compactAt)} tokens (${Math.round(100 * compactAt / win)}%), Pi replaces the older messages with a summary written by the model.`
+    : '';
+
+  const rows = $('up-rows');
+  rows.replaceChildren();
+  const row = (cls, label, n, hint) => {
+    const tr = el('tr', cls);
+    const name = el('td', 'up-name');
+    name.append(el('span', `sw p-${cls}`), document.createTextNode(label));
+    if (hint) name.title = hint;
+    tr.append(name, el('td', 'num', fmtInt(n)), el('td', 'num', pc(n)));
+    rows.append(tr);
+  };
+  for (const [k, label, hint] of USAGE_PARTS) if (parts[k] >= 1 || k === 'system') row(k, label, parts[k], hint);
+  if (reserve) row('reserve', 'Room kept for the summary', reserve, 'the model needs it to write the summary and its next answer');
+  row('free', 'Free space', Math.max(0, win - reserve - used));
+
+  const t = d.tokens || {};
+  $('up-session').textContent = `This conversation: ${plural(d.userMessages, 'message')} from you, ${plural(d.toolCalls, 'command')}. `
+    + `The model read ${fmtInt((t.input || 0) + (t.cacheRead || 0))} tokens in all (${fmtInt(t.cacheRead)} from memory) and wrote ${fmtInt(t.output)}.`;
+  $('up-compact-btn').disabled = state.busy || !(usage.messages || []).some((m) => m.role === 'assistant');
+}
+
+function openUsagePanel() {
+  usage.open = true;
+  $('usage-panel').hidden = false;
+  $('usage').setAttribute('aria-expanded', 'true');
+  renderUsagePanel();
+  usage.req = chat.send({ type: 'get_messages' });
+}
+function closeUsagePanel() {
+  usage.open = false;
+  $('usage-panel').hidden = true;
+  $('usage').setAttribute('aria-expanded', 'false');
+}
+$('usage').addEventListener('click', () => (usage.open ? closeUsagePanel() : openUsagePanel()));
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && usage.open) closeUsagePanel(); });
+document.addEventListener('click', (ev) => {
+  if (usage.open && !ev.target.closest('#usage-panel, #usage')) closeUsagePanel();
+});
+$('up-compact-btn').addEventListener('click', () => {
+  $('up-compact-btn').disabled = true;
+  chat.send({ type: 'compact' });
+});
 function setComposer(on) {
   $('input').disabled = !on;
   $('send-btn').disabled = !on;

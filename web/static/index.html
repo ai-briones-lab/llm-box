@@ -36,8 +36,16 @@
     </div>
     <div class="status-line">
       <span id="busy" class="busy" hidden><span class="spinner"></span> working…</span>
-      <span id="usage" class="usage" hidden><span class="meter"><span id="usage-bar"></span></span><span id="usage-text"></span></span>
+      <button id="usage" type="button" class="usage" hidden aria-expanded="false" aria-controls="usage-panel" title="What fills the model's context"><span class="meter"><span id="usage-bar"></span></span><span id="usage-text"></span></button>
       <span id="conn" class="conn"></span>
+      <div id="usage-panel" class="usage-panel" hidden role="dialog" aria-label="Context">
+        <div class="up-head"><strong id="up-used"></strong><span id="up-total"></span></div>
+        <div id="up-bar" class="up-bar"></div>
+        <p id="up-compact" class="up-note"></p>
+        <table class="up-rows"><tbody id="up-rows"></tbody></table>
+        <p id="up-session" class="up-note"></p>
+        <div class="up-actions"><button id="up-compact-btn" type="button" class="small">Summarise now</button></div>
+      </div>
     </div>
     <form id="composer" class="composer">
       <textarea id="input" rows="2" placeholder="Message the agent (Enter to send, Shift+Enter for a new line)" disabled></textarea>

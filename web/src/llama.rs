@@ -19,6 +19,15 @@ pub struct Model {
     pub id: String,
     pub loaded: bool,
     pub context: u64,
+    /// Context tokens above which Pi summarises the older messages.
+    pub compact_at: u64,
+}
+
+/// Pi summarises the conversation when fewer than `reserveTokens` are free, and keeps the last
+/// `keepRecentTokens` as they are; its defaults (16384, 20000) suit a 200k cloud model, not a
+/// home model of 8k to 32k, where it would summarise at once or keep everything. A quarter each.
+pub fn compaction(context: u64) -> (u64, u64) {
+    (context / 4, context / 4)
 }
 
 /// host:port of an http:// URL (the router is plain HTTP on this machine).
@@ -93,6 +102,7 @@ pub fn parse_models(v: &Value) -> Vec<Model> {
                 id,
                 loaded,
                 context,
+                compact_at: context - compaction(context).0,
             })
         })
         .collect()
@@ -126,8 +136,9 @@ pub fn default_model<'a>(models: &'a [Model], wanted: Option<&str>) -> Option<&'
         .map(|m| m.id.as_str())
 }
 
-/// Writes models.json each time, settings.json only the first time (Pi keeps the user's model
-/// choice there).
+/// Writes models.json each time. settings.json is written whole only the first time (Pi keeps the
+/// user's model choice there); after that only its compaction settings for the router's models
+/// are set, other settings and other models' overrides are kept.
 pub fn write_agent_config(
     dir: &Path,
     router_for_agent: &str,
@@ -140,13 +151,31 @@ pub fn write_agent_config(
         serde_json::to_vec_pretty(&models_json(router_for_agent, models))?,
     )?;
     let settings = dir.join("settings.json");
-    if !settings.exists() {
+    let mut s = if settings.exists() {
+        match serde_json::from_slice::<Value>(&std::fs::read(&settings)?) {
+            Ok(v) if v.is_object() => v,
+            // Hand-edited into something else: leave it to the user.
+            _ => return Ok(()),
+        }
+    } else {
         let mut s = json!({"defaultProvider": PROVIDER});
         if let Some(m) = default_model(models, wanted) {
             s["defaultModel"] = json!(m);
         }
-        std::fs::write(settings, serde_json::to_vec_pretty(&s)?)?;
+        s
+    };
+    if !s["compaction"].is_object() {
+        s["compaction"] = json!({});
     }
+    if !s["compaction"]["modelOverrides"].is_object() {
+        s["compaction"]["modelOverrides"] = json!({});
+    }
+    for m in models {
+        let (reserve, keep) = compaction(m.context);
+        s["compaction"]["modelOverrides"][format!("{PROVIDER}/{}", m.id)] =
+            json!({"reserveTokens": reserve, "keepRecentTokens": keep});
+    }
+    std::fs::write(settings, serde_json::to_vec_pretty(&s)?)?;
     Ok(())
 }
 
@@ -196,12 +225,14 @@ mod tests {
                 Model {
                     id: "tiny".into(),
                     loaded: true,
-                    context: 16384
+                    context: 16384,
+                    compact_at: 12288
                 },
                 Model {
                     id: "big".into(),
                     loaded: false,
-                    context: DEFAULT_CONTEXT
+                    context: DEFAULT_CONTEXT,
+                    compact_at: 24576
                 },
             ]
         );
@@ -234,12 +265,31 @@ mod tests {
         );
         std::fs::write(
             t.path().join("settings.json"),
-            r#"{"defaultProvider":"llm-box","defaultModel":"big"}"#,
+            r#"{"defaultProvider":"llm-box","defaultModel":"big","theme":"dark",
+                "compaction":{"modelOverrides":{"other/x":{"reserveTokens":5}}}}"#,
         )
         .unwrap();
         write_agent_config(t.path(), "http://x:1", &m[..1], None).unwrap();
-        let s = std::fs::read_to_string(t.path().join("settings.json")).unwrap();
-        assert!(s.contains("big"), "settings.json is not overwritten");
+        let s: Value =
+            serde_json::from_slice(&std::fs::read(t.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(s["defaultModel"], "big", "the user's choice is kept");
+        assert_eq!(s["theme"], "dark");
+        let o = &s["compaction"]["modelOverrides"];
+        assert_eq!(o["other/x"]["reserveTokens"], 5);
+        assert_eq!(o["llm-box/tiny"]["reserveTokens"], 4096);
+        assert_eq!(o["llm-box/tiny"]["keepRecentTokens"], 4096);
+    }
+
+    #[test]
+    fn agent_config_leaves_a_settings_file_it_cannot_read() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("settings.json"), "not json").unwrap();
+        write_agent_config(t.path(), "http://x:1", &parse_models(&sample()), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("settings.json")).unwrap(),
+            "not json"
+        );
     }
 
     #[test]

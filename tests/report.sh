@@ -18,7 +18,7 @@ stub ss 'echo "LISTEN 0 4096 127.0.0.1:9931 0.0.0.0:*"; echo "LISTEN 0 128 0.0.0
 stub systemctl 'case $1 in is-active) echo active ;; is-enabled) echo enabled ;; esac'
 printf '#!/bin/bash\ncase $1 in --version) echo "version: 1.2.0-dev (build 13435, commit 0c93da0d7)" ;; --list-devices) printf "Available devices:\\n  CUDA0: NVIDIA GeForce RTX 3080 (10240 MiB, 9800 MiB free)\\n" ;; esac\n' \
   > "$t/llama/current/llama-server"; chmod +x "$t/llama/current/llama-server"; echo cuda > "$t/llama/current/.backend"
-export PATH="$t/bin:$PATH" EFIVARS="$t/efi" LLAMA_ROOT="$t/llama" LLM_BOX_INI="$t/none"
+export PATH="$t/bin:$PATH" EFIVARS="$t/efi" LLAMA_ROOT="$t/llama" LLM_BOX_INI="$t/none" WEB_UNIT="$t/none"
 export LLAMA_BASE_URL=${LLAMA_BASE_URL:-http://127.0.0.1:1}
 R="$here/../report.sh"
 pass=0; fail=0
@@ -35,6 +35,21 @@ ok 'what listens outside the machine is shown' 'grep -q "listens *0.0.0.0:22$" <
 ok 'the card seen by llama.cpp is shown' 'grep -q "device *CUDA0: NVIDIA GeForce RTX 3080" <<<"$out"'
 ok 'the llama.cpp build is shown' 'grep -q "llama *build 13435, cuda version" <<<"$out"'
 ok 'it fits on one screen' '[ "$(wc -l <<<"$out")" -le 30 ]'
+
+ok 'without the web page it says how to install it' 'grep -q "web *llm-box-web not installed (sudo ./web.sh)" <<<"$out"'
+touch "$t/web.service"; export WEB_UNIT="$t/web.service"
+stub ss 'echo "LISTEN 0 4096 127.0.0.1:9932 0.0.0.0:*"; echo "LISTEN 0 4096 10.9.0.1:9932 0.0.0.0:*"'
+out=$("$R" 2>&1)
+ok 'the web page, its firewall and its addresses are shown' 'grep -q "web *llm-box-web active, its firewall active, page on 10.9.0.1:9932 127.0.0.1:9932" <<<"$out"'
+ok 'a running web page is not a problem' '! grep -q "web page down\|firewall is off" <<<"$out"'
+stub systemctl 'case $1 in is-active) case $2 in llm-box-web*) echo failed ;; *) echo active ;; esac ;; is-enabled) echo enabled ;; esac'
+stub journalctl 'echo "llm-box-web: cannot bind 10.9.0.1:9932"'
+out=$("$R" 2>&1)
+ok 'a web page down is listed with its log' 'grep -q "web page down" <<<"$out" && grep -q "log *llm-box-web: cannot bind" <<<"$out"'
+ok 'and so is its firewall' 'grep -q "firewall is off" <<<"$out"'
+stub systemctl 'case $1 in is-active) echo active ;; is-enabled) echo enabled ;; esac'
+stub ss 'echo "LISTEN 0 4096 127.0.0.1:9931 0.0.0.0:*"; echo "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"'
+export WEB_UNIT="$t/none"
 
 printf '\x07\x00\x00\x00\x01' > "$t/efi/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 out=$("$R" 2>&1)

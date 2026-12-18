@@ -13,6 +13,7 @@ URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
 INI=${LLM_BOX_INI:-/etc/llm-box/models.ini}
 LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
 EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
+WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
 SPEED=''
 PROBLEMS=()
 
@@ -99,6 +100,20 @@ agent_part() {
   fi
 }
 
+web_part() {
+  local web fw on
+  [ -e "$WEB_UNIT" ] || { line web 'llm-box-web not installed (sudo ./web.sh)'; return; }
+  web=$(systemctl is-active llm-box-web.service 2>/dev/null); web=${web:-unknown}
+  fw=$(systemctl is-active llm-box-web-firewall.service 2>/dev/null); fw=${fw:-unknown}
+  on=$(ss -tlnH 2>/dev/null | awk '$4 ~ /:9932$/ {print $4}' | sort -u | paste -sd' ')
+  line web "llm-box-web $web, its firewall $fw, page on ${on:-nothing}"
+  if [ "$web" != active ]; then
+    journalctl -u llm-box-web.service -n 3 --no-pager -o cat 2>/dev/null | while IFS= read -r l; do line log "${l:0:110}"; done
+    problem 'web page down: journalctl -u llm-box-web -n 50'
+  fi
+  [ "$fw" = active ] || problem 'the agents'\'' firewall is off: journalctl -u llm-box-web-firewall -n 20'
+}
+
 network_part() {
   local wg peers
   if wg=$(ip -brief address show wg0 2>/dev/null) && [ -n "$wg" ]; then
@@ -160,7 +175,7 @@ main() {
   esac
   [ "$(id -u)" = 0 ] || echo '(not root: some details missing; sudo ./report.sh shows all)'
   echo "llm-box report, $(date '+%F %H:%M')"
-  system_part; card_part; llama_part; service_part; agent_part; network_part
+  system_part; card_part; llama_part; service_part; agent_part; web_part; network_part
   [ -z "$SPEED" ] || { speed_part; [ -z "${LOADED:-}" ] || cache_part; }
   if [ ${#PROBLEMS[@]} -eq 0 ]; then
     echo 'No problem found.'

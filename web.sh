@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Optional: llm-box-web, a light web page to work with the Pi agent on the local model. One
+# Podman container per project; chat, files, a preview of the pages the agent writes, and a
+# terminal. Run install.sh first. Debian 13.
+#   sudo ./web.sh [--listen ADDRESS]...    install or update, then start
+#   sudo ./web.sh key                      the page's key
+#   sudo ./web.sh remove                   stop and remove (projects and settings stay)
+#
+# NOT TESTED on a real machine yet (the server itself is tested with a local runtime).
+# What it adds: the packages podman, passt (the containers' network), uidmap, nftables and
+# cargo (to build the server); a user 'llmbox' without login or sudo who runs the page and the
+# containers (rootless Podman); the service llm-box-web on 127.0.0.1:9932 plus every --listen
+# ADDRESS (port 9932, a key is asked); a firewall table that keeps that user, and so every
+# container, off the local network: a project with Internet reaches the outside only.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+USER_NAME=llmbox
+STATE=/var/lib/llm-box-web
+PROJECTS=/srv/llm-box/projects
+PORT=9932
+LLAMA_PORT=9931
+IMAGE=llm-box-agent
+BIN=/usr/local/bin/llm-box-web
+UNIT=/etc/systemd/system/llm-box-web.service
+FW_UNIT=/etc/systemd/system/llm-box-web-firewall.service
+FW_FILE=/etc/llm-box/web-firewall.nft
+LISTEN=()
+
+say() { printf '\n== %s\n' "$*"; }
+fail() { printf 'web.sh failed: %s\n' "$*" >&2; exit 1; }
+
+# next_subid_range FILE -> "START-END": 65536 ids after the last range in /etc/subuid.
+next_subid_range() {
+  local start
+  start=$(awk -F: 'BEGIN { m = 100000 } NF == 3 && $2 + $3 > m { m = $2 + $3 } END { print m }' "$1" 2>/dev/null || echo 100000)
+  [ -n "$start" ] || start=100000
+  echo "$start-$((start + 65535))"
+}
+
+# nft_rules UID -> the firewall table. Packets of that user (the page and, through pasta, every
+# container) may answer connections, reach the model service and DNS, and go to the Internet;
+# never to private, loopback or link-local addresses.
+nft_rules() {
+  cat <<EOF
+table inet llm_box_web {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    meta skuid != $1 accept
+    ct state established,related accept
+    ip daddr 127.0.0.1 tcp dport $LLAMA_PORT accept
+    meta l4proto { tcp, udp } th dport 53 accept
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+    ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } drop
+  }
+}
+EOF
+}
+
+# exec_start LISTEN... -> the service's command line.
+exec_start() {
+  local line="$BIN --listen 127.0.0.1:$PORT" a model
+  for a in "$@"; do line+=" --listen $a:$PORT"; done
+  line+=" --projects $PROJECTS --state $STATE --router http://127.0.0.1:$LLAMA_PORT --image localhost/$IMAGE"
+  # The agent's first model, as install.sh chose it for the terminal agent.
+  model=$(sed -n 's/.*"defaultModel": *"\([^"]*\)".*/\1/p' /home/agent/.pi/agent/settings.json 2>/dev/null | head -1)
+  [ -z "$model" ] || line+=" --default-model $model"
+  echo "$line"
+}
+
+as_user() { # as_user COMMAND... : runs as llmbox with its rootless Podman environment
+  local uid; uid=$(id -u $USER_NAME)
+  (cd "$STATE" && runuser -u $USER_NAME -- env HOME=$STATE XDG_RUNTIME_DIR=/run/user/$uid \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus CARGO_HOME=$STATE/.cargo "$@")
+}
+
+install_user() {
+  if ! id $USER_NAME >/dev/null 2>&1; then
+    useradd --system --user-group --create-home --home-dir $STATE --shell /usr/sbin/nologin $USER_NAME
+  fi
+  chmod 700 $STATE
+  grep -q "^$USER_NAME:" /etc/subuid || usermod --add-subuids "$(next_subid_range /etc/subuid)" $USER_NAME
+  grep -q "^$USER_NAME:" /etc/subgid || usermod --add-subgids "$(next_subid_range /etc/subgid)" $USER_NAME
+  # Rootless Podman needs the user's runtime folder and systemd instance, also without a login.
+  loginctl enable-linger $USER_NAME
+  local uid i; uid=$(id -u $USER_NAME)
+  for i in $(seq 30); do [ -S /run/user/$uid/bus ] && break; sleep 1; done
+  [ -d /run/user/$uid ] || fail "/run/user/$uid did not appear (systemd-logind)"
+  if [ ! -d $PROJECTS ]; then
+    install -d -m 755 "$(dirname $PROJECTS)"
+    install -d -o $USER_NAME -g $USER_NAME -m 750 $PROJECTS
+  elif [ "$(stat -c %U $PROJECTS)" != $USER_NAME ]; then
+    echo "Note: $PROJECTS exists and belongs to $(stat -c %U $PROJECTS); giving it to $USER_NAME."
+    chown -R $USER_NAME:$USER_NAME $PROJECTS
+  fi
+}
+
+build_server() {
+  install -d -o $USER_NAME -g $USER_NAME $STATE/src
+  cp -r "$HERE/web/." $STATE/src/
+  rm -rf $STATE/src/target
+  chown -R $USER_NAME:$USER_NAME $STATE/src
+  as_user cargo build --release --locked --manifest-path $STATE/src/Cargo.toml --target-dir $STATE/build
+  install -m 755 $STATE/build/release/llm-box-web $BIN
+}
+
+build_image() {
+  as_user podman build --pull=newer -t $IMAGE -f $STATE/src/Containerfile $STATE/src
+}
+
+install_firewall() {
+  install -d -m 755 /etc/llm-box
+  nft_rules "$(id -u $USER_NAME)" > $FW_FILE
+  nft -c -f $FW_FILE || fail "the firewall rules do not load (see above)"
+  # PartOf: reloading nftables.conf (which often starts with 'flush ruleset') reloads this too.
+  cat > $FW_UNIT <<EOF
+[Unit]
+Description=llm-box-web: keep the agent's containers off the local network
+After=nftables.service
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/nft delete table inet llm_box_web
+ExecStart=/usr/sbin/nft -f $FW_FILE
+ExecStop=/usr/sbin/nft delete table inet llm_box_web
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+install_service() {
+  local uid after=''; uid=$(id -u $USER_NAME)
+  for a in "${LISTEN[@]}"; do [[ $a =~ ^10\.9\.0\. ]] && after=' wg-quick@wg0.service'; done
+  # Requires the firewall: without it, a project with Internet would reach the local network.
+  cat > $UNIT <<EOF
+[Unit]
+Description=llm-box-web: the agent's web page (port $PORT)
+After=network-online.target llama.service llm-box-web-firewall.service$after
+Wants=network-online.target
+Requires=llm-box-web-firewall.service
+
+[Service]
+User=$USER_NAME
+Group=$USER_NAME
+Environment=HOME=$STATE XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+WorkingDirectory=$STATE
+ExecStart=$(exec_start "${LISTEN[@]}")
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now llm-box-web-firewall.service
+  systemctl enable llm-box-web.service
+  systemctl restart llm-box-web.service
+}
+
+cmd_install() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --listen) [[ ${2:-} =~ ^[0-9.]+$ ]] || fail "--listen takes an IPv4 address, got '${2:-}'"; LISTEN+=("$2"); shift ;;
+      *) fail "unknown option $1" ;;
+    esac
+    shift
+  done
+  . /etc/os-release
+  [ "${ID:-}" = debian ] && [ "${VERSION_ID:-}" = 13 ] || fail "made for Debian 13 (rootless Podman with pasta), this is ${PRETTY_NAME:-unknown}"
+  systemctl cat llama.service >/dev/null 2>&1 || echo 'Warning: the model service (llama) is not installed: run install.sh first.'
+
+  say 'Packages'
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    podman passt uidmap dbus-user-session nftables cargo ca-certificates git
+  say "User $USER_NAME"
+  install_user
+  say 'Building the server (a few minutes the first time)'
+  build_server
+  say "Building the agent's container image"
+  build_image
+  say 'Firewall and service'
+  install_firewall
+  install_service
+  command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page' >/dev/null || true
+
+  local a
+  cat <<EOF
+
+The page runs. Open it:
+  on this machine or through SSH (ssh -L $PORT:127.0.0.1:$PORT <box>): http://127.0.0.1:$PORT
+EOF
+  for a in "${LISTEN[@]}"; do echo "  through the VPN: http://$a:$PORT"; done
+  cat <<EOF
+It asks for the key:  sudo ./web.sh key
+The connection is not encrypted except through SSH or WireGuard: do not open the port elsewhere.
+EOF
+}
+
+cmd_key() {
+  cat $STATE/key
+}
+
+cmd_remove() {
+  systemctl disable --now llm-box-web.service llm-box-web-firewall.service 2>/dev/null || true
+  if id $USER_NAME >/dev/null 2>&1; then
+    as_user podman rm -a -f >/dev/null 2>&1 || true
+  fi
+  rm -f $UNIT $FW_UNIT $FW_FILE $BIN
+  systemctl daemon-reload
+  command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page removed' >/dev/null || true
+  cat <<EOF
+Removed the service, its firewall table and the containers. Kept: the projects ($PROJECTS),
+the key, settings and conversations ($STATE) and the user $USER_NAME. To delete them too:
+  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -r $PROJECTS
+EOF
+}
+
+main() {
+  [ "$(id -u)" = 0 ] || fail 'run as root: sudo ./web.sh'
+  case ${1:-} in
+    key) cmd_key ;;
+    remove) cmd_remove ;;
+    -h|--help) sed -n '4,9p' "$0" ;;
+    *) cmd_install "$@" ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

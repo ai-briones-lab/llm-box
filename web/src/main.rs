@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! llm-box-web: a light web page to work with the Pi coding agent on a local model, one
+//! container per project, with a terminal and a frame that shows the pages the agent writes.
+
+mod agent;
+mod auth;
+mod llama;
+mod projects;
+mod runtime;
+mod terminal;
+
+use std::{io, path::PathBuf, sync::Arc};
+
+use axum::{
+    Form, Json, Router,
+    body::Body,
+    extract::{Path, Query, Request, State, WebSocketUpgrade, ws::Message},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use clap::Parser;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    agent::Agents,
+    auth::Keys,
+    projects::{Settings, Store},
+    runtime::{Podman, Runtime},
+};
+
+#[derive(Parser, Debug)]
+#[command(version, about)]
+pub struct Args {
+    /// Address to serve the page on; repeat for several (e.g. 127.0.0.1:9932 and the VPN address).
+    #[arg(long, default_value = "127.0.0.1:9932")]
+    listen: Vec<String>,
+    /// Folder holding one folder per project.
+    #[arg(long, default_value = "/srv/llm-box/projects")]
+    projects: PathBuf,
+    /// The server's own folder: key, project settings, Pi's settings and sessions, router socket.
+    #[arg(long, default_value = "/var/lib/llm-box-web")]
+    state: PathBuf,
+    /// The llama.cpp router.
+    #[arg(long, default_value = "http://127.0.0.1:9931")]
+    router: String,
+    /// `podman`: one container per project. `local`: no container, for development only.
+    #[arg(long, default_value = "podman", value_parser = ["podman", "local"])]
+    runtime: String,
+    #[arg(long, default_value = "localhost/llm-box-agent")]
+    image: String,
+    #[arg(long, default_value = "podman")]
+    podman: String,
+    /// The Pi command (split on spaces).
+    #[arg(long, default_value = "pi")]
+    pi: String,
+    /// Pi's first model in a new project; else a loaded model, else the router's first.
+    #[arg(long)]
+    default_model: Option<String>,
+}
+
+pub struct App {
+    pub store: Store,
+    pub runtime: Runtime,
+    pub keys: Keys,
+    pub router: String,
+    pub pi: Vec<String>,
+    pub default_model: Option<String>,
+    pub agents: Agents,
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    let args = Args::parse();
+    let app = Arc::new(build_app(&args).await?);
+    let router = routes(app);
+    let mut servers = Vec::new();
+    for addr in &args.listen {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;
+        eprintln!("llm-box-web: serving on http://{addr}");
+        servers.push(tokio::spawn(
+            axum::serve(listener, router.clone()).into_future(),
+        ));
+    }
+    for s in servers {
+        s.await.map_err(io::Error::other)??;
+    }
+    Ok(())
+}
+
+pub async fn build_app(args: &Args) -> io::Result<App> {
+    std::fs::create_dir_all(&args.projects)?;
+    std::fs::create_dir_all(&args.state)?;
+    let keys = Keys::load_or_create(&args.state.join("key"))?;
+    let runtime = if args.runtime == "local" {
+        Runtime::Local {
+            router: args.router.clone(),
+        }
+    } else {
+        let socket_dir = args.state.join("run");
+        llama::relay(&socket_dir.join("router.sock"), args.router.clone()).await?;
+        Runtime::Podman(Podman {
+            program: args.podman.clone(),
+            image: args.image.clone(),
+            socket_dir,
+        })
+    };
+    Ok(App {
+        store: Store {
+            root: args.projects.clone(),
+            state: args.state.clone(),
+        },
+        runtime,
+        keys,
+        router: args.router.clone(),
+        pi: args.pi.split_whitespace().map(String::from).collect(),
+        default_model: args.default_model.clone(),
+        agents: Agents::default(),
+    })
+}
+
+pub fn routes(app: Arc<App>) -> Router {
+    let api = Router::new()
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{name}", axum::routing::patch(update_project))
+        .route("/api/projects/{name}/start", post(start_project))
+        .route("/api/projects/{name}/stop", post(stop_project))
+        .route("/api/projects/{name}/files", get(list_files))
+        .route("/api/projects/{name}/view", get(view_base))
+        .route("/api/projects/{name}/agent", get(agent_socket))
+        .route("/api/projects/{name}/terminal", get(terminal_socket))
+        .route("/api/models", get(list_models))
+        .layer(middleware::from_fn_with_state(app.clone(), require_key));
+    Router::new()
+        .route("/", get(index))
+        .route("/login", get(login_page).post(login))
+        .route("/static/{file}", get(static_file))
+        .route("/view/{token}/{name}/", get(view_root))
+        .route("/view/{token}/{name}/{*path}", get(view_file))
+        .merge(api)
+        .with_state(app)
+}
+
+fn text(status: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        msg.into(),
+    )
+        .into_response()
+}
+
+fn io_error(e: io::Error) -> Response {
+    let status = match e.kind() {
+        io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
+        io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    text(status, e.to_string())
+}
+
+fn authorised(app: &App, headers: &HeaderMap) -> bool {
+    let cookie = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|h| auth::cookie_value(h, auth::COOKIE))
+        .any(|v| app.keys.cookie_matches(v));
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|k| app.keys.key_matches(k));
+    cookie || bearer
+}
+
+/// A browser always sends Origin on WebSockets and on POST: it must be this page's own.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    origin.split_once("://").map(|(_, h)| h) == Some(host)
+}
+
+async fn require_key(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    if !authorised(&app, req.headers()) {
+        return text(StatusCode::UNAUTHORIZED, "the key is missing or wrong");
+    }
+    if !same_origin(req.headers()) {
+        return text(StatusCode::FORBIDDEN, "request from another site");
+    }
+    next.run(req).await
+}
+
+const INDEX: &str = include_str!("../static/index.html");
+const LOGIN: &str = include_str!("../static/login.html");
+
+fn html(body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if authorised(&app, &headers) {
+        html(INDEX)
+    } else {
+        Redirect::to("/login").into_response()
+    }
+}
+
+async fn login_page() -> Response {
+    html(LOGIN)
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    key: String,
+}
+
+async fn login(State(app): State<Arc<App>>, Form(form): Form<LoginForm>) -> Response {
+    if !app.keys.key_matches(&form.key) {
+        return Redirect::to("/login?bad=1").into_response();
+    }
+    let cookie = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
+        auth::COOKIE,
+        app.keys.session_cookie()
+    );
+    let mut r = Redirect::to("/").into_response();
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).expect("ascii"),
+    );
+    r
+}
+
+fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
+    Some(match file {
+        "app.js" => (
+            include_bytes!("../static/app.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "app.css" => (
+            include_bytes!("../static/app.css"),
+            "text/css; charset=utf-8",
+        ),
+        "xterm.js" => (
+            include_bytes!("../static/xterm.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "xterm.css" => (
+            include_bytes!("../static/xterm.css"),
+            "text/css; charset=utf-8",
+        ),
+        "addon-fit.js" => (
+            include_bytes!("../static/addon-fit.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        _ => return None,
+    })
+}
+
+async fn static_file(Path(file): Path<String>) -> Response {
+    match static_asset(&file) {
+        Some((bytes, kind)) => (
+            [
+                (header::CONTENT_TYPE, kind),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => text(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+async fn project_json(app: &App, name: &str) -> serde_json::Value {
+    json!({
+        "name": name,
+        "internet": app.store.settings(name).internet,
+        "running": app.runtime.is_running(name).await,
+    })
+}
+
+async fn list_projects(State(app): State<Arc<App>>) -> Response {
+    match app.store.list() {
+        Ok(names) => {
+            let mut out = Vec::new();
+            for n in names {
+                out.push(project_json(&app, &n).await);
+            }
+            Json(out).into_response()
+        }
+        Err(e) => io_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewProject {
+    name: String,
+    #[serde(default)]
+    internet: bool,
+}
+
+async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) -> Response {
+    match app.store.create(
+        &p.name,
+        Settings {
+            internet: p.internet,
+        },
+    ) {
+        Ok(()) => (StatusCode::CREATED, Json(project_json(&app, &p.name).await)).into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectUpdate {
+    internet: bool,
+}
+
+async fn update_project(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    Json(u): Json<ProjectUpdate>,
+) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    let before = app.store.settings(&name);
+    let after = Settings {
+        internet: u.internet,
+    };
+    if before != after {
+        if let Err(e) = app.store.save_settings(&name, after) {
+            return io_error(e);
+        }
+        // The network is fixed when a container is created: make a new one.
+        let was_running = app.runtime.is_running(&name).await;
+        app.agents.stop(&name);
+        if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
+            return io_error(e);
+        }
+        if was_running {
+            if let Err(e) = app.runtime.ensure_running(&app.store, &name).await {
+                return io_error(e);
+            }
+        }
+    }
+    Json(project_json(&app, &name).await).into_response()
+}
+
+async fn start_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    match app.runtime.ensure_running(&app.store, &name).await {
+        Ok(()) => Json(project_json(&app, &name).await).into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+async fn stop_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    app.agents.stop(&name);
+    match app.runtime.stop(&name).await {
+        Ok(()) => Json(project_json(&app, &name).await).into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+async fn list_models(State(app): State<Arc<App>>) -> Response {
+    match llama::models(&app.router).await {
+        Ok(m) => Json(m).into_response(),
+        Err(e) => text(StatusCode::BAD_GATEWAY, format!("model service: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct FilesQuery {
+    #[serde(default)]
+    path: String,
+}
+
+async fn list_files(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    Query(q): Query<FilesQuery>,
+) -> Response {
+    match app.store.list_dir(&name, &q.path) {
+        Ok(entries) => {
+            Json(json!({"path": q.path.trim_matches('/'), "entries": entries})).into_response()
+        }
+        Err(e) => io_error(e),
+    }
+}
+
+async fn view_base(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    Json(json!({"base": format!("/view/{}/{name}/", app.keys.view_token(&name))})).into_response()
+}
+
+async fn view_root(
+    State(app): State<Arc<App>>,
+    Path((token, name)): Path<(String, String)>,
+) -> Response {
+    serve_view(&app, &token, &name, "").await
+}
+
+async fn view_file(
+    State(app): State<Arc<App>>,
+    Path((token, name, path)): Path<(String, String, String)>,
+) -> Response {
+    serve_view(&app, &token, &name, &path).await
+}
+
+pub fn content_type(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "woff2" => "font/woff2",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+/// Project files for the preview frame. The sandbox CSP gives the page an origin of its own, so
+/// an artifact cannot use this site's cookie or API; the token in the path lets its relative
+/// links load without the cookie.
+async fn serve_view(app: &App, token: &str, name: &str, path: &str) -> Response {
+    if !projects::valid_name(name) || !app.keys.view_token_matches(name, token) {
+        return text(StatusCode::NOT_FOUND, "not found");
+    }
+    let mut full = match app.store.resolve(name, path) {
+        Ok(p) => p,
+        Err(_) => return text(StatusCode::NOT_FOUND, "not found"),
+    };
+    if full.is_dir() {
+        full = full.join("index.html");
+    }
+    let bytes = match tokio::fs::read(&full).await {
+        Ok(b) => b,
+        Err(_) => return text(StatusCode::NOT_FOUND, "not found"),
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type(&full))
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox allow-scripts allow-forms allow-modals allow-popups",
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .expect("valid response")
+}
+
+async fn agent_socket(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    ws.on_upgrade(move |socket| async move {
+        let agent = app.agents.get_or_start(&app, &name);
+        let mut events = agent.events.subscribe();
+        let (mut tx, mut rx) = socket.split();
+        if tx.send(Message::Text(agent.status().into())).await.is_err() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Ok(line) => {
+                        let exited = agent::is_exit_status(&line);
+                        if tx.send(Message::Text(line.into())).await.is_err() || exited { break }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        let note = agent::status_line("running", &format!("{n} events skipped: reload the conversation"));
+                        if tx.send(Message::Text(note.into())).await.is_err() { break }
+                    }
+                    Err(_) => break,
+                },
+                msg = rx.next() => match msg {
+                    Some(Ok(Message::Text(t))) => {
+                        if let Err(e) = agent.send(&t).await {
+                            let err = json!({"type": "response", "command": "llmbox", "success": false, "error": e});
+                            if tx.send(Message::Text(err.to_string().into())).await.is_err() { break }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+        let _ = tx.close().await;
+    })
+}
+
+async fn terminal_socket(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    ws.on_upgrade(move |socket| terminal::serve(app, name, socket))
+}
+
+#[cfg(test)]
+mod tests;

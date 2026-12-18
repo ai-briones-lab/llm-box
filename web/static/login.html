@@ -1,0 +1,23 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-box sign in</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-body">
+<form class="login" method="post" action="/login">
+  <h1>llm-box</h1>
+  <label for="key">Key</label>
+  <input id="key" name="key" type="password" autocomplete="current-password" required autofocus>
+  <p id="bad" class="error" hidden>Wrong key.</p>
+  <button type="submit">Sign in</button>
+  <p class="hint">On the box: <code>sudo ./web.sh key</code> in the llm-box folder.</p>
+</form>
+<script>
+if (new URLSearchParams(location.search).has('bad')) document.getElementById('bad').hidden = false;
+</script>
+</body>
+</html>

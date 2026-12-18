@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// llm-box web page: projects, chat with Pi (RPC records over a WebSocket), files, preview, terminal.
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+};
+const wsUrl = (path) => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
+const clientPrefix = 'c' + Math.random().toString(36).slice(2, 8);
+let reqCounter = 0;
+const nextId = () => `${clientPrefix}-${++reqCounter}`;
+
+const state = {
+  projects: [],
+  current: null,     // project name
+  viewBase: null,    // "/view/<token>/<name>/"
+  filesPath: '',
+  busy: false,
+  currentModel: null,
+};
+
+// ---------- HTTP ----------
+async function api(path, opts = {}) {
+  const init = { credentials: 'same-origin', ...opts };
+  if (opts.json !== undefined) {
+    init.method = init.method || 'POST';
+    init.headers = { 'Content-Type': 'application/json' };
+    init.body = JSON.stringify(opts.json);
+    delete init.json;
+  }
+  const res = await fetch(path, init);
+  if (res.status === 401) { location.href = '/login'; throw new Error('not signed in'); }
+  if (!res.ok) {
+    let msg = res.status + ' ' + res.statusText;
+    try { const t = await res.text(); if (t) msg = t; } catch (_) { /* keep status */ }
+    throw new Error(msg);
+  }
+  const type = res.headers.get('content-type') || '';
+  return type.includes('application/json') ? res.json() : res.text();
+}
+
+// ---------- Projects ----------
+async function loadProjects() {
+  try {
+    state.projects = await api('/api/projects');
+  } catch (e) { console.error(e); return; }
+  renderProjects();
+}
+
+function renderProjects() {
+  const list = $('project-list');
+  list.replaceChildren();
+  for (const p of state.projects) {
+    const li = el('li');
+    if (p.name === state.current) li.classList.add('selected');
+    const row = el('div', 'project-row');
+    row.append(el('span', 'dot' + (p.running ? ' on' : '')), el('span', 'project-name', p.name));
+    if (p.internet) row.append(el('span', 'badge net', 'internet'));
+    li.append(row);
+    if (p.name === state.current) {
+      const actions = el('div', 'project-actions');
+      const toggle = el('label', 'check');
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!p.internet;
+      cb.addEventListener('click', (ev) => ev.stopPropagation());
+      cb.addEventListener('change', async () => {
+        try { await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'PATCH', json: { internet: cb.checked } }); }
+        catch (e) { alert('Could not change internet access: ' + e.message); }
+        loadProjects();
+      });
+      toggle.append(cb, document.createTextNode(' Internet'));
+      const ss = el('button', 'small', p.running ? 'Stop' : 'Start');
+      ss.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        ss.disabled = true;
+        try { await api(`/api/projects/${encodeURIComponent(p.name)}/${p.running ? 'stop' : 'start'}`, { method: 'POST' }); }
+        catch (e) { alert(e.message); }
+        loadProjects();
+      });
+      actions.append(toggle, ss);
+      li.append(actions);
+    }
+    li.addEventListener('click', () => selectProject(p.name));
+    list.append(li);
+  }
+}
+
+$('new-project').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const name = $('new-name').value.trim();
+  const err = $('new-error');
+  err.hidden = true;
+  try {
+    await api('/api/projects', { json: { name, internet: $('new-internet').checked } });
+    $('new-name').value = '';
+    await loadProjects();
+    selectProject(name);
+  } catch (e) { err.textContent = e.message; err.hidden = false; }
+});
+
+async function selectProject(name) {
+  if (state.current === name) { document.body.classList.remove('menu-open'); return; }
+  state.current = name;
+  state.viewBase = null;
+  state.filesPath = '';
+  $('current-project').textContent = name;
+  document.body.classList.remove('menu-open');
+  renderProjects();
+  try { location.hash = encodeURIComponent(name); } catch (_) { /* ignore */ }
+  chat.connect(name);
+  try { state.viewBase = (await api(`/api/projects/${encodeURIComponent(name)}/view`)).base; }
+  catch (e) { console.error(e); }
+  loadFiles('');
+  $('preview-frame').removeAttribute('src');
+  $('preview-path').value = '';
+  term.reset();
+  if (activeTab === 'terminal') term.connect(name);
+}
+
+// ---------- Models ----------
+async function loadModels() {
+  const sel = $('model-select');
+  let models = [];
+  try { models = await api('/api/models'); } catch (e) { console.error(e); }
+  sel.replaceChildren();
+  for (const m of models) {
+    const o = el('option', null, m.id + (m.loaded ? ' (loaded)' : ''));
+    o.value = m.id;
+    sel.append(o);
+  }
+  if (state.currentModel) setModelSelect(state.currentModel);
+}
+function setModelSelect(id) {
+  const sel = $('model-select');
+  if (![...sel.options].some((o) => o.value === id)) {
+    const o = el('option', null, id); o.value = id; sel.append(o);
+  }
+  sel.value = id;
+}
+$('model-select').addEventListener('change', () => {
+  chat.send({ type: 'set_model', provider: 'llm-box', modelId: $('model-select').value });
+});
+
+// ---------- Light markdown (code fences and inline code only; everything as text nodes) ----------
+function renderText(container, text) {
+  container.replaceChildren();
+  const parts = String(text).split(/```/);
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      const nl = part.indexOf('\n');
+      const body = nl >= 0 && /^[\w+-]*$/.test(part.slice(0, nl).trim()) ? part.slice(nl + 1) : part;
+      container.append(el('pre', 'codeblock', body.replace(/\n$/, '')));
+    } else if (part) {
+      const span = el('span');
+      part.split(/(`[^`\n]+`)/).forEach((seg) => {
+        if (seg.length > 2 && seg.startsWith('`') && seg.endsWith('`')) span.append(el('code', 'inline-code', seg.slice(1, -1)));
+        else if (seg) span.append(document.createTextNode(seg));
+      });
+      container.append(span);
+    }
+  });
+}
+
+// ---------- Chat ----------
+const messagesEl = $('messages');
+const nearBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
+const scrollDown = (force) => { if (force || nearBottom()) messagesEl.scrollTop = messagesEl.scrollHeight; };
+
+function shortArgs(args) {
+  if (!args || typeof args !== 'object') return '';
+  const v = args.path ?? args.command ?? args.pattern ?? args.file_path;
+  const s = v !== undefined ? String(v) : JSON.stringify(args);
+  return s.length > 90 ? s.slice(0, 90) + '…' : s;
+}
+function resultText(result) {
+  if (!result) return '';
+  if (typeof result === 'string') return result;
+  if (Array.isArray(result.content)) {
+    return result.content.map((c) => (c.type === 'text' ? c.text : c.type === 'image' ? '[image]' : '')).join('\n');
+  }
+  if (Array.isArray(result)) return result.map((c) => (c && c.type === 'text' ? c.text : '')).join('\n');
+  return JSON.stringify(result, null, 2);
+}
+function messageText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+  return '';
+}
+
+const chat = {
+  ws: null,
+  project: null,
+  retry: 0,
+  timer: null,
+  pending: {},        // request id -> command type
+  live: null,         // { el, blocks: {index: {kind, el, text, args}} } for the streaming assistant message
+  tools: {},          // toolCallId -> details element
+
+  connect(project) {
+    this.close();
+    this.project = project;
+    this.retry = 0;
+    messagesEl.replaceChildren();
+    this.open();
+  },
+  close() {
+    clearTimeout(this.timer);
+    if (this.ws) { this.ws.onclose = null; this.ws.close(); this.ws = null; }
+    this.project = null;
+    setBusy(false);
+    setComposer(false);
+  },
+  open() {
+    const project = this.project;
+    if (!project) return;
+    setConn('connecting…');
+    const ws = new WebSocket(wsUrl(`/api/projects/${encodeURIComponent(project)}/agent`));
+    this.ws = ws;
+    ws.onopen = () => {
+      this.retry = 0;
+      setConn('');
+      setComposer(true);
+      this.send({ type: 'get_state' });
+      this.send({ type: 'get_messages' });
+    };
+    ws.onmessage = (ev) => {
+      let rec;
+      try { rec = JSON.parse(ev.data); } catch (_) { return; }
+      this.handle(rec);
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      setComposer(false);
+      setBusy(false);
+      const delay = Math.min(15000, 500 * 2 ** this.retry++);
+      setConn(`disconnected, retrying in ${Math.round(delay / 1000)} s`);
+      this.timer = setTimeout(() => { if (this.project === project) this.open(); }, delay);
+    };
+  },
+  send(cmd) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
+    const id = cmd.id || nextId();
+    this.pending[id] = cmd.type;
+    this.ws.send(JSON.stringify({ ...cmd, id }));
+    return id;
+  },
+
+  handle(rec) {
+    switch (rec.type) {
+      case 'response': return this.onResponse(rec);
+      case 'llmbox_status': return this.onStatus(rec);
+      case 'agent_start': setBusy(true); return;
+      case 'agent_settled': setBusy(false); this.live = null; return;
+      case 'message_start': return this.onMessageStart(rec.message);
+      case 'message_update': return this.onMessageUpdate(rec.assistantMessageEvent);
+      case 'message_end': return this.onMessageEnd(rec.message);
+      case 'tool_execution_start': return this.onToolStart(rec);
+      case 'tool_execution_update': return this.onToolUpdate(rec);
+      case 'tool_execution_end': return this.onToolEnd(rec);
+      case 'compaction_start': sysLine('Compacting the conversation…'); return;
+      case 'auto_retry_start': sysLine('Model error, retrying…'); return;
+      default: return;
+    }
+  },
+
+  onResponse(rec) {
+    const mine = rec.id && rec.id in this.pending;
+    const kind = rec.command || this.pending[rec.id];
+    if (rec.id) delete this.pending[rec.id];
+    if (!rec.success) {
+      if (mine || !rec.id) sysLine(`${kind || 'command'} failed: ${rec.error || 'unknown error'}`, true);
+      return;
+    }
+    if (!mine) return;
+    const data = rec.data || {};
+    if (kind === 'get_messages') this.renderHistory(data.messages || []);
+    else if (kind === 'get_state') {
+      if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; setModelSelect(data.model.id); }
+      setBusy(!!data.isStreaming);
+    } else if (kind === 'set_model') {
+      if (data.id) { state.currentModel = data.id; setModelSelect(data.id); sysLine(`Model: ${data.id}`); }
+    } else if (kind === 'new_session') {
+      this.send({ type: 'get_messages' });
+    }
+  },
+
+  onStatus(rec) {
+    const text = `Agent ${rec.pi}${rec.detail ? ': ' + rec.detail : ''}`;
+    sysLine(text, rec.pi === 'exited');
+    if (rec.pi === 'exited') setBusy(false);
+    if (rec.pi === 'running') { this.send({ type: 'get_state' }); }
+  },
+
+  renderHistory(messages) {
+    messagesEl.replaceChildren();
+    this.live = null;
+    this.tools = {};
+    if (!messages.length) messagesEl.append(el('p', 'empty', 'New conversation. The agent works in this project\'s folder.'));
+    for (const m of messages) {
+      if (m.role === 'user') this.addUser(messageText(m.content));
+      else if (m.role === 'assistant') this.addAssistant(m);
+      else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.toolName, { content: m.content }, m.isError, null);
+    }
+    scrollDown(true);
+  },
+
+  addUser(text) {
+    const empty = messagesEl.querySelector('.empty');
+    if (empty) empty.remove();
+    messagesEl.append(el('div', 'msg user', text));
+  },
+  addAssistant(m) {
+    const box = el('div', 'msg assistant');
+    for (const block of m.content || []) {
+      if (block.type === 'text' && block.text) { const t = el('div', 'text'); renderText(t, block.text); box.append(t); }
+      else if (block.type === 'thinking' && block.thinking) box.append(el('div', 'thinking', block.thinking));
+      else if (block.type === 'toolCall') box.append(this.toolBlock(block.id, block.name, block.arguments));
+    }
+    if (m.stopReason === 'error' && m.errorMessage) box.append(el('div', 'sys bad', m.errorMessage));
+    if (m.stopReason === 'aborted') box.append(el('div', 'sys', 'Stopped.'));
+    messagesEl.append(box);
+    return box;
+  },
+
+  toolBlock(id, name, args) {
+    if (id && this.tools[id]) return this.tools[id];
+    const d = el('details', 'tool');
+    const s = el('summary');
+    s.append(el('span', 'tool-name', name || 'tool'), document.createTextNode(' '), el('span', 'tool-args', shortArgs(args)), el('span', 'tool-state', '…'));
+    d.append(s, el('pre', null, ''));
+    d.dataset.name = name || '';
+    if (args) d.dataset.args = JSON.stringify(args);
+    if (id) this.tools[id] = d;
+    return d;
+  },
+  finishTool(id, name, result, isError, args) {
+    let d = id && this.tools[id];
+    if (!d) { d = this.toolBlock(id, name, args); messagesEl.append(d); }
+    d.querySelector('pre').textContent = resultText(result);
+    d.classList.add(isError ? 'error' : 'done');
+    d.querySelector('.tool-state').textContent = isError ? ' failed' : ' ✓';
+    let a = args;
+    if (!a && d.dataset.args) { try { a = JSON.parse(d.dataset.args); } catch (_) { a = null; } }
+    const tool = name || d.dataset.name;
+    if (!isError && a && (tool === 'write' || tool === 'edit') && typeof a.path === 'string' && /\.html?$/i.test(a.path)) {
+      const rel = relativePath(a.path);
+      if (!d.nextElementSibling || !d.nextElementSibling.classList.contains('open-preview')) {
+        const b = el('button', 'small open-preview', `Open ${rel} in preview`);
+        b.addEventListener('click', () => openPreview(rel));
+        d.after(b);
+      }
+    }
+  },
+
+  onMessageStart(m) {
+    if (!m) return;
+    if (m.role === 'user') { this.addUser(messageText(m.content)); scrollDown(true); return; }
+    if (m.role === 'assistant') {
+      const empty = messagesEl.querySelector('.empty');
+      if (empty) empty.remove();
+      const box = el('div', 'msg assistant');
+      messagesEl.append(box);
+      this.live = { el: box, blocks: {} };
+      scrollDown();
+    }
+  },
+  onMessageUpdate(ev) {
+    if (!ev || !this.live) return;
+    const blocks = this.live.blocks;
+    const i = ev.contentIndex;
+    const get = (kind) => {
+      let b = blocks[i];
+      if (!b) {
+        b = { kind, text: '' };
+        if (kind === 'text') b.el = el('div', 'text');
+        else if (kind === 'thinking') b.el = el('div', 'thinking');
+        else b.el = this.toolBlock(null, '', null);
+        blocks[i] = b;
+        this.live.el.append(b.el);
+      }
+      return b;
+    };
+    switch (ev.type) {
+      case 'text_start': get('text'); break;
+      case 'text_delta': { const b = get('text'); b.text += ev.delta || ''; b.el.textContent = b.text; break; }
+      case 'text_end': { const b = get('text'); b.text = ev.content ?? b.text; renderText(b.el, b.text); break; }
+      case 'thinking_start': get('thinking'); break;
+      case 'thinking_delta': { const b = get('thinking'); b.text += ev.delta || ''; b.el.textContent = b.text; break; }
+      case 'thinking_end': { const b = get('thinking'); b.text = ev.content ?? b.text; b.el.textContent = b.text; break; }
+      case 'toolcall_start': {
+        const b = get('tool');
+        b.el.dataset.name = ev.toolName || '';
+        b.el.querySelector('.tool-name').textContent = ev.toolName || 'tool';
+        if (ev.id) { b.id = ev.id; this.tools[ev.id] = b.el; }
+        break;
+      }
+      case 'toolcall_delta': {
+        const b = get('tool'); b.text += ev.delta || '';
+        const s = b.text.length > 90 ? b.text.slice(0, 90) + '…' : b.text;
+        b.el.querySelector('.tool-args').textContent = s;
+        break;
+      }
+      case 'toolcall_end': {
+        const b = get('tool'); const tc = ev.toolCall || {};
+        b.el.dataset.name = tc.name || b.el.dataset.name;
+        b.el.querySelector('.tool-name').textContent = tc.name || 'tool';
+        b.el.querySelector('.tool-args').textContent = shortArgs(tc.arguments);
+        if (tc.arguments) b.el.dataset.args = JSON.stringify(tc.arguments);
+        if (tc.id) this.tools[tc.id] = b.el;
+        break;
+      }
+      default: break;
+    }
+    scrollDown();
+  },
+  onMessageEnd(m) {
+    if (!m || m.role !== 'assistant') return;
+    if (this.live) {
+      // The final message is authoritative: rebuild the bubble from it, keeping tool blocks (and their ids).
+      const old = this.live.el;
+      for (const block of m.content || []) {
+        if (block.type === 'toolCall' && block.id && !this.tools[block.id]) {
+          const b = Object.values(this.live.blocks).find((x) => x.kind === 'tool' && !x.id);
+          if (b) { b.id = block.id; this.tools[block.id] = b.el; }
+        }
+      }
+      const fresh = this.addAssistant(m);
+      old.replaceWith(fresh);
+      this.live = null;
+    } else {
+      this.addAssistant(m);
+    }
+    scrollDown();
+  },
+  onToolStart(rec) {
+    let d = this.tools[rec.toolCallId];
+    if (!d) { d = this.toolBlock(rec.toolCallId, rec.toolName, rec.args); messagesEl.append(d); }
+    if (rec.args) d.dataset.args = JSON.stringify(rec.args);
+    d.querySelector('.tool-state').textContent = ' running';
+    scrollDown();
+  },
+  onToolUpdate(rec) {
+    const d = this.tools[rec.toolCallId];
+    if (d && rec.partialResult) { d.querySelector('pre').textContent = resultText(rec.partialResult); scrollDown(); }
+  },
+  onToolEnd(rec) {
+    this.finishTool(rec.toolCallId, rec.toolName, rec.result, rec.isError, rec.args);
+    scrollDown();
+    if (activeTab === 'files') loadFiles(state.filesPath);
+  },
+};
+
+function sysLine(text, bad) {
+  messagesEl.append(el('div', 'sys' + (bad ? ' bad' : ''), text));
+  scrollDown();
+}
+function setBusy(b) {
+  state.busy = b;
+  $('busy').hidden = !b;
+  $('stop-btn').disabled = !b;
+}
+function setConn(text) { $('conn').textContent = text; }
+function setComposer(on) {
+  $('input').disabled = !on;
+  $('send-btn').disabled = !on;
+  $('new-conv-btn').disabled = !on;
+}
+
+$('composer').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const text = $('input').value;
+  if (!text.trim()) return;
+  const cmd = { type: 'prompt', message: text };
+  if (state.busy) cmd.streamingBehavior = 'followUp';
+  if (chat.send(cmd)) $('input').value = '';
+});
+$('input').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); $('composer').requestSubmit(); }
+});
+$('stop-btn').addEventListener('click', () => chat.send({ type: 'abort' }));
+$('new-conv-btn').addEventListener('click', () => {
+  if (confirm('Start a new conversation? The current one stays in the agent\'s sessions.')) chat.send({ type: 'new_session' });
+});
+
+// ---------- Tabs ----------
+let activeTab = 'files';
+for (const t of document.querySelectorAll('.tab')) {
+  t.addEventListener('click', () => showTab(t.dataset.tab));
+}
+function showTab(name) {
+  activeTab = name;
+  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.tab === name);
+  for (const b of document.querySelectorAll('.tab-body')) b.classList.toggle('active', b.id === 'tab-' + name);
+  if (name === 'terminal' && state.current) { term.connect(state.current); setTimeout(() => term.fit(), 50); }
+  if (name === 'files' && state.current) loadFiles(state.filesPath);
+}
+$('menu-btn').addEventListener('click', () => document.body.classList.toggle('menu-open'));
+$('panel-btn').addEventListener('click', () => {
+  document.body.classList.toggle('panel-open');
+  if (activeTab === 'terminal') setTimeout(() => term.fit(), 50);
+});
+
+// ---------- Files ----------
+function relativePath(p) {
+  let s = String(p);
+  if (s.startsWith('/work/')) s = s.slice(6);
+  return s.replace(/^\.?\/+/, '');
+}
+function joinPath(dir, name) { return dir ? dir + '/' + name : name; }
+function viewUrl(path) {
+  if (!state.viewBase) return null;
+  return state.viewBase + path.split('/').map(encodeURIComponent).join('/');
+}
+
+async function loadFiles(path) {
+  if (!state.current) return;
+  const project = state.current;
+  let data;
+  try { data = await api(`/api/projects/${encodeURIComponent(project)}/files?path=${encodeURIComponent(path)}`); }
+  catch (e) { $('file-list').replaceChildren(el('li', null, 'Cannot list: ' + e.message)); return; }
+  if (project !== state.current) return;
+  state.filesPath = data.path ?? path;
+  $('files-path').textContent = '/' + state.filesPath;
+  const list = $('file-list');
+  list.replaceChildren();
+  const entries = (data.entries || []).slice().sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name));
+  if (!entries.length) list.append(el('li', 'fsize', 'Empty folder'));
+  for (const e of entries) {
+    const li = el('li', e.dir ? 'dir' : 'file');
+    li.append(el('span', 'fname', e.dir ? e.name + '/' : e.name));
+    if (!e.dir) li.append(el('span', 'fsize', humanSize(e.size)));
+    li.addEventListener('click', () => {
+      const p = joinPath(state.filesPath, e.name);
+      if (e.dir) { $('file-view').hidden = true; loadFiles(p); }
+      else if (/\.html?$/i.test(e.name)) openPreview(p);
+      else showFile(p, e.size);
+    });
+    list.append(li);
+  }
+}
+function humanSize(n) {
+  if (n == null) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1048576).toFixed(1) + ' MB';
+}
+async function showFile(path, size) {
+  const view = $('file-view');
+  view.hidden = false;
+  if (size > 2 * 1048576) { view.textContent = `${path}: ${humanSize(size)}, too large to show here.`; return; }
+  const url = viewUrl(path);
+  if (!url) { view.textContent = 'No view address for this project.'; return; }
+  try {
+    const res = await fetch(url, { credentials: 'omit' });
+    if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const sample = buf.subarray(0, 4096);
+    if (sample.includes(0)) { view.textContent = `${path}: binary file (${humanSize(buf.length)}).`; return; }
+    view.textContent = new TextDecoder().decode(buf);
+  } catch (e) { view.textContent = 'Cannot read: ' + e.message; }
+}
+$('files-up').addEventListener('click', () => {
+  const p = state.filesPath.split('/').slice(0, -1).join('/');
+  $('file-view').hidden = true;
+  loadFiles(p);
+});
+$('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
+
+// ---------- Preview ----------
+function openPreview(path) {
+  $('preview-path').value = path;
+  loadPreview();
+  showTab('preview');
+  if (window.matchMedia('(max-width: 1000px)').matches) document.body.classList.add('panel-open');
+}
+function loadPreview() {
+  const path = relativePath($('preview-path').value.trim() || 'index.html');
+  const url = viewUrl(path);
+  if (!url) return;
+  // A changing query string makes the browser fetch the page again instead of using its cache.
+  $('preview-frame').src = url + (url.includes('?') ? '&' : '?') + '_=' + Date.now();
+}
+$('preview-bar').addEventListener('submit', (ev) => { ev.preventDefault(); loadPreview(); });
+$('preview-reload').addEventListener('click', loadPreview);
+
+// ---------- Terminal ----------
+const term = {
+  xt: null,
+  fitAddon: null,
+  ws: null,
+  project: null,
+  enc: new TextEncoder(),
+
+  ensure() {
+    if (this.xt) return;
+    this.xt = new Terminal({
+      cursorBlink: true,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace',
+      fontSize: 13,
+      scrollback: 5000,
+    });
+    this.fitAddon = new FitAddon.FitAddon();
+    this.xt.loadAddon(this.fitAddon);
+    this.xt.open($('terminal'));
+    this.xt.onData((d) => this.sendBytes(this.enc.encode(d)));
+    this.xt.onBinary((d) => {
+      const b = new Uint8Array(d.length);
+      for (let i = 0; i < d.length; i++) b[i] = d.charCodeAt(i) & 0xff;
+      this.sendBytes(b);
+    });
+    this.xt.onResize(({ cols, rows }) => this.sendResize(cols, rows));
+    new ResizeObserver(() => this.fit()).observe($('terminal'));
+  },
+  sendBytes(b) { if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(b); },
+  sendResize(cols, rows) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+  },
+  fit() {
+    if (!this.xt || activeTab !== 'terminal') return;
+    const box = $('terminal');
+    if (!box.offsetWidth || !box.offsetHeight) return;
+    try { this.fitAddon.fit(); } catch (_) { /* hidden */ }
+  },
+  connect(project) {
+    this.ensure();
+    if (this.project === project && this.ws && this.ws.readyState <= WebSocket.OPEN) return;
+    this.disconnect();
+    this.project = project;
+    const ws = new WebSocket(wsUrl(`/api/projects/${encodeURIComponent(project)}/terminal`));
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    ws.onopen = () => {
+      this.fit();
+      this.sendResize(this.xt.cols, this.xt.rows);
+      this.xt.focus();
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') this.xt.write(ev.data);
+      else this.xt.write(new Uint8Array(ev.data));
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.xt.write('\r\n\x1b[2m[terminal closed — click the Terminal tab to reconnect]\x1b[0m\r\n');
+    };
+  },
+  disconnect() {
+    if (this.ws) { this.ws.onclose = null; this.ws.close(); this.ws = null; }
+    this.project = null;
+  },
+  reset() {
+    this.disconnect();
+    if (this.xt) this.xt.reset();
+  },
+};
+window.addEventListener('resize', () => term.fit());
+
+// ---------- Start ----------
+(async function start() {
+  await Promise.all([loadProjects(), loadModels()]);
+  const wanted = decodeURIComponent(location.hash.slice(1));
+  if (wanted && state.projects.some((p) => p.name === wanted)) selectProject(wanted);
+  setInterval(loadProjects, 15000);
+})();

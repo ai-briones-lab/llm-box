@@ -78,6 +78,15 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   models only once it runs, and says "No API key found" before that. Later, `/model`
   chooses another model and `/llama` downloads or loads one. Detach with
   `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
+- Agent in a light web page, optional, Debian 13 (NOT TESTED on a real machine yet):
+  `sudo ./web.sh` adds llm-box-web: pick or create a project, chat with Pi, see the
+  project's files, open the HTML pages the agent writes in a preview frame, and use a
+  terminal, all in one page. Each project runs in its own Podman container (rootless, user
+  `llmbox`), with Internet or without (a switch per project); even with Internet, a
+  firewall table keeps the containers off your local network. Page:
+  `ssh -L 9932:127.0.0.1:9932 <box>`, then <http://127.0.0.1:9932>; the key comes from
+  `sudo ./web.sh key`. `--listen 10.9.0.1` also serves it on the VPN (see below).
+  `sudo ./web.sh remove` takes it away and keeps the projects.
 - Agent in a web page, optional (installs and starts on Debian 13; little tested beyond that): `sudo ./openhands.sh` adds
   [OpenHands](https://github.com/OpenHands/OpenHands) Agent Canvas (MIT) in a Docker
   container. The agent works on the folders of `/srv/llm-box/projects` with the local
@@ -100,8 +109,10 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 
 ## Tests
 
-`tests/test.sh` checks the quant choice, the VPN device manager and `report.sh` (with
-stand-ins for the machine's tools). With `LLAMA_BIN=/path/to/llama` it also drives `bin/model`
-and `report.sh --speed` against a real router with a 0.5 GB model.
+`tests/test.sh` checks the quant choice, the VPN device manager, `report.sh` and `web.sh`
+(with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
+there (`cd web && cargo test`: the server with a stand-in router and agent, no container).
+With `LLAMA_BIN=/path/to/llama` it also drives `bin/model` and `report.sh --speed` against
+a real router with a 0.5 GB model.
 
 Licence: GPL v3 or later.

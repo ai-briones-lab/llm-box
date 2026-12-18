@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-box</title>
+<link rel="stylesheet" href="/static/xterm.css">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <button id="menu-btn" class="icon-btn" aria-label="Projects" title="Projects">&#9776;</button>
+  <span class="brand">llm-box</span>
+  <span id="current-project" class="current-project">No project</span>
+  <span class="spacer"></span>
+  <select id="model-select" title="Model" aria-label="Model"></select>
+  <button id="panel-btn" class="icon-btn" aria-label="Files, preview, terminal" title="Files, preview, terminal">&#9707;</button>
+</header>
+
+<div class="layout">
+  <aside id="sidebar" class="sidebar">
+    <h2>Projects</h2>
+    <ul id="project-list" class="project-list"></ul>
+    <form id="new-project" class="new-project">
+      <input id="new-name" placeholder="new-project" pattern="[a-z0-9][a-z0-9\-]{0,39}" title="lowercase letters, digits and -, up to 40" required>
+      <label class="check"><input id="new-internet" type="checkbox"> Internet</label>
+      <button type="submit">Create</button>
+      <p id="new-error" class="error" hidden></p>
+    </form>
+  </aside>
+
+  <main class="chat">
+    <div id="messages" class="messages">
+      <p class="empty">Choose or create a project on the left.</p>
+    </div>
+    <div class="status-line">
+      <span id="busy" class="busy" hidden><span class="spinner"></span> working…</span>
+      <span id="conn" class="conn"></span>
+    </div>
+    <form id="composer" class="composer">
+      <textarea id="input" rows="2" placeholder="Message the agent (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+      <div class="composer-buttons">
+        <button id="send-btn" type="submit" disabled>Send</button>
+        <button id="stop-btn" type="button" class="danger" disabled>Stop</button>
+        <button id="new-conv-btn" type="button" disabled title="Start a new conversation">New</button>
+      </div>
+    </form>
+  </main>
+
+  <section id="panel" class="panel">
+    <nav class="tabs">
+      <button data-tab="files" class="tab active">Files</button>
+      <button data-tab="preview" class="tab">Preview</button>
+      <button data-tab="terminal" class="tab">Terminal</button>
+    </nav>
+    <div id="tab-files" class="tab-body active">
+      <div class="files-bar">
+        <button id="files-up" class="small">Up</button>
+        <span id="files-path" class="files-path">/</span>
+        <button id="files-refresh" class="small">Refresh</button>
+      </div>
+      <ul id="file-list" class="file-list"></ul>
+      <pre id="file-view" class="file-view" hidden></pre>
+    </div>
+    <div id="tab-preview" class="tab-body">
+      <form id="preview-bar" class="preview-bar">
+        <input id="preview-path" placeholder="index.html" aria-label="Path in the project">
+        <button type="submit" class="small">Open</button>
+        <button id="preview-reload" type="button" class="small">Reload</button>
+      </form>
+      <iframe id="preview-frame" class="preview-frame" sandbox="allow-scripts allow-forms allow-modals allow-popups" title="Preview"></iframe>
+    </div>
+    <div id="tab-terminal" class="tab-body">
+      <div id="terminal" class="terminal"></div>
+    </div>
+  </section>
+</div>
+
+<script src="/static/xterm.js"></script>
+<script src="/static/addon-fit.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

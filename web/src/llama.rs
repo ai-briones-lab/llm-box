@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The llama.cpp router: its model list, Pi's settings for it, and the Unix-socket relay that
+//! containers without a network use to reach it.
+
+use std::{io, path::Path};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UnixListener},
+};
+
+pub const PROVIDER: &str = "llm-box";
+const DEFAULT_CONTEXT: u64 = 32768;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Model {
+    pub id: String,
+    pub loaded: bool,
+    pub context: u64,
+}
+
+/// host:port of an http:// URL (the router is plain HTTP on this machine).
+pub fn host_port(url: &str) -> io::Result<String> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the router URL must start with http://",
+        )
+    })?;
+    let hp = rest.split('/').next().unwrap_or(rest);
+    Ok(if hp.contains(':') {
+        hp.to_string()
+    } else {
+        format!("{hp}:80")
+    })
+}
+
+/// A plain HTTP/1.0 GET: enough for the router on the loopback, without an HTTP client crate.
+pub async fn get_json(router: &str, path: &str) -> io::Result<Value> {
+    let hp = host_port(router)?;
+    let mut s = tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(&hp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "router did not answer"))??;
+    s.write_all(
+        format!("GET {path} HTTP/1.0\r\nHost: {hp}\r\nAccept: application/json\r\n\r\n").as_bytes(),
+    )
+    .await?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "router answer too slow"))??;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad HTTP answer from the router",
+        )
+    })?;
+    if !head.lines().next().unwrap_or("").contains(" 200") {
+        return Err(io::Error::other(format!(
+            "router: {}",
+            head.lines().next().unwrap_or("")
+        )));
+    }
+    serde_json::from_str(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn parse_models(v: &Value) -> Vec<Model> {
+    let Some(items) = v.get("data").and_then(Value::as_array) else {
+        return vec![];
+    };
+    items
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.to_string();
+            let status = m.get("status");
+            let loaded =
+                status.and_then(|s| s.get("value")).and_then(Value::as_str) == Some("loaded");
+            let args: Vec<&str> = status
+                .and_then(|s| s.get("args"))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let context = args
+                .windows(2)
+                .find(|w| w[0] == "--ctx-size" || w[0] == "-c")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .filter(|c| *c > 0)
+                .unwrap_or(DEFAULT_CONTEXT);
+            Some(Model {
+                id,
+                loaded,
+                context,
+            })
+        })
+        .collect()
+}
+
+pub async fn models(router: &str) -> io::Result<Vec<Model>> {
+    Ok(parse_models(&get_json(router, "/models").await?))
+}
+
+/// Pi's built-in llama.cpp provider finds no model in RPC mode, so Pi gets the router as an
+/// OpenAI-compatible provider of its own, rewritten at every start with the router's models.
+pub fn models_json(router_for_agent: &str, models: &[Model]) -> Value {
+    let list: Vec<Value> = models
+        .iter()
+        .map(|m| json!({"id": m.id, "contextWindow": m.context}))
+        .collect();
+    json!({"providers": {PROVIDER: {
+        "baseUrl": format!("{}/v1", router_for_agent.trim_end_matches('/')),
+        "api": "openai-completions",
+        "apiKey": "none",
+        "models": list
+    }}})
+}
+
+/// The model Pi starts with: the one asked for, else one already loaded, else the first.
+pub fn default_model<'a>(models: &'a [Model], wanted: Option<&str>) -> Option<&'a str> {
+    wanted
+        .and_then(|w| models.iter().find(|m| m.id == w))
+        .or_else(|| models.iter().find(|m| m.loaded))
+        .or_else(|| models.first())
+        .map(|m| m.id.as_str())
+}
+
+/// Writes models.json each time, settings.json only the first time (Pi keeps the user's model
+/// choice there).
+pub fn write_agent_config(
+    dir: &Path,
+    router_for_agent: &str,
+    models: &[Model],
+    wanted: Option<&str>,
+) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join("models.json"),
+        serde_json::to_vec_pretty(&models_json(router_for_agent, models))?,
+    )?;
+    let settings = dir.join("settings.json");
+    if !settings.exists() {
+        let mut s = json!({"defaultProvider": PROVIDER});
+        if let Some(m) = default_model(models, wanted) {
+            s["defaultModel"] = json!(m);
+        }
+        std::fs::write(settings, serde_json::to_vec_pretty(&s)?)?;
+    }
+    Ok(())
+}
+
+/// Relays every connection on `socket` to the router: containers without a network mount the
+/// socket's folder and reach the router through it.
+pub async fn relay(socket: &Path, router: String) -> io::Result<()> {
+    let _ = std::fs::remove_file(socket);
+    if let Some(dir) = socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let listener = UnixListener::bind(socket)?;
+    let target = host_port(&router)?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                continue;
+            };
+            let target = target.clone();
+            tokio::spawn(async move {
+                if let Ok(mut up) = TcpStream::connect(&target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Value {
+        json!({"data": [
+            {"id": "tiny", "status": {"value": "loaded", "args": ["llama", "--ctx-size", "16384"]}},
+            {"id": "big", "status": {"value": "unloaded", "args": ["llama"]}},
+            {"no-id": true}
+        ]})
+    }
+
+    #[test]
+    fn reads_the_router_list() {
+        let m = parse_models(&sample());
+        assert_eq!(
+            m,
+            vec![
+                Model {
+                    id: "tiny".into(),
+                    loaded: true,
+                    context: 16384
+                },
+                Model {
+                    id: "big".into(),
+                    loaded: false,
+                    context: DEFAULT_CONTEXT
+                },
+            ]
+        );
+        assert!(parse_models(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn default_model_prefers_the_wanted_then_the_loaded() {
+        let m = parse_models(&sample());
+        assert_eq!(default_model(&m, Some("big")), Some("big"));
+        assert_eq!(default_model(&m, Some("gone")), Some("tiny"));
+        assert_eq!(default_model(&m, None), Some("tiny"));
+        assert_eq!(default_model(&[], None), None);
+    }
+
+    #[test]
+    fn agent_config_keeps_the_user_choice() {
+        let t = tempfile::tempdir().unwrap();
+        let m = parse_models(&sample());
+        write_agent_config(t.path(), "http://127.0.0.1:9931/", &m, None).unwrap();
+        let mj: Value =
+            serde_json::from_slice(&std::fs::read(t.path().join("models.json")).unwrap()).unwrap();
+        assert_eq!(
+            mj["providers"][PROVIDER]["baseUrl"],
+            "http://127.0.0.1:9931/v1"
+        );
+        assert_eq!(
+            mj["providers"][PROVIDER]["models"][0]["contextWindow"],
+            16384
+        );
+        std::fs::write(
+            t.path().join("settings.json"),
+            r#"{"defaultProvider":"llm-box","defaultModel":"big"}"#,
+        )
+        .unwrap();
+        write_agent_config(t.path(), "http://x:1", &m[..1], None).unwrap();
+        let s = std::fs::read_to_string(t.path().join("settings.json")).unwrap();
+        assert!(s.contains("big"), "settings.json is not overwritten");
+    }
+
+    #[test]
+    fn router_url_parts() {
+        assert_eq!(
+            host_port("http://127.0.0.1:9931").unwrap(),
+            "127.0.0.1:9931"
+        );
+        assert_eq!(host_port("http://box/v1").unwrap(), "box:80");
+        assert!(host_port("https://x").is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_reaches_the_router_and_get_json_reads_it() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let body = sample().to_string();
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let router = format!("http://{addr}");
+        assert_eq!(models(&router).await.unwrap().len(), 2);
+
+        let t = tempfile::tempdir().unwrap();
+        let sock = t.path().join("run/router.sock");
+        relay(&sock, router).await.unwrap();
+        let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        c.write_all(b"GET /models HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("\"tiny\""));
+    }
+}

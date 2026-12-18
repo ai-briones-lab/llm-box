@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Projects: one folder each under the projects root, and settings kept in the server's state
+//! folder, out of the agent's reach (it could otherwise turn its own internet access on).
+
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone)]
+pub struct Store {
+    pub root: PathBuf,
+    pub state: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub internet: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+}
+
+pub fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn not_found() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "no such project or file")
+}
+
+impl Store {
+    pub fn project_dir(&self, name: &str) -> io::Result<PathBuf> {
+        if !valid_name(name) {
+            return Err(not_found());
+        }
+        let dir = self.root.join(name);
+        if dir.is_dir() {
+            Ok(dir)
+        } else {
+            Err(not_found())
+        }
+    }
+
+    /// The server's own folder for a project: settings and Pi's agent folder.
+    pub fn state_dir(&self, name: &str) -> PathBuf {
+        self.state.join("projects").join(name)
+    }
+
+    pub fn agent_dir(&self, name: &str) -> PathBuf {
+        self.state_dir(name).join("pi-agent")
+    }
+
+    pub fn list(&self) -> io::Result<Vec<String>> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.root)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| valid_name(n))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn create(&self, name: &str, settings: Settings) -> io::Result<()> {
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a project name is 1 to 40 lowercase letters, digits or '-', not starting with '-'",
+            ));
+        }
+        let dir = self.root.join(name);
+        if dir.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this project exists already",
+            ));
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(self.agent_dir(name))?;
+        self.save_settings(name, settings)
+    }
+
+    pub fn settings(&self, name: &str) -> Settings {
+        std::fs::read_to_string(self.state_dir(name).join("settings.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, name: &str, settings: Settings) -> io::Result<()> {
+        let dir = self.state_dir(name);
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join("settings.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
+        std::fs::rename(tmp, dir.join("settings.json"))
+    }
+
+    /// A path inside the project, with symlinks resolved: the agent can create a link to
+    /// anywhere, and the server must not follow it out of the project.
+    pub fn resolve(&self, name: &str, rel: &str) -> io::Result<PathBuf> {
+        let root = self.project_dir(name)?.canonicalize()?;
+        let rel = Path::new(rel.trim_start_matches('/'));
+        if rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(not_found());
+        }
+        let full = root.join(rel).canonicalize()?;
+        if full.starts_with(&root) {
+            Ok(full)
+        } else {
+            Err(not_found())
+        }
+    }
+
+    pub fn list_dir(&self, name: &str, rel: &str) -> io::Result<Vec<Entry>> {
+        let dir = self.resolve(name, rel)?;
+        let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .take(5000)
+            .filter_map(|e| {
+                // metadata() follows symlinks, so a link to a folder shows as a folder.
+                let meta = std::fs::metadata(e.path()).ok()?;
+                Some(Entry {
+                    name: e.file_name().into_string().ok()?,
+                    dir: meta.is_dir(),
+                    size: if meta.is_dir() { 0 } else { meta.len() },
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
+        Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store {
+            root: t.path().join("projects"),
+            state: t.path().join("state"),
+        };
+        std::fs::create_dir_all(&s.root).unwrap();
+        (t, s)
+    }
+
+    #[test]
+    fn names() {
+        assert!(valid_name("a"));
+        assert!(valid_name("my-site-2"));
+        for bad in ["", "-a", "A", "a b", "a/b", "..", "a.b", &"x".repeat(41)] {
+            assert!(!valid_name(bad), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn create_list_and_settings_outside_the_project() {
+        let (_t, s) = store();
+        s.create("web", Settings { internet: true }).unwrap();
+        s.create("api", Settings::default()).unwrap();
+        assert!(s.create("web", Settings::default()).is_err());
+        assert!(s.create("Bad", Settings::default()).is_err());
+        assert_eq!(s.list().unwrap(), vec!["api", "web"]);
+        assert!(s.settings("web").internet);
+        assert!(!s.settings("api").internet);
+        assert!(!s.root.join("web/settings.json").exists());
+        s.save_settings("api", Settings { internet: true }).unwrap();
+        assert!(s.settings("api").internet);
+    }
+
+    #[test]
+    fn paths_stay_inside_the_project() {
+        let (t, s) = store();
+        s.create("p", Settings::default()).unwrap();
+        let dir = s.root.join("p");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.html"), "x").unwrap();
+        std::fs::write(t.path().join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(t.path().join("secret"), dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("sub", dir.join("inner")).unwrap();
+
+        assert!(s.resolve("p", "sub/a.html").is_ok());
+        assert!(s.resolve("p", "/sub/a.html").is_ok());
+        assert!(s.resolve("p", "inner/a.html").is_ok());
+        assert!(s.resolve("p", "../state").is_err());
+        assert!(s.resolve("p", "sub/../../secret").is_err());
+        assert!(
+            s.resolve("p", "link").is_err(),
+            "a symlink out of the project is refused"
+        );
+        assert!(s.resolve("nope", "").is_err());
+
+        let names: Vec<_> = s
+            .list_dir("p", "")
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.dir))
+            .collect();
+        assert_eq!(names[0], ("inner".into(), true));
+        assert_eq!(names[1], ("sub".into(), true));
+    }
+}

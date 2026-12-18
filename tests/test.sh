@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# tests/test.sh            choices of install.sh and bin/model, report.sh, vpn (no network, no root)
+# tests/test.sh            choices of install.sh and bin/model, report.sh, vpn, web.sh; the web server with cargo (no root)
 # LLAMA_BIN=/path/to/llama tests/test.sh
 #                          also drives bin/model against a real router with a 0.5 GB model
 set -euo pipefail
@@ -136,6 +136,10 @@ check 'OpenHands gets a model of the local service through the relay' 'openai/qw
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
+check 'web.sh builds its firewall and service' 'web tests: 17 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+if command -v cargo >/dev/null; then
+  if (cd web && cargo test -q >/dev/null 2>&1); then check 'the web server passes its tests' ok ok; else check 'the web server passes its tests (cd web && cargo test)' ok fail; fi
+fi
 
 if [ -n "${LLAMA_BIN:-}" ]; then
   work=$(mktemp -d)

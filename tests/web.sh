@@ -24,6 +24,21 @@ done
 check 'the model rule comes before the loopback drop' 'yes' \
   "$([ "$(grep -n 'dport 9931' <<<"$rules" | cut -d: -f1)" -lt "$(grep -n '127.0.0.0/8' <<<"$rules" | cut -d: -f1)" ] && echo yes)"
 
+check 'local only: no input or port 80 rule' 0 "$(grep -c 'hook input\|hook prerouting' <<<"$rules")"
+
+lan=$(nft_rules 990 lan port80)
+check 'on the network the page port is closed to other than private addresses' 1 \
+  "$(grep -c "tcp dport 9932 ip saddr != { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } drop" <<<"$lan")"
+check 'and to IPv6' 1 "$(grep -c 'meta nfproto ipv6 tcp dport 9932 drop' <<<"$lan")"
+check 'port 80 to this box goes to the page' 1 "$(grep -c 'fib daddr type local tcp dport 80 redirect to :9932' <<<"$lan")"
+check 'the containers are still kept off the network' 1 "$(grep -c 'meta skuid != 990 accept' <<<"$lan")"
+check 'port 80 taken: left alone' 0 "$(nft_rules 990 lan no-port80 | grep -c 'dport 80')"
+check 'one table' 1 "$(grep -c '^table inet llm_box_web {$' <<<"$lan")"
+check 'braces balance' "$(grep -o '{' <<<"$lan" | wc -l)" "$(grep -o '}' <<<"$lan" | wc -l)"
+
+line=$(exec_start --lan)
+check 'on the network it serves on every address, once' '--listen 0.0.0.0:9932' "$(grep -o -- '--listen [0-9.:]*' <<<"$line" | paste -sd' ')"
+
 line=$(exec_start 10.9.0.1)
 check 'serves on the loopback and the VPN' 2 "$(grep -o -- '--listen [0-9.:]*' <<<"$line" | grep -c ':9932')"
 check 'uses the container image' 1 "$(grep -c -- '--image localhost/llm-box-agent' <<<"$line")"

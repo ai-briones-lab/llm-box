@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The page's key: one secret in a file, a session cookie derived from it, and per-project
-//! tokens for the artifact view.
+//! Who may use the page: one account (a name and a password, shared by everyone on the local
+//! network), the server's own key (a secret in a file, also accepted as a Bearer token on the
+//! box), a session cookie derived from both, and per-project tokens for the artifact view.
 
 use std::{io::Read, path::Path};
 
@@ -8,6 +9,95 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 pub const COOKIE: &str = "llmbox";
+
+/// OWASP's figure for PBKDF2-SHA256 (2023): a few hundredths of a second on a processor with SHA
+/// instructions, slow enough against guessing from a stolen account file.
+pub const ITERATIONS: u32 = 600_000;
+const SCHEME: &str = "pbkdf2-sha256";
+pub const MIN_PASSWORD: usize = 8;
+
+/// The one account, kept as a line `name<TAB>pbkdf2-sha256<TAB>iterations<TAB>salt<TAB>hash`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    pub name: String,
+    iterations: u32,
+    salt: Vec<u8>,
+    hash: Vec<u8>,
+}
+
+impl Account {
+    pub fn new(name: &str, password: &str, iterations: u32) -> Result<Self, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err("the name must be 1 to 64 characters, without tabs".into());
+        }
+        if password.chars().count() < MIN_PASSWORD || password.chars().any(char::is_control) {
+            return Err(format!(
+                "the password must be at least {MIN_PASSWORD} characters"
+            ));
+        }
+        let mut salt = vec![0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut salt))
+            .map_err(|e| e.to_string())?;
+        let hash = derive(password, &salt, iterations);
+        Ok(Account {
+            name: name.to_string(),
+            iterations,
+            salt,
+            hash,
+        })
+    }
+
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut f = line.trim_end_matches(['\n', '\r']).split('\t');
+        let (name, scheme, iterations, salt, hash) =
+            (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+        if scheme != SCHEME || f.next().is_some() || name.is_empty() {
+            return None;
+        }
+        Some(Account {
+            name: name.to_string(),
+            iterations: iterations.parse().ok().filter(|&n| n > 0)?,
+            salt: hex::decode(salt).ok()?,
+            hash: hex::decode(hash).ok().filter(|h| h.len() == 32)?,
+        })
+    }
+
+    pub fn line(&self) -> String {
+        format!(
+            "{}\t{SCHEME}\t{}\t{}\t{}",
+            self.name,
+            self.iterations,
+            hex::encode(&self.salt),
+            hex::encode(&self.hash)
+        )
+    }
+
+    /// Takes the time of one derivation whatever the name, so a wrong name says nothing more.
+    pub fn matches(&self, name: &str, password: &str) -> bool {
+        let hash = derive(password, &self.salt, self.iterations);
+        let same_hash = same(&hash, &self.hash);
+        same(name.trim().as_bytes(), self.name.as_bytes()) & same_hash
+    }
+
+    pub fn read(path: &Path) -> Option<Self> {
+        Self::parse(&std::fs::read_to_string(path).ok()?)
+    }
+
+    /// Replaces the file at once (mode 600), so a sign-in never reads half of it.
+    pub fn write(&self, path: &Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("new");
+        write_private(&tmp, &format!("{}\n", self.line()))?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+fn derive(password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut out);
+    out.to_vec()
+}
 
 #[derive(Clone)]
 pub struct Keys {
@@ -43,8 +133,9 @@ impl Keys {
         hex::encode(mac.finalize().into_bytes())
     }
 
-    pub fn session_cookie(&self) -> String {
-        self.mac("session")
+    /// Tied to the account: a new name or password signs everyone out.
+    pub fn session_cookie(&self, account: &Account) -> String {
+        self.mac(&format!("session:{}", account.line()))
     }
 
     /// Short enough for a URL, long enough not to be guessed (128 bits).
@@ -56,8 +147,11 @@ impl Keys {
         same(candidate.trim().as_bytes(), self.key.as_bytes())
     }
 
-    pub fn cookie_matches(&self, candidate: &str) -> bool {
-        same(candidate.as_bytes(), self.session_cookie().as_bytes())
+    pub fn cookie_matches(&self, account: &Account, candidate: &str) -> bool {
+        same(
+            candidate.as_bytes(),
+            self.session_cookie(account).as_bytes(),
+        )
     }
 
     pub fn view_token_matches(&self, project: &str, candidate: &str) -> bool {
@@ -99,7 +193,7 @@ mod tests {
         let path = dir.path().join("sub/key");
         let a = Keys::load_or_create(&path).unwrap();
         let b = Keys::load_or_create(&path).unwrap();
-        assert_eq!(a.session_cookie(), b.session_cookie());
+        assert_eq!(a.view_token("p"), b.view_token("p"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -117,6 +211,44 @@ mod tests {
         assert!(!k.view_token_matches("b", &k.view_token("a")));
         assert!(k.key_matches(" one\n"));
         assert!(!k.key_matches("on"));
+    }
+
+    #[test]
+    fn an_account_checks_its_name_and_password_and_survives_a_file() {
+        let a = Account::new(" équipe ", "un mot de passe", 1000).unwrap();
+        assert_eq!(a.name, "équipe");
+        assert!(a.matches("équipe", "un mot de passe"));
+        assert!(a.matches(" équipe\n", "un mot de passe"));
+        assert!(!a.matches("équipe", "un mot de pass"));
+        assert!(!a.matches("autre", "un mot de passe"));
+        assert!(!a.line().contains("un mot de passe"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account");
+        a.write(&path).unwrap();
+        assert_eq!(Account::read(&path), Some(a.clone()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let b = Account::new("équipe", "un mot de passe", 1000).unwrap();
+        assert_ne!(a.line(), b.line(), "each account gets its own salt");
+        let k = Keys::new("k".into());
+        assert_ne!(k.session_cookie(&a), k.session_cookie(&b));
+        assert!(k.cookie_matches(&a, &k.session_cookie(&a)));
+        assert!(!k.cookie_matches(&b, &k.session_cookie(&a)));
+    }
+
+    #[test]
+    fn a_bad_account_is_refused() {
+        assert!(Account::new("", "longenough", 1).is_err());
+        assert!(Account::new("a\tb", "longenough", 1).is_err());
+        assert!(Account::new("a", "short", 1).is_err());
+        assert_eq!(Account::parse("a\tmd5\t1\t00\t00"), None);
+        assert_eq!(Account::parse("garbage"), None);
+        assert_eq!(Account::parse(""), None);
     }
 
     #[test]

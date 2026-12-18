@@ -4,16 +4,22 @@
 # Optional: llm-box-web, a light web page to work with the Pi agent on the local model. One
 # Podman container per project; chat, files, a preview of the pages the agent writes, and a
 # terminal. Run install.sh first. Debian 13.
-#   sudo ./web.sh [--listen ADDRESS]...    install or update, then start
-#   sudo ./web.sh key                      the page's key
+#   sudo ./web.sh                          install or update, then start: open http://THIS_BOX
+#                                          from the local network, with a name and a password
+#   sudo ./web.sh --local-only [--listen ADDRESS]...   only 127.0.0.1 (SSH) and the ADDRESSes
+#   sudo ./web.sh password                 set the page's name and password (signs everyone out)
+#   sudo ./web.sh key                      the server's own key (for scripts on the box)
 #   sudo ./web.sh remove                   stop and remove (projects and settings stay)
 #
-# NOT TESTED on a real machine yet (the server itself is tested with a local runtime).
+# Installed on one real machine (2026-12-18); the local-network part not yet.
 # What it adds: the packages podman, passt (the containers' network), uidmap, nftables and
 # cargo (to build the server); a user 'llmbox' without login or sudo who runs the page and the
-# containers (rootless Podman); the service llm-box-web on 127.0.0.1:9932 plus every --listen
-# ADDRESS (port 9932, a key is asked); a firewall table that keeps that user, and so every
-# container, off the local network: a project with Internet reaches the outside only.
+# containers (rootless Podman); the service llm-box-web on port 9932 of every address, which
+# the firewall opens to private addresses only (home network, VPN), never to the Internet; port
+# 80 sent to it when nothing else uses port 80; one account (a name and a password) shared by
+# everyone. The connection is not encrypted: fine on your own network, not on one you do not
+# trust. The same firewall table keeps the user llmbox, and so every container, off the local
+# network: a project with Internet reaches the outside only.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -29,7 +35,11 @@ FW_UNIT=/etc/systemd/system/llm-box-web-firewall.service
 FW_FILE=/etc/llm-box/web-firewall.nft
 # What the installed server was built from, readable by bin/llm-box (same fingerprint there).
 BUILT=/usr/local/share/llm-box-web/built-from
+# In the unit of a page kept off the local network (--local-only); bin/llm-box reads it too.
+LOCAL_ONLY_MARK='# llm-box: local-only'
+PRIVATE='10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
 LISTEN=()
+LOCAL_ONLY=''
 
 say() { printf '\n== %s\n' "$*"; }
 fail() { printf 'web.sh failed: %s\n' "$*" >&2; exit 1; }
@@ -42,12 +52,28 @@ next_subid_range() {
   echo "$start-$((start + 65535))"
 }
 
-# nft_rules UID -> the firewall table. Packets of that user (the page and, through pasta, every
-# container) may answer connections, reach the model service and DNS, and go to the Internet;
-# never to private, loopback or link-local addresses.
+# nft_rules UID [lan|local] [port80|no-port80] -> the firewall table. Packets of that user (the
+# page and, through pasta, every container) may answer connections, reach the model service and
+# DNS, and go to the Internet; never to private, loopback or link-local addresses. With lan, the
+# page's port takes connections from private addresses only, and port80 sends port 80 to it.
 nft_rules() {
+  echo 'table inet llm_box_web {'
+  if [ "${2:-local}" = lan ]; then
+    cat <<EOF
+  chain input {
+    type filter hook input priority filter; policy accept;
+    tcp dport $PORT ip saddr != { $PRIVATE } drop
+    meta nfproto ipv6 tcp dport $PORT drop
+  }
+EOF
+    [ "${3:-}" != port80 ] || cat <<EOF
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    fib daddr type local tcp dport 80 redirect to :$PORT
+  }
+EOF
+  fi
   cat <<EOF
-table inet llm_box_web {
   chain output {
     type filter hook output priority filter; policy accept;
     meta skuid != $1 accept
@@ -61,10 +87,15 @@ table inet llm_box_web {
 EOF
 }
 
-# exec_start LISTEN... -> the service's command line.
+# exec_start [--lan | LISTEN...] -> the service's command line. 0.0.0.0 covers the VPN too.
 exec_start() {
-  local line="$BIN --listen 127.0.0.1:$PORT" a model
-  for a in "$@"; do line+=" --listen $a:$PORT"; done
+  local line a model
+  if [ "${1:-}" = --lan ]; then
+    line="$BIN --listen 0.0.0.0:$PORT"
+  else
+    line="$BIN --listen 127.0.0.1:$PORT"
+    for a in "$@"; do line+=" --listen $a:$PORT"; done
+  fi
   line+=" --projects $PROJECTS --state $STATE --router http://127.0.0.1:$LLAMA_PORT --image localhost/$IMAGE"
   # The agent's first model, as install.sh chose it for the terminal agent.
   model=$(sed -n 's/.*"defaultModel": *"\([^"]*\)".*/\1/p' /home/agent/.pi/agent/settings.json 2>/dev/null | head -1)
@@ -119,14 +150,29 @@ build_image() {
   as_user podman build --pull=newer -t $IMAGE -f $STATE/src/Containerfile $STATE/src
 }
 
+# port80_user -> what listens on port 80 (empty when it is free).
+port80_user() {
+  ss -Htlnp 'sport = :80' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u | paste -sd, - |
+    grep . || { ss -Htln 'sport = :80' 2>/dev/null | grep -q . && echo 'another program'; } || true
+}
+
+# lan_address -> this box's address on the local network.
+lan_address() {
+  ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'
+}
+
 install_firewall() {
+  local mode=lan port80=no-port80
   install -d -m 755 /etc/llm-box
-  nft_rules "$(id -u $USER_NAME)" > $FW_FILE
+  if [ -n "$LOCAL_ONLY" ]; then mode=local
+  elif [ -z "$(port80_user)" ]; then port80=port80
+  fi
+  nft_rules "$(id -u $USER_NAME)" $mode $port80 > $FW_FILE
   nft -c -f $FW_FILE || fail "the firewall rules do not load (see above)"
   # PartOf: reloading nftables.conf (which often starts with 'flush ruleset') reloads this too.
   cat > $FW_UNIT <<EOF
 [Unit]
-Description=llm-box-web: keep the agent's containers off the local network
+Description=llm-box-web: the page's port for private addresses only, the containers off the local network
 After=nftables.service
 PartOf=nftables.service
 
@@ -143,10 +189,18 @@ EOF
 }
 
 install_service() {
-  local uid after=''; uid=$(id -u $USER_NAME)
-  for a in "${LISTEN[@]}"; do [[ $a =~ ^10\.9\.0\. ]] && after=' wg-quick@wg0.service'; done
-  # Requires the firewall: without it, a project with Internet would reach the local network.
+  local uid after='' mark='' start; uid=$(id -u $USER_NAME)
+  if [ -n "$LOCAL_ONLY" ]; then
+    mark=$LOCAL_ONLY_MARK
+    start=$(exec_start "${LISTEN[@]}")
+    for a in "${LISTEN[@]}"; do [[ $a =~ ^10\.9\.0\. ]] && after=' wg-quick@wg0.service'; done
+  else
+    start=$(exec_start --lan)
+  fi
+  # Requires the firewall: without it, a project with Internet would reach the local network,
+  # and the page would be open to any address.
   cat > $UNIT <<EOF
+$mark
 [Unit]
 Description=llm-box-web: the agent's web page (port $PORT)
 After=network-online.target llama.service llm-box-web-firewall.service$after
@@ -158,7 +212,7 @@ User=$USER_NAME
 Group=$USER_NAME
 Environment=HOME=$STATE XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
 WorkingDirectory=$STATE
-ExecStart=$(exec_start "${LISTEN[@]}")
+ExecStart=$start
 Restart=on-failure
 RestartSec=5
 
@@ -166,7 +220,9 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now llm-box-web-firewall.service
+  # Restart, not start: the rules may have changed (local network, port 80).
+  systemctl enable llm-box-web-firewall.service
+  systemctl restart llm-box-web-firewall.service
   systemctl enable llm-box-web.service
   systemctl restart llm-box-web.service
 }
@@ -175,10 +231,13 @@ cmd_install() {
   while [ $# -gt 0 ]; do
     case $1 in
       --listen) [[ ${2:-} =~ ^[0-9.]+$ ]] || fail "--listen takes an IPv4 address, got '${2:-}'"; LISTEN+=("$2"); shift ;;
+      --local-only) LOCAL_ONLY=1 ;;
       *) fail "unknown option $1" ;;
     esac
     shift
   done
+  [ ${#LISTEN[@]} = 0 ] || [ -n "$LOCAL_ONLY" ] ||
+    fail '--listen goes with --local-only: without it the page is on every address of this box'
   . /etc/os-release
   [ "${ID:-}" = debian ] && [ "${VERSION_ID:-}" = 13 ] || fail "made for Debian 13 (rootless Podman with pasta), this is ${PRETTY_NAME:-unknown}"
   systemctl cat llama.service >/dev/null 2>&1 || echo 'Warning: the model service (llama) is not installed: run install.sh first.'
@@ -197,19 +256,58 @@ cmd_install() {
   install_firewall
   install_service
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page' >/dev/null || true
+  if [ ! -s $STATE/account ]; then
+    if [ -t 0 ]; then
+      say 'The name and password everyone will type to open the page'
+      cmd_password || echo 'Not set. Later: sudo llm-box password'
+    fi
+  fi
 
-  local a
+  local a taken
+  echo
+  echo 'The page runs.'
+  if [ -n "$LOCAL_ONLY" ]; then
+    echo "  on this machine or through SSH (ssh -L $PORT:127.0.0.1:$PORT <box>): http://127.0.0.1:$PORT"
+    for a in "${LISTEN[@]}"; do echo "  on http://$a:$PORT"; done
+  else
+    taken=$(port80_user)
+    if [ -z "$taken" ]; then
+      echo "  From any computer or phone on this network, open:  http://$(lan_address)"
+    else
+      echo "  From any computer or phone on this network, open:  http://$(lan_address):$PORT"
+      echo "  (port 80 is used by $taken; without it the address would need no :$PORT)"
+    fi
+  fi
+  if [ -s $STATE/account ]; then
+    echo '  It asks for the name and password you chose. To change them: sudo llm-box password'
+  else
+    echo '  No name and password yet, nobody can sign in: sudo llm-box password'
+  fi
   cat <<EOF
-
-The page runs. Open it:
-  on this machine or through SSH (ssh -L $PORT:127.0.0.1:$PORT <box>): http://127.0.0.1:$PORT
-EOF
-  for a in "${LISTEN[@]}"; do echo "  through the VPN: http://$a:$PORT"; done
-  cat <<EOF
-It asks for the key:  llm-box key
-The connection is not encrypted except through SSH or WireGuard: do not open the port elsewhere.
+  Not encrypted: fine on your own network, not on one you do not trust.
 What comes next: llm-box
 EOF
+}
+
+# Asks for a name and a password (twice), and has the server save them as user llmbox.
+cmd_password() {
+  [ -x $BIN ] || fail 'the page is not installed: sudo ./web.sh'
+  [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
+  local old name pw pw2
+  old=$(cut -f1 $STATE/account 2>/dev/null || true)
+  read -rp "Name${old:+ [$old]}: " name
+  name=${name:-$old}
+  [ -n "$name" ] || fail 'a name is needed'
+  while :; do
+    read -rsp 'Password (8 characters or more): ' pw; echo
+    [ ${#pw} -ge 8 ] || { echo 'Too short.'; continue; }
+    read -rsp 'The same again: ' pw2; echo
+    [ "$pw" = "$pw2" ] && break
+    echo 'Not the same, again.'
+  done
+  printf '%s\n%s\n' "$name" "$pw" | as_user $BIN --state $STATE set-account ||
+    fail 'the password was not saved (see above)'
+  echo "Saved. Everyone types: $name and this password. Those signed in before must sign in again."
 }
 
 cmd_key() {
@@ -235,8 +333,9 @@ main() {
   [ "$(id -u)" = 0 ] || fail 'run as root: sudo ./web.sh'
   case ${1:-} in
     key) cmd_key ;;
+    password) cmd_password ;;
     remove) cmd_remove ;;
-    -h|--help) sed -n '4,9p' "$0" ;;
+    -h|--help) sed -n '4,13p' "$0" ;;
     *) cmd_install "$@" ;;
   esac
 }

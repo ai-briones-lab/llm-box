@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Optional: a WireGuard server on this machine, so that your own devices reach its pages
-# (web.sh --listen) through an encrypted tunnel.
+# (llm-box web) through an encrypted tunnel.
 #   sudo ./wireguard.sh [--endpoint HOST:PORT]
 #
 # NOT TESTED on a real machine yet.
@@ -78,7 +78,7 @@ WireGuard runs: this machine is $ADDRESS for your devices, which call $(cat $DIR
 Add a device, in your own terminal (the QR code holds its private key):
   sudo vpn add telephone        then scan the code in the WireGuard app
   sudo vpn list
-The agent's web page on the tunnel:  sudo ./web.sh --listen $ADDRESS
+The agent's web page on the tunnel (after llm-box web):  http://$ADDRESS
 What comes next: llm-box
 EOF
 }

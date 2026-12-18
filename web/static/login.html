@@ -10,14 +10,18 @@
 <body class="login-body">
 <form class="login" method="post" action="/login">
   <h1>llm-box</h1>
-  <label for="key">Key</label>
-  <input id="key" name="key" type="password" autocomplete="current-password" required autofocus>
-  <p id="bad" class="error" hidden>Wrong key.</p>
+  <label for="name">Name</label>
+  <input id="name" name="name" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <p id="bad" class="error" hidden>Wrong name or password.</p>
+  <p id="none" class="error" hidden>No account yet. On the box: <code>sudo llm-box password</code></p>
   <button type="submit">Sign in</button>
-  <p class="hint">On the box: <code>sudo ./web.sh key</code> in the llm-box folder.</p>
+  <p class="hint">Forgotten? On the box: <code>sudo llm-box password</code> sets a new one.</p>
 </form>
 <script>
-if (new URLSearchParams(location.search).has('bad')) document.getElementById('bad').hidden = false;
+const q = new URLSearchParams(location.search);
+for (const id of ['bad', 'none']) if (q.has(id)) document.getElementById(id).hidden = false;
 </script>
 </body>
 </html>

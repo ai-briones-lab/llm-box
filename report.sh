@@ -14,6 +14,8 @@ INI=${LLM_BOX_INI:-/etc/llm-box/models.ini}
 LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
 EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
 WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
+WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
+WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 SPEED=''
 PROBLEMS=()
 
@@ -103,7 +105,7 @@ agent_part() {
 }
 
 web_part() {
-  local web fw on
+  local web fw on by
   [ -e "$WEB_UNIT" ] || { line web 'llm-box-web not installed (sudo ./web.sh)'; return; }
   web=$(systemctl is-active llm-box-web.service 2>/dev/null); web=${web:-unknown}
   fw=$(systemctl is-active llm-box-web-firewall.service 2>/dev/null); fw=${fw:-unknown}
@@ -114,6 +116,16 @@ web_part() {
     problem 'web page down: journalctl -u llm-box-web -n 50'
   fi
   [ "$fw" = active ] || problem 'the agents'\'' firewall is off: journalctl -u llm-box-web-firewall -n 20'
+  if grep -q -- "--listen 0\.0\.0\.0:" "$WEB_UNIT" 2>/dev/null; then
+    if grep -q "redirect to :9932" "$WEB_FW" 2>/dev/null; then on="local network, port 80 and 9932"
+    else
+      by=$(ss -Htlnp 'sport = :80' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -1)
+      on="local network, port 9932 (port 80 ${by:+used by $by, }not sent to the page)"
+    fi
+    line access "$on, private addresses only"
+  fi
+  if [ -s "$WEB_ACCOUNT" ]; then line account "$(cut -f1 "$WEB_ACCOUNT")"
+  else line account "none"; problem "nobody can sign in to the web page: llm-box password"; fi
 }
 
 network_part() {

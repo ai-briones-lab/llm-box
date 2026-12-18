@@ -149,15 +149,23 @@ async fn login_sets_a_cookie_that_opens_the_api() {
         StatusCode::UNAUTHORIZED
     );
 
-    let form = |k: &str| {
+    let form = |name: &str, password: &str| {
         Request::post("/login")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!("key={k}")))
+            .body(Body::from(format!("name={name}&password={password}")))
             .unwrap()
     };
-    let (_, h, _) = call(&e.app, form("nope")).await;
-    assert_eq!(h["location"], "/login?bad=1");
-    let (_, h, _) = call(&e.app, form(&e.key)).await;
+    let (_, h, _) = call(&e.app, form("team", "secret-pass")).await;
+    assert_eq!(h["location"], "/login?none=1", "no account set yet");
+    set_account(&e.app.store.state, "team\nsecret-pass\n".as_bytes(), 1000).unwrap();
+    for (name, password) in [("team", "nope-nope"), ("other", "secret-pass")] {
+        let (_, h, _) = call(&e.app, form(name, password)).await;
+        assert_eq!(h["location"], "/login?bad=1");
+    }
+    let (_, h, _) = call(&e.app, form(&e.key, "")).await;
+    assert_eq!(h["location"], "/login?bad=1", "the key is no password");
+    let (_, h, _) = call(&e.app, form("team", "secret-pass")).await;
+    assert_eq!(h["location"], "/");
     let cookie = h["set-cookie"].to_str().unwrap();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
     assert!(!cookie.contains(&e.key), "the cookie is not the key itself");
@@ -177,13 +185,70 @@ async fn login_sets_a_cookie_that_opens_the_api() {
 
     // Another site cannot use the cookie through the browser.
     let req = Request::post("/api/projects")
-        .header("cookie", pair)
+        .header("cookie", pair.clone())
         .header("origin", "http://evil.example")
         .header("host", "127.0.0.1:9932")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"name":"x"}"#))
         .unwrap();
     assert_eq!(call(&e.app, req).await.0, StatusCode::FORBIDDEN);
+    // The page on the local network, through port 80: the browser sends no port.
+    let req = Request::post("/api/projects")
+        .header("cookie", pair.clone())
+        .header("origin", "http://192.168.1.50")
+        .header("host", "192.168.1.50")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"x"}"#))
+        .unwrap();
+    assert_eq!(call(&e.app, req).await.0, StatusCode::CREATED);
+
+    // A new password signs everyone out.
+    set_account(&e.app.store.state, "team\nanother-pass\n".as_bytes(), 1000).unwrap();
+    let req = Request::get("/api/projects")
+        .header("cookie", pair)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&e.app, req).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn wrong_passwords_are_slowed_down() {
+    let mut e = env().await;
+    Arc::get_mut(&mut e.app).unwrap().login_delay = Duration::from_millis(300);
+    set_account(&e.app.store.state, "team\nsecret-pass\n".as_bytes(), 1000).unwrap();
+    let bad = || {
+        Request::post("/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("name=team&password=guess-guess"))
+            .unwrap()
+    };
+    let start = std::time::Instant::now();
+    let (a, b) = tokio::join!(call(&e.app, bad()), call(&e.app, bad()));
+    assert_eq!(
+        (a.1["location"].clone(), b.1["location"].clone()),
+        (
+            "/login?bad=1".parse().unwrap(),
+            "/login?bad=1".parse().unwrap()
+        )
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(600),
+        "two guesses at once wait for each other"
+    );
+}
+
+#[test]
+fn set_account_refuses_a_short_password_and_keeps_the_old_account() {
+    let dir = tempfile::tempdir().unwrap();
+    set_account(dir.path(), "team\nsecret-pass\n".as_bytes(), 1000).unwrap();
+    let before = std::fs::read_to_string(dir.path().join("account")).unwrap();
+    let e = set_account(dir.path(), "team\nshort\n".as_bytes(), 1000).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    assert!(set_account(dir.path(), "team\n".as_bytes(), 1000).is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("account")).unwrap(),
+        before
+    );
 }
 
 #[tokio::test]

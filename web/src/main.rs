@@ -62,12 +62,26 @@ pub struct Args {
     /// Pi's first model in a new project; else a loaded model, else the router's first.
     #[arg(long)]
     default_model: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Sets the page's one account: reads the name, then the password, one per line on stdin.
+    /// Everyone signed in is signed out.
+    SetAccount,
 }
 
 pub struct App {
     pub store: Store,
     pub runtime: Runtime,
     pub keys: Keys,
+    /// Read at each request, so `set-account` applies without a restart.
+    pub account_file: PathBuf,
+    /// One sign-in at a time, each failure held for `login_delay`: about one guess a second.
+    pub login_gate: tokio::sync::Mutex<()>,
+    pub login_delay: std::time::Duration,
     pub router: String,
     pub pi: Vec<String>,
     pub default_model: Option<String>,
@@ -78,6 +92,13 @@ pub struct App {
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
+    if let Some(Command::SetAccount) = args.command {
+        if let Err(e) = set_account(&args.state, io::stdin().lock(), auth::ITERATIONS) {
+            eprintln!("llm-box-web: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let app = Arc::new(build_app(&args).await?);
     let router = routes(app);
     let mut servers = Vec::new();
@@ -93,6 +114,25 @@ async fn main() -> io::Result<()> {
     for s in servers {
         s.await.map_err(io::Error::other)??;
     }
+    Ok(())
+}
+
+fn set_account(
+    state: &std::path::Path,
+    input: impl io::BufRead,
+    iterations: u32,
+) -> io::Result<()> {
+    let mut lines = input.lines();
+    let mut next = || -> io::Result<String> {
+        let line = lines.next().transpose()?.unwrap_or_default();
+        Ok(line.trim_end_matches('\r').to_string())
+    };
+    let (name, password) = (next()?, next()?);
+    let account = auth::Account::new(&name, &password, iterations)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    std::fs::create_dir_all(state)?;
+    account.write(&state.join("account"))?;
+    eprintln!("llm-box-web: account '{}' saved", account.name);
     Ok(())
 }
 
@@ -120,6 +160,9 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         },
         runtime,
         keys,
+        account_file: args.state.join("account"),
+        login_gate: tokio::sync::Mutex::new(()),
+        login_delay: std::time::Duration::from_secs(1),
         router: args.router.clone(),
         pi: args.pi.split_whitespace().map(String::from).collect(),
         default_model: args.default_model.clone(),
@@ -172,12 +215,15 @@ fn io_error(e: io::Error) -> Response {
 }
 
 fn authorised(app: &App, headers: &HeaderMap) -> bool {
-    let cookie = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|h| auth::cookie_value(h, auth::COOKIE))
-        .any(|v| app.keys.cookie_matches(v));
+    let account = auth::Account::read(&app.account_file);
+    let cookie = account.is_some_and(|account| {
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|h| auth::cookie_value(h, auth::COOKIE))
+            .any(|v| app.keys.cookie_matches(&account, v))
+    });
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -200,7 +246,7 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 async fn require_key(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     if !authorised(&app, req.headers()) {
-        return text(StatusCode::UNAUTHORIZED, "the key is missing or wrong");
+        return text(StatusCode::UNAUTHORIZED, "not signed in");
     }
     if !same_origin(req.headers()) {
         return text(StatusCode::FORBIDDEN, "request from another site");
@@ -237,17 +283,27 @@ async fn login_page() -> Response {
 
 #[derive(Deserialize)]
 struct LoginForm {
-    key: String,
+    name: String,
+    password: String,
 }
 
 async fn login(State(app): State<Arc<App>>, Form(form): Form<LoginForm>) -> Response {
-    if !app.keys.key_matches(&form.key) {
+    let Some(account) = auth::Account::read(&app.account_file) else {
+        return Redirect::to("/login?none=1").into_response();
+    };
+    let _gate = app.login_gate.lock().await;
+    let check = account.clone();
+    let ok = tokio::task::spawn_blocking(move || check.matches(&form.name, &form.password))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        tokio::time::sleep(app.login_delay).await;
         return Redirect::to("/login?bad=1").into_response();
     }
     let cookie = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
         auth::COOKIE,
-        app.keys.session_cookie()
+        app.keys.session_cookie(&account)
     );
     let mut r = Redirect::to("/").into_response();
     r.headers_mut().insert(

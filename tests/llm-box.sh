@@ -63,16 +63,35 @@ ok 'the agent is ready when Pi is there' 'stub pi "true"; out=$("$B"); grep -q "
 echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
 out=$("$B")
 ok 'a VPN in place shows how to add a device' 'grep -q "WireGuard): done" <<<"$out" && grep -q "sudo vpn add NAME" <<<"$out"'
-ok 'with the VPN the web page is offered on it' 'grep -q "llm-box web .*on the VPN too" <<<"$out"'
+ok 'with the VPN the web page is offered' 'grep -q "llm-box web .*says its address on this network" <<<"$out"'
 out=$(OS_RELEASE=$t/debian12 "$B")
 ok 'on Debian 12 the web page is said to need Debian 13' 'grep -q "web page: optional, needs Debian 13" <<<"$out"'
-printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --projects /srv\n' > "$t/web.service"
+export WEB_ACCOUNT="$t/account" WEB_FW="$t/fw"
+unit() { # unit [local-only] LISTEN...: a web page unit serving on those addresses
+  local mark='' a line=/usr/local/bin/llm-box-web
+  [ "$1" != local-only ] || { mark='# llm-box: local-only'; shift; }
+  for a in "$@"; do line+=" --listen $a:9932"; done
+  printf '%s\n[Service]\nExecStart=%s --projects /srv\n' "$mark" "$line" > "$t/web.service"
+}
+unit 127.0.0.1
 out=$(WEB_UNIT=$t/web.service "$B")
-ok 'a web page not on the VPN says how to add it' 'grep -q "Agent in a web page: done" <<<"$out" && grep -q "llm-box web .*also serves it on the VPN" <<<"$out"'
-ok 'and the agent page goes through SSH' 'grep -q "agent page: ssh -L 9932:127.0.0.1:9932 andres@" <<<"$out"'
-printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --listen 10.9.0.1:9932 --projects /srv\n' > "$t/web.service"
+ok 'a page from before (SSH only) is offered on the local network' 'grep -q "Agent in a web page: done, only through SSH" <<<"$out" && grep -q "llm-box web .*opens it to the local network" <<<"$out"'
+ok 'and the agent page goes through SSH meanwhile' 'grep -q "agent page: ssh -L 9932:127.0.0.1:9932 andres@" <<<"$out"'
+unit local-only 127.0.0.1
 out=$(WEB_UNIT=$t/web.service "$B")
-ok 'a web page on the VPN points to llm-box web to open it' 'grep -q "llm-box web .*how to open it" <<<"$out" && ! grep -q "also serves" <<<"$out"'
+ok 'a page kept local on purpose, without the VPN, is offered on it' 'grep -q "llm-box web .*also serves it on the VPN" <<<"$out"'
+unit 0.0.0.0
+out=$(WEB_UNIT=$t/web.service "$B")
+ok 'a page on the network without an account says to choose one' 'grep -q "Agent in a web page: TO DO, nobody can sign in" <<<"$out" && grep -q "llm-box password" <<<"$out"'
+printf 'team\tpbkdf2-sha256\t1\t00\t00\n' > "$t/account"
+out=$(WEB_UNIT=$t/web.service "$B")
+ok 'with an account it gives the address with the port when 80 is not sent' 'grep -q "Agent in a web page: done: http://192.168.20.150:9932 from this network" <<<"$out"'
+ok 'and the agent page needs no SSH' 'grep -q "agent page: http://192.168.20.150:9932 " <<<"$out" && ! grep -q "ssh -L 9932" <<<"$out"'
+echo '    fib daddr type local tcp dport 80 redirect to :9932' > "$t/fw"
+out=$(WEB_UNIT=$t/web.service "$B")
+ok 'with port 80 sent to the page the address is the bare IP' 'grep -q "done: http://192.168.20.150 from this network" <<<"$out"'
+out=$(WEB_UNIT=$t/web.service WEB_ACCOUNT=$t/noread/account "$B")
+ok 'someone who cannot see the page folder is not told there is no account' '! grep -q "nobody can sign in" <<<"$out"'
 
 # llm-box web and vpn: the scripts of the folder are stand-ins that log how they were called.
 for s in web.sh wireguard.sh; do
@@ -83,29 +102,40 @@ echo active > "$t/web-state"
 calls() { cat "$t/calls" 2>/dev/null | paste -sd'|' -; rm -f "$t/calls"; }
 rm "$t/wg0"
 out=$("$B" web); c=$(calls)
-ok 'web installs the page when it is missing' '[ "$c" = "web.sh " ]'
-ok 'then says how to open it through SSH' 'grep -q "ssh -L 9932:127.0.0.1:9932 andres@192.168.20.150" <<<"$out" && grep -q "http://127.0.0.1:9932" <<<"$out"'
-ok 'and how to use another port on the computer' 'grep -q "ssh -L 19932:127.0.0.1:9932 andres@192.168.20.150" <<<"$out" && grep -q "http://127.0.0.1:19932" <<<"$out"'
-ok 'and how to get the key, without printing it' 'echo secret-key > "$t/key"; out=$("$B" web); rm -f "$t/calls"; grep -q "llm-box key" <<<"$out" && ! grep -q secret-key <<<"$out"'
-echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
-out=$("$B" web); c=$(calls)
-ok 'with the VPN, web installs the page on it too' '[ "$c" = "web.sh --listen 10.9.0.1" ]'
+ok 'web installs the page when it is missing, on the local network' '[ "$c" = "web.sh " ]'
+unit 0.0.0.0
 out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
-ok 'a page already on the VPN and running is left alone' '[ -z "$c" ]'
-ok 'and its VPN address is given' 'grep -q "through the VPN: *http://10.9.0.1:9932" <<<"$out"'
+ok 'a page on the network and running is left alone' '[ -z "$c" ]'
+ok 'web gives the address on this network' 'grep -q "from any computer or phone on this network: http://192.168.20.150$" <<<"$out"'
+ok 'and where the name and password come from, without SSH' 'grep -q "llm-box password" <<<"$out" && ! grep -q "ssh -L" <<<"$out" && ! grep -q "llm-box key" <<<"$out"'
+ok 'and that it is not encrypted' 'grep -q "not encrypted" <<<"$out"'
+echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
+out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
+ok 'the VPN needs nothing more, its address is given' '[ -z "$c" ] && grep -q "through the VPN: *http://10.9.0.1$" <<<"$out"'
+rm "$t/account"
+out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
+ok 'without an account web says nobody can sign in yet' 'grep -q "nobody can sign in yet: llm-box password" <<<"$out"'
+printf 'team\tpbkdf2-sha256\t1\t00\t00\n' > "$t/account"
 echo failed > "$t/web-state"
 out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
 ok 'a page that stopped is started again' '[ "$c" = "restart llm-box-web.service" ]'
 echo active > "$t/web-state"
-printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --projects /srv\n' > "$t/web.service"
+unit 127.0.0.1 10.9.0.1
 out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
-ok 'a page installed before the VPN is put on it' '[ "$c" = "web.sh --listen 10.9.0.1" ]'
-out=$(WEB_UNIT=$t/web.service "$B" web --listen 192.168.20.150); c=$(calls)
-ok 'web passes its options to web.sh' '[ "$c" = "web.sh --listen 192.168.20.150" ]'
+ok 'a page from before (SSH and VPN) is put on the local network' '[ "$c" = "web.sh " ] && grep -q "now opens from the local network" <<<"$out"'
+unit local-only 127.0.0.1
+out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
+ok 'a page kept local on purpose stays so, and goes on the VPN' '[ "$c" = "web.sh --local-only --listen 10.9.0.1" ]'
+ok 'and is opened through SSH' 'grep -q "ssh -L 9932:127.0.0.1:9932 andres@192.168.20.150" <<<"$out" && grep -q "ssh -L 19932:127.0.0.1:9932" <<<"$out"'
+out=$(WEB_UNIT=$t/web.service "$B" web --local-only --listen 192.168.20.150); c=$(calls)
+ok 'web passes its options to web.sh' '[ "$c" = "web.sh --local-only --listen 192.168.20.150" ]'
 mkdir -p "$t/checkout/web/static"; echo 'v2' > "$t/checkout/web/static/app.js"
-printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --listen 192.168.20.150:9932 --listen 10.9.0.1:9932 --projects /srv\n' > "$t/web.service"
+unit local-only 127.0.0.1 192.168.20.150 10.9.0.1
 out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B" web); c=$(calls)
-ok 'a page older than the folder is rebuilt, on the same addresses' '[ "$c" = "web.sh --listen 192.168.20.150 --listen 10.9.0.1" ] && grep -q "newer version" <<<"$out"'
+ok 'a local page older than the folder is rebuilt, on the same addresses' '[ "$c" = "web.sh --local-only --listen 192.168.20.150 --listen 10.9.0.1" ] && grep -q "newer version" <<<"$out"'
+unit 0.0.0.0
+out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B" web); c=$(calls)
+ok 'a network page older than the folder is rebuilt' '[ "$c" = "web.sh " ] && grep -q "newer version" <<<"$out"'
 out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B")
 ok 'the step list says the page can be updated' 'grep -q "Agent in a web page: done, the folder has a newer version" <<<"$out" && grep -q "llm-box web .*updates it" <<<"$out"'
 (. "$here/../web.sh"; web_fingerprint "$t/checkout/web") > "$t/built"
@@ -115,6 +145,10 @@ echo 'v3' > "$t/checkout/web/static/app.js"
 out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B" web); c=$(calls)
 ok 'a changed file makes it older again' '[ -n "$c" ]'
 rm -r "$t/checkout/web"
+out=$(WEB_UNIT=$t/web.service "$B" password); c=$(calls)
+ok 'password asks web.sh for it' '[ "$c" = "web.sh password" ]'
+out=$("$B" password 2>&1); c=$(calls)
+ok 'password without the page says to install it' '[ -z "$c" ] && grep -q "not installed: llm-box web" <<<"$out"'
 touch "$t/web.sh.fails"
 out=$("$B" web 2>&1); code=$?; c=$(calls)
 ok 'a failed install stops there' '[ $code != 0 ] && ! grep -q "ssh -L 9932" <<<"$out"'
@@ -126,7 +160,7 @@ out=$("$B" vpn --endpoint example.org:51820); c=$(calls)
 ok 'vpn passes its options to wireguard.sh' '[ "$c" = "wireguard.sh --endpoint example.org:51820" ]'
 rm "$t/wg0"
 out=$("$B" vpn); c=$(calls)
-ok 'vpn installs it when it is missing, then offers the web page' '[ "$c" = "wireguard.sh " ] && grep -q "llm-box web .*on the VPN too" <<<"$out"'
+ok 'vpn installs it when it is missing' '[ "$c" = "wireguard.sh " ]'
 
 echo secret-key > "$t/key"
 out=$("$B" key)

@@ -42,6 +42,19 @@ stub ss 'echo "LISTEN 0 4096 127.0.0.1:9932 0.0.0.0:*"; echo "LISTEN 0 4096 10.9
 out=$("$R" 2>&1)
 ok 'the web page, its firewall and its addresses are shown' 'grep -q "web *llm-box-web active, its firewall active, page on 10.9.0.1:9932 127.0.0.1:9932" <<<"$out"'
 ok 'a running web page is not a problem' '! grep -q "web page down\|firewall is off" <<<"$out"'
+export WEB_ACCOUNT="$t/account" WEB_FW="$t/fw"
+printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 0.0.0.0:9932 --projects /srv\n' > "$t/web.service"
+stub ss 'case "$*" in *":80"*) echo "LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"apache2\",pid=812,fd=4))" ;; *) echo "LISTEN 0 4096 0.0.0.0:9932 0.0.0.0:*" ;; esac'
+out=$("$R" 2>&1)
+ok 'on the network without an account: a problem' 'grep -q "account *none" <<<"$out" && grep -q "nobody can sign in to the web page: llm-box password" <<<"$out"'
+ok 'port 80 used by another program is named' 'grep -q "access *local network, port 9932 (port 80 used by apache2, not sent to the page), private addresses only" <<<"$out"'
+printf 'team\tpbkdf2-sha256\t200000\tSALTSECRET\tHASHSECRET\n' > "$t/account"
+echo '    fib daddr type local tcp dport 80 redirect to :9932' > "$t/fw"
+out=$("$R" 2>&1)
+ok 'the account name is shown, never its hash' 'grep -q "account *team$" <<<"$out" && ! grep -q "SECRET" <<<"$out" && ! grep -q "nobody can sign in" <<<"$out"'
+ok 'port 80 sent to the page is said' 'grep -q "access *local network, port 80 and 9932, private addresses only" <<<"$out"'
+rm "$t/account" "$t/fw"
+printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932\n' > "$t/web.service"
 stub systemctl 'case $1 in is-active) case $2 in llm-box-web*) echo failed ;; *) echo active ;; esac ;; is-enabled) echo enabled ;; esac'
 stub journalctl 'echo "llm-box-web: cannot bind 10.9.0.1:9932"'
 out=$("$R" 2>&1)

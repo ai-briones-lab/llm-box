@@ -3,9 +3,11 @@
 # llm-box: what is done on this box, what comes next, and how to use it.
 #   llm-box                    the steps, each one done or to do, with the command to type
 #   llm-box report [--speed]   the state of the box, to send to whoever helps you
-#   llm-box web [--listen ADDRESS]   install or start the agent's web page, and say how to open it
+#   llm-box web                install or start the agent's web page, and say how to open it:
+#                              http://THIS_BOX from the local network, with a name and a password
+#   llm-box password           set the name and password of the agent's web page
 #   llm-box vpn [--endpoint HOST:PORT]   install the VPN, and say how to add a device
-#   llm-box key                the key of the agent's web page
+#   llm-box key                the page server's own key (for scripts on the box)
 set -uo pipefail
 
 CONF=${LLM_BOX_CONF:-/etc/llm-box/llm-box.conf}
@@ -14,6 +16,8 @@ LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
 EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
 WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
 WEB_KEY=${WEB_KEY:-/var/lib/llm-box-web/key}
+WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
+WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
 OS_RELEASE=${OS_RELEASE:-/etc/os-release}
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
@@ -117,8 +121,18 @@ web_step() {
   if [ -e "$WEB_UNIT" ]; then
     if web_outdated; then
       step 'Agent in a web page' 'done, the folder has a newer version' 'llm-box web         updates it (a few minutes)'
-    elif vpn_on && ! web_on_vpn; then
+    elif ! web_lan && ! web_local_only; then
+      step 'Agent in a web page' 'done, only through SSH' \
+        'llm-box web         opens it to the local network: an address, a name, a password'
+    elif web_local_only && vpn_on && ! web_on_vpn; then
       step 'Agent in a web page' 'done' 'llm-box web         also serves it on the VPN, then says how to open it'
+    elif web_lan && no_account; then
+      step 'Agent in a web page' 'TO DO, nobody can sign in yet' \
+        'llm-box password    choose the name and password everyone will type'
+    elif web_lan; then
+      step 'Agent in a web page' "done: http://$(page_address) from this network" \
+        'llm-box web         how to open it (and starts it if it stopped)' \
+        'llm-box password    a new name or password'
     else
       step 'Agent in a web page' 'done' 'llm-box web         how to open it (and starts it if it stopped)'
     fi
@@ -126,13 +140,23 @@ web_step() {
     step 'Agent in a web page' 'optional, needs Debian 13'
   else
     step 'Agent in a web page' 'optional' \
-      "llm-box web         installs it (a few minutes)${VPN_ON:+, on the VPN too}, then says how to open it" \
+      "llm-box web         installs it (a few minutes), then says its address on this network" \
       'One container per project: chat, files, terminal.'
   fi
 }
 
 vpn_on() { [ -n "$(ip -brief address show wg0 2>/dev/null)" ]; }
-web_on_vpn() { grep -q -- "--listen $VPN_ADDRESS:" "$WEB_UNIT" 2>/dev/null; }
+# The page on every address (the firewall lets in private ones only): the VPN's too.
+web_lan() { grep -q -- '--listen 0\.0\.0\.0:' "$WEB_UNIT" 2>/dev/null; }
+# Same mark as web.sh's LOCAL_ONLY_MARK: kept off the local network on purpose.
+web_local_only() { grep -qx '# llm-box: local-only' "$WEB_UNIT" 2>/dev/null; }
+web_on_vpn() { web_lan || grep -q -- "--listen $VPN_ADDRESS:" "$WEB_UNIT" 2>/dev/null; }
+# Only root can see into the page's folder: someone else is not told about the account.
+no_account() { [ -x "$(dirname "$WEB_ACCOUNT")" ] && [ ! -s "$WEB_ACCOUNT" ]; }
+lan_address() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'; }
+# web.sh sends port 80 to the page when nothing else had it: then the address needs no port.
+page_port() { grep -q 'redirect to :9932' "$WEB_FW" 2>/dev/null || echo :9932; }
+page_address() { local a; a=$(lan_address); echo "${a:-THIS_BOX}$(page_port)"; }
 # Same as web.sh's web_fingerprint, which writes WEB_BUILT after each build.
 web_fingerprint() {
   (cd "$1" && find . -type f ! -path './target/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
@@ -155,8 +179,11 @@ from_your_computer() {
   printf '\nFrom your own computer:\n'
   printf '   ssh %s\n' "$to"
   printf '   chat page:  ssh -L 9931:127.0.0.1:9931 %s   then open http://127.0.0.1:9931\n' "$to"
-  [ ! -e "$WEB_UNIT" ] ||
+  if web_lan; then
+    printf '   agent page: http://%s   (no SSH needed, from any device on this network)\n' "$(page_address)"
+  elif [ -e "$WEB_UNIT" ]; then
     printf '   agent page: ssh -L 9932:127.0.0.1:9932 %s   then open http://127.0.0.1:9932\n' "$to"
+  fi
   printf '   A port already taken on your computer (ssh says "Address already in use"):\n'
   printf '   change the first number, e.g. ssh -L 19932:127.0.0.1:9932 ..., then open http://127.0.0.1:19932\n'
 }
@@ -177,34 +204,56 @@ steps() {
 as_root() { [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
 need() { [ -x "$CHECKOUT/$1" ] || { echo "llm-box: $1 not found in '$CHECKOUT': run install.sh again from the llm-box folder" >&2; exit 1; }; }
 
-# Installs the page when it is missing, older than the folder, or when the VPN came after it;
-# else starts it if it stopped.
+# Installs the page when it is missing or older than the folder, opens an older page to the
+# local network (unless it was installed --local-only); else starts it if it stopped.
 cmd_web() {
   need web.sh
-  local args=("$@")
-  [ $# -gt 0 ] || ! vpn_on || args=(--listen "$VPN_ADDRESS")
-  if [ $# -eq 0 ] && [ -e "$WEB_UNIT" ] && web_outdated; then
-    echo 'The folder has a newer version of the page: updating it.'
-    # Keep the addresses it serves on besides 127.0.0.1, and add the VPN's if it came since.
-    local a listen=()
-    for a in $(grep -o -- '--listen [0-9.]*' "$WEB_UNIT" | cut -d' ' -f2 | grep -vx 127.0.0.1); do listen+=(--listen "$a"); done
-    if vpn_on && ! web_on_vpn; then listen+=(--listen "$VPN_ADDRESS"); fi
-    "$CHECKOUT/web.sh" "${listen[@]}" || exit 1
-  elif [ ! -e "$WEB_UNIT" ] || [ $# -gt 0 ] || { vpn_on && ! web_on_vpn; }; then
-    "$CHECKOUT/web.sh" "${args[@]}" || exit 1
-  elif [ "$(systemctl is-active llm-box-web.service 2>/dev/null)" != active ]; then
-    echo 'The page had stopped: starting it.'
-    systemctl restart llm-box-web.service || { echo 'It does not start: llm-box report' >&2; exit 1; }
+  local a listen=()
+  if [ $# -gt 0 ] || [ ! -e "$WEB_UNIT" ]; then
+    "$CHECKOUT/web.sh" "$@" || exit 1
+  elif web_local_only; then
+    if web_outdated || { vpn_on && ! web_on_vpn; }; then
+      ! web_outdated || echo 'The folder has a newer version of the page: updating it.'
+      # Keep the addresses it serves on besides 127.0.0.1, and add the VPN's if it came since.
+      for a in $(grep -o -- '--listen [0-9.]*' "$WEB_UNIT" | cut -d' ' -f2 | grep -vx 127.0.0.1); do listen+=(--listen "$a"); done
+      if vpn_on && ! web_on_vpn; then listen+=(--listen "$VPN_ADDRESS"); fi
+      "$CHECKOUT/web.sh" --local-only "${listen[@]}" || exit 1
+    else
+      start_page
+    fi
+  elif ! web_lan || web_outdated; then
+    if ! web_lan; then echo 'The page now opens from the local network, with a name and a password.'
+    else echo 'The folder has a newer version of the page: updating it.'; fi
+    "$CHECKOUT/web.sh" || exit 1
+  else
+    start_page
   fi
-  local to; to=$(ssh_target)
   printf '\nThe agent'\''s page:\n'
-  printf '   from your computer: ssh -L 9932:127.0.0.1:9932 %s\n' "$to"
-  printf '                       then open http://127.0.0.1:9932\n'
-  printf '                       9932 already taken on your computer ("Address already in use")?\n'
-  printf '                       change the first number: ssh -L 19932:127.0.0.1:9932 %s\n' "$to"
-  printf '                       then open http://127.0.0.1:19932\n'
-  ! web_on_vpn || printf '   through the VPN:    http://%s:9932\n' "$VPN_ADDRESS"
-  printf '   the key it asks for: llm-box key   (keep it to yourself)\n'
+  if web_lan; then
+    printf '   from any computer or phone on this network: http://%s\n' "$(page_address)"
+    ! vpn_on || printf '   through the VPN:    http://%s%s\n' "$VPN_ADDRESS" "$(page_port)"
+    if no_account; then
+      printf '   nobody can sign in yet: llm-box password   (the name and password everyone will type)\n'
+    else
+      printf '   it asks for the name and password chosen with: llm-box password (also to change them)\n'
+    fi
+    printf '   not encrypted: fine on your own network, not on one you do not trust\n'
+  else
+    local to; to=$(ssh_target)
+    printf '   from your computer: ssh -L 9932:127.0.0.1:9932 %s\n' "$to"
+    printf '                       then open http://127.0.0.1:9932\n'
+    printf '                       9932 already taken on your computer ("Address already in use")?\n'
+    printf '                       change the first number: ssh -L 19932:127.0.0.1:9932 %s\n' "$to"
+    printf '                       then open http://127.0.0.1:19932\n'
+    ! web_on_vpn || printf '   through the VPN:    http://%s:9932\n' "$VPN_ADDRESS"
+    printf '   it asks for a name and password: llm-box password\n'
+  fi
+}
+
+start_page() {
+  [ "$(systemctl is-active llm-box-web.service 2>/dev/null)" != active ] || return 0
+  echo 'The page had stopped: starting it.'
+  systemctl restart llm-box-web.service || { echo 'It does not start: llm-box report' >&2; exit 1; }
 }
 
 cmd_vpn() {
@@ -225,11 +274,15 @@ main() {
     report) need report.sh; as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
     web) as_root "$@"; shift; cmd_web "$@" ;;
     vpn) as_root "$@"; shift; cmd_vpn "$@" ;;
+    password)
+      need web.sh; as_root "$@"
+      [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
+      exec "$CHECKOUT/web.sh" password ;;
     key)
       [ -r "$WEB_KEY" ] || as_root "$@"
       [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }
       cat "$WEB_KEY" ;;
-    *) sed -n '3,8p' "$0"; exit 1 ;;
+    *) sed -n '3,10p' "$0"; exit 1 ;;
   esac
 }
 

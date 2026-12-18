@@ -94,10 +94,16 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   until no agent is working, then loads it and switches every project to it. The
   "Thinking" button next to the model turns the model's reasoning on or off for the
   conversation (off by default: faster answers; it works over `reasoning = off` in
-  `models.ini`, and does nothing on models whose chat template has no thinking switch). Page:
-  `ssh -L 9932:127.0.0.1:9932 <box>`, then <http://127.0.0.1:9932>; the key comes from
-  `llm-box key`. `llm-box web` again says how to open it, starts it if it stopped, and
-  once the VPN is there serves the page on it too.
+  `models.ini`, and does nothing on models whose chat template has no thinking switch). Page: from
+  any computer or phone on your local network, open <http://ADDRESS_OF_THE_BOX> (`llm-box web`
+  prints it; `:9932` is added when another program already holds port 80) and type the
+  name and password chosen with `llm-box password`, one account for everyone (the install
+  asks for it; the same command changes it and signs everyone out). The firewall opens
+  the page to private addresses only (home network, VPN), never to the Internet. The
+  connection is not encrypted: fine on your own network, not on one you do not trust.
+  `llm-box web` again says how to open it and starts it if it stopped. To keep the page
+  off the network: `sudo ./web.sh --local-only`, then `ssh -L 9932:127.0.0.1:9932 <box>`
+  and <http://127.0.0.1:9932>.
   `sudo ./web.sh remove` takes it away and keeps the projects.
 - Agent in a web page, optional (installs and starts on Debian 13; little tested beyond that): `sudo ./openhands.sh` adds
   [OpenHands](https://github.com/OpenHands/OpenHands) Agent Canvas (MIT) in a Docker
@@ -115,7 +121,7 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   <name>` creates a device and shows the QR code for the WireGuard app. A device reaches
   the box only, not the rest of your network. It works at home; from outside, forward udp
   51820 on your router and run `llm-box vpn --endpoint YOUR_PUBLIC_ADDRESS:51820`.
-  Then `llm-box web` and open <http://10.9.0.1:9932> with the VPN on.
+  With the VPN on, the agent's page is <http://10.9.0.1> (`:9932` when port 80 is taken).
 - Optional, untested: `sudo ./cloudroom.sh` adds
   [Cloudroom](https://github.com/davidondrej/cloudroom) core with Pi as its harness. Read
   the header of the script first.

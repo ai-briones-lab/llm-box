@@ -25,6 +25,7 @@ pub const ALLOWED: &[&str] = &[
     "get_messages",
     "get_state",
     "set_model",
+    "set_thinking_level",
     "get_available_models",
     "new_session",
     "compact",

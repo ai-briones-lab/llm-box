@@ -394,6 +394,14 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
     );
 
     a.send(tungstenite::Message::Text(
+        r#"{"id":"c1-t","type":"set_thinking_level","level":"medium"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let got = next_text(&mut a, |v| v["type"] == "response").await;
+    assert_eq!(got["got"]["level"], "medium");
+
+    a.send(tungstenite::Message::Text(
         r#"{"id":"c1-2","type":"bash","command":"id"}"#.into(),
     ))
     .await

@@ -114,10 +114,20 @@ pub async fn models(router: &str) -> io::Result<Vec<Model>> {
 
 /// Pi's built-in llama.cpp provider finds no model in RPC mode, so Pi gets the router as an
 /// OpenAI-compatible provider of its own, rewritten at every start with the router's models.
+/// Every model is marked as reasoning so Pi's thinking level reaches llama.cpp as the chat
+/// template's `enable_thinking` on each request: templates without that variable ignore it, and
+/// it wins over a preset's `reasoning = off`.
 pub fn models_json(router_for_agent: &str, models: &[Model]) -> Value {
     let list: Vec<Value> = models
         .iter()
-        .map(|m| json!({"id": m.id, "contextWindow": m.context}))
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "contextWindow": m.context,
+                "reasoning": true,
+                "compat": {"thinkingFormat": "qwen-chat-template"}
+            })
+        })
         .collect();
     json!({"providers": {PROVIDER: {
         "baseUrl": format!("{}/v1", router_for_agent.trim_end_matches('/')),
@@ -137,8 +147,8 @@ pub fn default_model<'a>(models: &'a [Model], wanted: Option<&str>) -> Option<&'
 }
 
 /// Writes models.json each time. settings.json is written whole only the first time (Pi keeps the
-/// user's model choice there); after that only its compaction settings for the router's models
-/// are set, other settings and other models' overrides are kept.
+/// user's model and thinking choices there); after that only its compaction settings for the
+/// router's models are set, plus the thinking level when missing; the rest is kept.
 pub fn write_agent_config(
     dir: &Path,
     router_for_agent: &str,
@@ -164,6 +174,11 @@ pub fn write_agent_config(
         }
         s
     };
+    // Pi would start at "medium". Projects made before the switch did not think (their models
+    // were not reasoning ones), so they stay off too.
+    if s.get("defaultThinkingLevel").is_none() {
+        s["defaultThinkingLevel"] = json!("off");
+    }
     if !s["compaction"].is_object() {
         s["compaction"] = json!({});
     }
@@ -259,10 +274,14 @@ mod tests {
             mj["providers"][PROVIDER]["baseUrl"],
             "http://127.0.0.1:9931/v1"
         );
-        assert_eq!(
-            mj["providers"][PROVIDER]["models"][0]["contextWindow"],
-            16384
-        );
+        let first = &mj["providers"][PROVIDER]["models"][0];
+        assert_eq!(first["contextWindow"], 16384);
+        assert_eq!(first["reasoning"], true);
+        assert_eq!(first["compat"]["thinkingFormat"], "qwen-chat-template");
+        let s: Value =
+            serde_json::from_slice(&std::fs::read(t.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(s["defaultThinkingLevel"], "off");
         std::fs::write(
             t.path().join("settings.json"),
             r#"{"defaultProvider":"llm-box","defaultModel":"big","theme":"dark",
@@ -275,10 +294,26 @@ mod tests {
                 .unwrap();
         assert_eq!(s["defaultModel"], "big", "the user's choice is kept");
         assert_eq!(s["theme"], "dark");
+        assert_eq!(s["defaultThinkingLevel"], "off", "added to older settings");
         let o = &s["compaction"]["modelOverrides"];
         assert_eq!(o["other/x"]["reserveTokens"], 5);
         assert_eq!(o["llm-box/tiny"]["reserveTokens"], 4096);
         assert_eq!(o["llm-box/tiny"]["keepRecentTokens"], 4096);
+    }
+
+    #[test]
+    fn agent_config_keeps_the_chosen_thinking_level() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(
+            t.path().join("settings.json"),
+            r#"{"defaultProvider":"llm-box","defaultThinkingLevel":"medium"}"#,
+        )
+        .unwrap();
+        write_agent_config(t.path(), "http://x:1", &parse_models(&sample()), None).unwrap();
+        let s: Value =
+            serde_json::from_slice(&std::fs::read(t.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(s["defaultThinkingLevel"], "medium");
     }
 
     #[test]

@@ -89,7 +89,10 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   with Pi, see the project's files, open the HTML pages the agent writes in a preview
   frame, and use a terminal, all in one page. Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch per project);
-  even with Internet, a firewall table keeps the containers off your local network. Page:
+  even with Internet, a firewall table keeps the containers off your local network. The
+  "Thinking" button next to the model turns the model's reasoning on or off for the
+  conversation (off by default: faster answers; it works over `reasoning = off` in
+  `models.ini`, and does nothing on models whose chat template has no thinking switch). Page:
   `ssh -L 9932:127.0.0.1:9932 <box>`, then <http://127.0.0.1:9932>; the key comes from
   `llm-box key`. `llm-box web` again says how to open it, starts it if it stopped, and
   once the VPN is there serves the page on it too.

@@ -147,6 +147,18 @@ $('model-select').addEventListener('change', () => {
   chat.send({ type: 'set_model', provider: 'llm-box', modelId: $('model-select').value });
 });
 
+// Pi has levels off..max; llama.cpp's chat templates only know thinking on or off.
+function setThinking(level) {
+  const on = !!level && level !== 'off';
+  const b = $('think-btn');
+  b.setAttribute('aria-pressed', String(on));
+  b.textContent = on ? 'Thinking on' : 'Thinking off';
+}
+$('think-btn').addEventListener('click', () => {
+  const on = $('think-btn').getAttribute('aria-pressed') === 'true';
+  chat.send({ type: 'set_thinking_level', level: on ? 'off' : 'medium' });
+});
+
 // ---------- Light markdown (code fences and inline code only; everything as text nodes) ----------
 function renderText(container, text) {
   container.replaceChildren();
@@ -280,7 +292,7 @@ const chat = {
       return;
     }
     // Another page changed the conversation: Pi is shared, follow it.
-    if (!mine && (kind === 'new_session' || kind === 'switch_session')) {
+    if (!mine && (kind === 'new_session' || kind === 'switch_session' || kind === 'set_thinking_level')) {
       this.send({ type: 'get_messages' }); this.send({ type: 'get_state' }); return;
     }
     if (!mine) return;
@@ -291,11 +303,18 @@ const chat = {
     else if (kind === 'get_state') {
       if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; setModelSelect(data.model.id); }
       setBusy(!!data.isStreaming);
+      setThinking(data.thinkingLevel);
       state.sessionFile = (data.sessionFile || '').split('/').pop();
     } else if (kind === 'set_model') {
-      if (data.id) { state.currentModel = data.id; setModelSelect(data.id); sysLine(`Model: ${data.id}`); this.send({ type: 'get_session_stats' }); }
+      if (data.id) { state.currentModel = data.id; setModelSelect(data.id); sysLine(`Model: ${data.id}`); this.send({ type: 'get_session_stats' }); this.send({ type: 'get_state' }); }
+    } else if (kind === 'set_thinking_level') {
+      this.send({ type: 'get_state' });
     } else if (kind === 'new_session' || kind === 'switch_session') {
       if (data.cancelled) return;
+      // Pi starts a new conversation at the project's default (off): keep the switch as it was.
+      if (kind === 'new_session' && $('think-btn').getAttribute('aria-pressed') === 'true') {
+        this.send({ type: 'set_thinking_level', level: 'medium' });
+      }
       this.send({ type: 'get_messages' });
       this.send({ type: 'get_state' });
     }
@@ -738,6 +757,7 @@ function setComposer(on) {
   $('send-btn').disabled = !on;
   $('new-conv-btn').disabled = !on;
   $('history-btn').disabled = !on;
+  $('think-btn').disabled = !on;
   if (!on) closeHistory();
 }
 

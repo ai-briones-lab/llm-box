@@ -95,6 +95,8 @@ code, pre { font-family: var(--mono); font-size: 13px; }
 .current-project { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .spacer { flex: 1; }
 #model-select { max-width: 40vw; }
+.think-btn { white-space: nowrap; }
+.think-btn[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .icon-btn { padding: 4px 9px; display: none; }
 
 /* Three columns */

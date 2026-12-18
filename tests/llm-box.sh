@@ -102,6 +102,19 @@ out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
 ok 'a page installed before the VPN is put on it' '[ "$c" = "web.sh --listen 10.9.0.1" ]'
 out=$(WEB_UNIT=$t/web.service "$B" web --listen 192.168.20.150); c=$(calls)
 ok 'web passes its options to web.sh' '[ "$c" = "web.sh --listen 192.168.20.150" ]'
+mkdir -p "$t/checkout/web/static"; echo 'v2' > "$t/checkout/web/static/app.js"
+printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932 --listen 192.168.20.150:9932 --listen 10.9.0.1:9932 --projects /srv\n' > "$t/web.service"
+out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B" web); c=$(calls)
+ok 'a page older than the folder is rebuilt, on the same addresses' '[ "$c" = "web.sh --listen 192.168.20.150 --listen 10.9.0.1" ] && grep -q "newer version" <<<"$out"'
+out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B")
+ok 'the step list says the page can be updated' 'grep -q "Agent in a web page: done, the folder has a newer version" <<<"$out" && grep -q "llm-box web .*updates it" <<<"$out"'
+(. "$here/../web.sh"; web_fingerprint "$t/checkout/web") > "$t/built"
+out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B" web); c=$(calls)
+ok 'once built (web.sh fingerprint) it is left alone' '[ -z "$c" ]'
+echo 'v3' > "$t/checkout/web/static/app.js"
+out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B" web); c=$(calls)
+ok 'a changed file makes it older again' '[ -n "$c" ]'
+rm -r "$t/checkout/web"
 touch "$t/web.sh.fails"
 out=$("$B" web 2>&1); code=$?; c=$(calls)
 ok 'a failed install stops there' '[ $code != 0 ] && ! grep -q "ssh -L 9932" <<<"$out"'

@@ -14,6 +14,7 @@ LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
 EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
 WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
 WEB_KEY=${WEB_KEY:-/var/lib/llm-box-web/key}
+WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
 OS_RELEASE=${OS_RELEASE:-/etc/os-release}
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
 VPN_ADDRESS=10.9.0.1
@@ -114,7 +115,9 @@ vpn_step() {
 
 web_step() {
   if [ -e "$WEB_UNIT" ]; then
-    if vpn_on && ! web_on_vpn; then
+    if web_outdated; then
+      step 'Agent in a web page' 'done, the folder has a newer version' 'llm-box web         updates it (a few minutes)'
+    elif vpn_on && ! web_on_vpn; then
       step 'Agent in a web page' 'done' 'llm-box web         also serves it on the VPN, then says how to open it'
     else
       step 'Agent in a web page' 'done' 'llm-box web         how to open it (and starts it if it stopped)'
@@ -130,6 +133,12 @@ web_step() {
 
 vpn_on() { [ -n "$(ip -brief address show wg0 2>/dev/null)" ]; }
 web_on_vpn() { grep -q -- "--listen $VPN_ADDRESS:" "$WEB_UNIT" 2>/dev/null; }
+# Same as web.sh's web_fingerprint, which writes WEB_BUILT after each build.
+web_fingerprint() {
+  (cd "$1" && find . -type f ! -path './target/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+}
+# The folder holds a newer page than the one installed (after git pull).
+web_outdated() { [ -d "$CHECKOUT/web" ] && [ "$(cat "$WEB_BUILT" 2>/dev/null)" != "$(web_fingerprint "$CHECKOUT/web")" ]; }
 
 # ssh_target -> USER@ADDRESS: how this box is reached from the person's own computer.
 ssh_target() {
@@ -168,12 +177,20 @@ steps() {
 as_root() { [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
 need() { [ -x "$CHECKOUT/$1" ] || { echo "llm-box: $1 not found in '$CHECKOUT': run install.sh again from the llm-box folder" >&2; exit 1; }; }
 
-# Installs the page when it is missing, or when the VPN came after it; else starts it if it stopped.
+# Installs the page when it is missing, older than the folder, or when the VPN came after it;
+# else starts it if it stopped.
 cmd_web() {
   need web.sh
   local args=("$@")
   [ $# -gt 0 ] || ! vpn_on || args=(--listen "$VPN_ADDRESS")
-  if [ ! -e "$WEB_UNIT" ] || [ $# -gt 0 ] || { vpn_on && ! web_on_vpn; }; then
+  if [ $# -eq 0 ] && [ -e "$WEB_UNIT" ] && web_outdated; then
+    echo 'The folder has a newer version of the page: updating it.'
+    # Keep the addresses it serves on besides 127.0.0.1, and add the VPN's if it came since.
+    local a listen=()
+    for a in $(grep -o -- '--listen [0-9.]*' "$WEB_UNIT" | cut -d' ' -f2 | grep -vx 127.0.0.1); do listen+=(--listen "$a"); done
+    if vpn_on && ! web_on_vpn; then listen+=(--listen "$VPN_ADDRESS"); fi
+    "$CHECKOUT/web.sh" "${listen[@]}" || exit 1
+  elif [ ! -e "$WEB_UNIT" ] || [ $# -gt 0 ] || { vpn_on && ! web_on_vpn; }; then
     "$CHECKOUT/web.sh" "${args[@]}" || exit 1
   elif [ "$(systemctl is-active llm-box-web.service 2>/dev/null)" != active ]; then
     echo 'The page had stopped: starting it.'

@@ -27,6 +27,8 @@ BIN=/usr/local/bin/llm-box-web
 UNIT=/etc/systemd/system/llm-box-web.service
 FW_UNIT=/etc/systemd/system/llm-box-web-firewall.service
 FW_FILE=/etc/llm-box/web-firewall.nft
+# What the installed server was built from, readable by bin/llm-box (same fingerprint there).
+BUILT=/usr/local/share/llm-box-web/built-from
 LISTEN=()
 
 say() { printf '\n== %s\n' "$*"; }
@@ -97,6 +99,11 @@ install_user() {
   fi
 }
 
+# The page's sources, so llm-box web can tell when the folder holds a newer version.
+web_fingerprint() {
+  (cd "$1" && find . -type f ! -path './target/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+}
+
 build_server() {
   install -d -o $USER_NAME -g $USER_NAME $STATE/src
   cp -r "$HERE/web/." $STATE/src/
@@ -104,6 +111,8 @@ build_server() {
   chown -R $USER_NAME:$USER_NAME $STATE/src
   as_user cargo build --release --locked --manifest-path $STATE/src/Cargo.toml --target-dir $STATE/build
   install -m 755 $STATE/build/release/llm-box-web $BIN
+  install -d -m 755 "$(dirname $BUILT)"
+  web_fingerprint "$HERE/web" > $BUILT
 }
 
 build_image() {
@@ -212,7 +221,7 @@ cmd_remove() {
   if id $USER_NAME >/dev/null 2>&1; then
     as_user podman rm -a -f >/dev/null 2>&1 || true
   fi
-  rm -f $UNIT $FW_UNIT $FW_FILE $BIN
+  rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT
   systemctl daemon-reload
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page removed' >/dev/null || true
   cat <<EOF

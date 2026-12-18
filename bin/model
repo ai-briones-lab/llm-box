@@ -18,12 +18,13 @@ UD-IQ2_XXS 11.9 23.4'
 
 usage() {
   cat <<'EOF'
-model list                     models the router knows, and the sizes of Qwen 4 that fit this machine
+model list                     models the router knows, and the models of llm-box with what fits this machine
 model get NAME                 download a model, then load it
                                qwen4: the largest size of Qwen 4 that fits this machine;
                                qwen4:SIZE: that size (model list shows them);
+                               lfm2.5-24b-a2b: fast on a machine without a graphics card;
                                another section of models.ini, or a Hugging Face
-                               repository: owner/repo[:quant], e.g. ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M
+                               repository: owner/repo[:quant], e.g. unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 model load NAME                load a model (the one loaded before is unloaded)
 model unload NAME              free the memory
 model rm owner/repo[:quant]    delete a downloaded model
@@ -108,18 +109,56 @@ EOF
 
 # Writes the [qwen4] section with QUANT: a new section, or the hf-repo line of the one there.
 write_qwen4() {
-  local new
   if [ -n "$(ini_quant)" ]; then
-    new=$(awk -v repo="$QWEN4_REPO:$1" '/^\[/ {in4 = ($0 == "[qwen4]")}
-      in4 && /^hf-repo *=/ {print "hf-repo = " repo; next} {print}' "$INI")
+    save_ini "$(awk -v repo="$QWEN4_REPO:$1" '/^\[/ {in4 = ($0 == "[qwen4]")}
+      in4 && /^hf-repo *=/ {print "hf-repo = " repo; next} {print}' "$INI")"
   else
-    new="$(cat "$INI")"$'\n'"$(qwen4_section "$1")"
+    save_ini "$(cat "$INI")"$'\n'"$(qwen4_section "$1")"
   fi
-  if [ -w "$INI" ]; then printf '%s\n' "$new" > "$INI"
+}
+
+save_ini() {
+  if [ -w "$INI" ]; then printf '%s\n' "$1" > "$INI"
   else
     echo "Writing the choice in $INI (needs sudo)."
-    printf '%s\n' "$new" | sudo tee "$INI" >/dev/null
+    printf '%s\n' "$1" | sudo tee "$INI" >/dev/null
   fi
+}
+
+# Other models with settings of their own: NAME REPO:QUANT MEMORY_GB DOWNLOAD_GB, then a note.
+OTHER_MODELS='lfm2.5-24b-a2b LiquidAI/LFM2.5-24B-A2B-GGUF:Q4_K_M 14.5 14.5 fast without a card (LFM licence)'
+
+other_section() { # the models.ini section of a model of OTHER_MODELS
+  case $1 in
+    lfm2.5-24b-a2b) cat <<'EOF'
+
+; LFM2.5-24B-A2B (Liquid AI, LFM Open License v1.0: free below 10 M$ of yearly revenue).
+; A mixture of experts with 2B active parameters: fast on a processor alone (measured on a
+; Mac Pro 6,1 without card: about 12 tokens/s written, 30 read, good French answers).
+; Thinking off: "reasoning = off" alone is ignored by LFM, the budget 0 stops it.
+[lfm2.5-24b-a2b]
+hf-repo = LiquidAI/LFM2.5-24B-A2B-GGUF:Q4_K_M
+load-mode = mmap
+c = 32768
+reasoning = off
+reasoning-budget = 0
+EOF
+    ;;
+  esac
+}
+
+# model get NAME for a model of OTHER_MODELS: writes its section the first time.
+add_other() {
+  local memory ram card
+  memory=$(awk -v n="$1" '$1 == n {print $3}' <<<"$OTHER_MODELS")
+  [ -n "$memory" ] || return 0
+  grep -q "^\[$1\]" "$INI" 2>/dev/null && return 0
+  ram=$(ram_gb); card=$(card_gb)
+  if [ "$(runs_on "$memory" "$ram" "${card:-0}")" = 'too big' ]; then
+    fail "$1 needs about $memory GB and does not fit $ram GB of RAM$( [ "${card:-0}" = 0 ] || echo " and a $card GB card") (model list)"
+  fi
+  save_ini "$(cat "$INI")"$'\n'"$(other_section "$1")"
+  api "$URL/models?reload=1" >/dev/null
 }
 
 # model get qwen4[:QUANT]: decides the size and writes it in models.ini before the download.
@@ -143,22 +182,27 @@ choose_qwen4() {
   api "$URL/models?reload=1" >/dev/null
 }
 
-qwen4_table() {
-  local ram card best cur quant resident download where mark
+catalogue_table() {
+  local ram card best cur quant resident download where mark name repo note
   ram=$(ram_gb); card=$(card_gb); cur=$(ini_quant)
   best=$(pick_qwen4_quant "$ram" "${card:-0}"); best=${best%% *}
-  if [ "$card" = 0 ]; then echo "Qwen 4 on this machine (RAM $ram GB, no graphics card in use):"
-  elif [ -n "$card" ]; then echo "Qwen 4 on this machine (RAM $ram GB, card $card GB):"
-  else echo "Qwen 4 on this machine (RAM $ram GB, card memory unknown: driver not working?):"; fi
+  if [ "$card" = 0 ]; then echo "Models for this machine (RAM $ram GB, no graphics card in use):"
+  elif [ -n "$card" ]; then echo "Models for this machine (RAM $ram GB, card $card GB):"
+  else echo "Models for this machine (RAM $ram GB, card memory unknown: driver not working?):"; fi
   printf '  %-22s %7s %9s  %-16s\n' NAME 'MEMORY' 'DOWNLOAD' 'RUNS ON'
   while read -r quant resident download; do
     if [ -n "$card" ]; then where=$(runs_on "$resident" "$ram" "$card"); else where='?'; fi
     mark=''
-    [ "$quant" != "$best" ] || [ -z "$card" ] || mark='largest that fits'
+    [ "$quant" != "$best" ] || [ -z "$card" ] || mark='largest Qwen 4 that fits'
     [ "$quant" != "$cur" ] || mark="in use${mark:+, $mark}"
     printf '  %-22s %5s GB %6s GB  %-16s %s\n' "qwen4:$quant" "$resident" "$download" "$where" "$mark"
   done <<<"$QWEN4_QUANTS"
-  echo '  "card" is fastest; "+ RAM" works, slower. Choose: model get qwen4 (largest that fits) or qwen4:NAME'
+  while read -r name repo resident download note; do
+    if [ -n "$card" ]; then where=$(runs_on "$resident" "$ram" "$card"); else where='?'; fi
+    grep -q "^\[$name\]" "$INI" 2>/dev/null && note="added; $note"
+    printf '  %-22s %5s GB %6s GB  %-16s %s\n' "$name" "$resident" "$download" "$where" "$note"
+  done <<<"$OTHER_MODELS"
+  echo '  "card" is fastest; "+ RAM" works, slower. Get one: model get NAME (model get qwen4: the largest that fits)'
 }
 
 # Follow the router's events for one model until it is loaded, downloaded, or has failed.
@@ -209,11 +253,11 @@ main() {
       else
         echo "The model service does not answer on $URL (systemctl status llama)."
       fi
-      echo; qwen4_table ;;
+      echo; catalogue_table ;;
     get)
       [ -n "$name" ] || fail 'which model? (model help)'
       up
-      if [[ $name == qwen4 || $name == qwen4:* ]]; then choose_qwen4 "$name"; name=qwen4; fi
+      if [[ $name == qwen4 || $name == qwen4:* ]]; then choose_qwen4 "$name"; name=qwen4; else add_other "$name"; fi
       if [ -z "$(state "$name")" ]; then
         [[ $name == */* ]] || fail "$name is neither a section of $INI nor an owner/repo name"
         follow "$name" downloaded &

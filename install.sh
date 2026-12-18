@@ -242,6 +242,11 @@ install_node() {
 
 # Pi is the coding agent with built-in support for the llama.cpp router (/llama, /model).
 # It asks no permission before running commands, hence the separate user without sudo.
+# Without a graphics card LFM2.5-24B-A2B is the faster agent; with one, Qwen 4.
+default_model() {
+  if [ "$BACKEND" = cpu ] && [ "$(runs_on 14.5 "$(ram_gb)" 0)" != 'too big' ]; then echo lfm2.5-24b-a2b; else echo qwen4; fi
+}
+
 install_agent() {
   install_node
   npm install --global --prefix /usr/local --ignore-scripts --no-fund --no-audit @earendil-works/pi-coding-agent
@@ -252,7 +257,7 @@ install_agent() {
   local settings=/home/agent/.pi/agent/settings.json
   if [ ! -e $settings ]; then
     install -d -o agent -g agent /home/agent/.pi /home/agent/.pi/agent
-    printf '{\n  "defaultProvider": "llama.cpp",\n  "defaultModel": "qwen4"\n}\n' > $settings
+    printf '{\n  "defaultProvider": "llama.cpp",\n  "defaultModel": "%s"\n}\n' "$(default_model)" > $settings
     chown agent:agent $settings
   fi
 }
@@ -312,12 +317,19 @@ main() {
     fi
     echo 'Then:'
   fi
+  local first; first=$(default_model)
   cat <<EOF
-  model list           the sizes of Qwen 4 and which ones fit this machine
-  model get qwen4      chooses the largest size that fits, downloads it (23 to 36 GB) and loads it
+  model list           the models and what fits this machine
+EOF
+  if [ "$first" = qwen4 ]; then
+    echo '  model get qwen4      chooses the largest size that fits, downloads it (23 to 36 GB) and loads it'
+  else
+    echo '  model get lfm2.5-24b-a2b   downloads (14.5 GB) and loads the model made for machines without a card'
+  fi
+  cat <<EOF
   model status         service, card memory, disk
   agent-shell          a terminal as user 'agent' inside tmux; start the agent with: pi
-                       (the first time, type /model in Pi and press Enter on qwen4)
+                       (the first time, type /model in Pi and press Enter on $first)
 From your own computer:  ssh -L $PORT:127.0.0.1:$PORT <this machine>  then open http://127.0.0.1:$PORT
 EOF
 }

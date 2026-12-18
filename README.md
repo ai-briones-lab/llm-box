@@ -35,6 +35,9 @@ measures the loaded model.
    with 16 GB; without a card, 4-bit from 29 GB of RAM; none below 16 GB).
    `model get qwen4:UD-IQ3_XXS` chooses a size by hand; `model list` shows them all, with
    what each runs on here (card, card + RAM, processor + RAM, too big).
+   Without a graphics card, `model get lfm2.5-24b-a2b` is faster: LFM2.5-24B-A2B (Liquid AI,
+   14.5 GB, 2B active parameters; about 12 tokens/s on a Mac Pro 6,1 processor; LFM Open
+   License, free below 10 M$ of yearly revenue). It is then the agent's first model.
 5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
    and a user `agent` without sudo to run it.
 
@@ -50,10 +53,10 @@ llama.cpp build.
 ```sh
 model list                # models of the service; Qwen 4 sizes for this machine
 model get qwen4:UD-IQ2_XXS   # another size of Qwen 4 (writes it in models.ini, may ask sudo)
-model get ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M   # any GGUF repository on Hugging Face
+model get unsloth/gemma-4-E4B-it-GGUF:Q4_K_M   # any GGUF repository on Hugging Face
 model load qwen4          # switch model
 model ask qwen4 "Bonjour ?"
-model rm ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M
+model rm unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 model status
 ```
 

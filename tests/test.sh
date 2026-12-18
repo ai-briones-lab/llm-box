@@ -76,9 +76,9 @@ in_model cuda 32 10 choose_qwen4 qwen4:UD-IQ2_XXS >/dev/null
 check 'get qwen4:SIZE changes the size in the same section' "hf-repo = $QWEN4_REPO:UD-IQ2_XXS|1|1" \
   "$(hf_repo)|$(grep -c '^\[qwen4\]' "$mt/models.ini")|$(grep -c '^c = 32768' "$mt/models.ini")"
 check 'an unknown size is refused' 1 "$(in_model cuda 32 10 choose_qwen4 qwen4:Q9 | grep -c 'has no size Q9')"
-check 'the table marks the size in use and the largest that fits' 'card + RAM largest that fits|card + RAM in use' \
-  "$(in_model cuda 32 10 qwen4_table | awk '/qwen4:UD-Q4_K_XL|qwen4:UD-IQ2_XXS/ {$1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print}' | paste -sd'|')"
-check 'the CPU build counts no card' 1 "$(in_model cpu 32 10 qwen4_table | grep -c 'no graphics card in use')"
+check 'the table marks the size in use and the largest that fits' 'card + RAM largest Qwen 4 that fits|card + RAM in use' \
+  "$(in_model cuda 32 10 catalogue_table | awk '/qwen4:UD-Q4_K_XL|qwen4:UD-IQ2_XXS/ {$1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print}' | paste -sd'|')"
+check 'the CPU build counts no card' 1 "$(in_model cpu 32 10 catalogue_table | grep -c 'no graphics card in use')"
 printf 'version = 1\n[*]\n' > "$mt/models.ini"
 check 'an unreadable card stops the automatic choice' 1 "$(in_model cuda 32 '' choose_qwen4 qwen4 | grep -c 'driver not working')"
 in_model cuda 32 '' choose_qwen4 qwen4:UD-IQ3_XXS >/dev/null
@@ -86,6 +86,17 @@ check 'but a size can still be given' "hf-repo = $QWEN4_REPO:UD-IQ3_XXS" "$(hf_r
 printf 'version = 1\n[*]\n' > "$mt/models.ini"
 check 'a machine too small for Qwen 4 is told so' 1 "$(in_model cpu 8 '' choose_qwen4 qwen4 | grep -c 'no size of Qwen 4 fits')"
 check 'and nothing is written' '' "$(hf_repo)"
+printf 'version = 1\n[*]\n' > "$mt/models.ini"
+check 'LFM is refused where it does not fit' '1|0' \
+  "$(in_model cpu 16 '' add_other lfm2.5-24b-a2b | grep -c 'does not fit')|$(grep -c '^\[lfm' "$mt/models.ini")"
+in_model cpu 32 '' add_other lfm2.5-24b-a2b >/dev/null; in_model cpu 32 '' add_other lfm2.5-24b-a2b >/dev/null
+check 'get lfm2.5-24b-a2b adds its section once, with thinking cut' '1|1|hf-repo = LiquidAI/LFM2.5-24B-A2B-GGUF:Q4_K_M' \
+  "$(grep -c '^\[lfm2.5-24b-a2b\]' "$mt/models.ini")|$(grep -c '^reasoning-budget = 0' "$mt/models.ini")|$(hf_repo)"
+check 'the table shows LFM on the processor, added' 1 "$(in_model cpu 32 '' catalogue_table | grep -c '^  lfm2.5-24b-a2b .*processor + RAM *added; fast without a card')"
+check 'a name outside the catalogue is left to the router' '' "$(in_model cpu 32 '' add_other other/repo:Q4)"
+check 'without a card the agent starts on LFM' lfm2.5-24b-a2b "$(BACKEND=cpu RAM_GB=32; default_model)"
+check 'unless LFM does not fit' qwen4 "$(BACKEND=cpu RAM_GB=16; default_model)"
+check 'with a card the agent starts on Qwen 4' qwen4 "$(BACKEND=cuda RAM_GB=64; default_model)"
 rm -rf "$mt"
 
 two='Available devices:

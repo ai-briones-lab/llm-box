@@ -14,7 +14,7 @@ use tokio::{
     sync::{Notify, broadcast, mpsc},
 };
 
-use crate::{App, llama};
+use crate::{App, llama, sessions};
 
 /// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused.
 pub const ALLOWED: &[&str] = &[
@@ -29,11 +29,36 @@ pub const ALLOWED: &[&str] = &[
     "new_session",
     "compact",
     "get_session_stats",
+    "switch_session",
 ];
+
+/// A page's command as it goes to Pi. `switch_session` names a file of the project's sessions
+/// folder (`session`), never a path: Pi would open any file it is given.
+pub fn check(text: &str, sessions_dir: &str) -> Result<Value, String> {
+    let mut v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+    if !ALLOWED.contains(&kind) {
+        return Err(format!("command '{kind}' is not allowed from the page"));
+    }
+    if kind == "switch_session" {
+        let file = v.get("session").and_then(Value::as_str).unwrap_or("");
+        if !sessions::valid_file(file) {
+            return Err(format!("'{file}' is not a conversation of this project"));
+        }
+        let mut cmd = json!({"type": kind, "sessionPath": format!("{sessions_dir}/{file}")});
+        if let Some(id) = v.get("id") {
+            cmd["id"] = id.clone();
+        }
+        v = cmd;
+    }
+    Ok(v)
+}
 
 pub struct Agent {
     pub events: broadcast::Sender<String>,
     input: mpsc::Sender<String>,
+    /// Pi's sessions folder as Pi sees it (in the container, or on this machine).
+    sessions_dir: String,
     status: Mutex<String>,
     kill: Notify,
 }
@@ -51,11 +76,7 @@ impl Agent {
 
     /// Checks a page's command and queues it for Pi. The error is for that page only.
     pub async fn send(&self, text: &str) -> Result<(), String> {
-        let v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
-        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-        if !ALLOWED.contains(&kind) {
-            return Err(format!("command '{kind}' is not allowed from the page"));
-        }
+        let v = check(text, &self.sessions_dir)?;
         self.input
             .send(v.to_string())
             .await
@@ -88,6 +109,7 @@ impl Agents {
         let agent = Arc::new(Agent {
             events,
             input,
+            sessions_dir: format!("{}/sessions", app.runtime.agent_dir(&app.store, project)),
             status: Mutex::new(status_line("starting", "")),
             kill: Notify::new(),
         });
@@ -226,4 +248,33 @@ async fn run_pi(
         if tail.is_empty() { "" } else { ": " },
         tail.join(" | ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_session_takes_a_file_of_the_sessions_folder() {
+        let v = check(
+            r#"{"type":"switch_session","id":"r1","session":"2026_x.jsonl","sessionPath":"/etc/passwd"}"#,
+            "/agent/sessions",
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"type": "switch_session", "id": "r1", "sessionPath": "/agent/sessions/2026_x.jsonl"})
+        );
+        for bad in [
+            r#"{"type":"switch_session","session":"../key.jsonl"}"#,
+            r#"{"type":"switch_session","sessionPath":"/etc/passwd"}"#,
+            r#"{"type":"bash","command":"ls"}"#,
+        ] {
+            assert!(check(bad, "/agent/sessions").is_err(), "{bad}");
+        }
+        assert_eq!(
+            check(r#"{"type":"abort"}"#, "/s").unwrap(),
+            json!({"type": "abort"})
+        );
+    }
 }

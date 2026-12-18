@@ -7,6 +7,7 @@ mod auth;
 mod llama;
 mod projects;
 mod runtime;
+mod sessions;
 mod terminal;
 
 use std::{io, path::PathBuf, sync::Arc};
@@ -131,6 +132,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/start", post(start_project))
         .route("/api/projects/{name}/stop", post(stop_project))
         .route("/api/projects/{name}/files", get(list_files))
+        .route("/api/projects/{name}/sessions", get(list_sessions))
         .route("/api/projects/{name}/view", get(view_base))
         .route("/api/projects/{name}/agent", get(agent_socket))
         .route("/api/projects/{name}/terminal", get(terminal_socket))
@@ -411,6 +413,22 @@ async fn list_files(
             Json(json!({"path": q.path.trim_matches('/'), "entries": entries})).into_response()
         }
         Err(e) => io_error(e),
+    }
+}
+
+async fn list_sessions(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    let dir = app.store.agent_dir(&name).join("sessions");
+    let cwd = match app.runtime.work_dir(&app.store, &name) {
+        Ok(c) => c,
+        Err(e) => return io_error(e),
+    };
+    match tokio::task::spawn_blocking(move || sessions::list(&dir, &cwd)).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => io_error(e),
+        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

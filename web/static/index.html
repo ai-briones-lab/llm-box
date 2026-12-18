@@ -35,6 +35,12 @@
       <p class="empty">Choose or create a project on the left.</p>
     </div>
     <div class="status-line">
+      <button id="history-btn" type="button" class="link-btn" disabled aria-expanded="false" aria-controls="history-panel">Conversations</button>
+      <div id="history-panel" class="history-panel" hidden role="dialog" aria-label="Conversations">
+        <div class="up-head"><strong>Conversations of this project</strong></div>
+        <ul id="history-list" class="history-list"></ul>
+        <div class="up-actions"><button id="history-new" type="button" class="small">New conversation</button></div>
+      </div>
       <span id="busy" class="busy" hidden><span class="spinner"></span> working…</span>
       <button id="usage" type="button" class="usage" hidden aria-expanded="false" aria-controls="usage-panel" title="What fills the model's context"><span class="meter"><span id="usage-bar"></span></span><span id="usage-text"></span></button>
       <span id="conn" class="conn"></span>

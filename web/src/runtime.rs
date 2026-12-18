@@ -210,6 +210,14 @@ impl Runtime {
         }
     }
 
+    /// The project's folder as Pi sees it, which Pi records in each session file.
+    pub fn work_dir(&self, store: &Store, project: &str) -> io::Result<String> {
+        match self {
+            Runtime::Local { .. } => Ok(store.project_dir(project)?.display().to_string()),
+            Runtime::Podman(_) => Ok(WORK_DIR_IN_CONTAINER.into()),
+        }
+    }
+
     /// A command run in the project: in its container, or in its folder.
     pub fn exec(
         &self,

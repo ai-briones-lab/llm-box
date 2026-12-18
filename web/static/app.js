@@ -21,6 +21,7 @@ const state = {
   filesPath: '',
   busy: false,
   currentModel: null,
+  sessionFile: null,  // file name of the conversation Pi has open
   models: {},        // id -> {id, loaded, context, compact_at} from the router
 };
 
@@ -278,6 +279,10 @@ const chat = {
       if (mine || !rec.id) sysLine(`${kind || 'command'} failed: ${rec.error || 'unknown error'}`, true);
       return;
     }
+    // Another page changed the conversation: Pi is shared, follow it.
+    if (!mine && (kind === 'new_session' || kind === 'switch_session')) {
+      this.send({ type: 'get_messages' }); this.send({ type: 'get_state' }); return;
+    }
     if (!mine) return;
     if (rec.id === usage.req) { usage.req = null; usage.messages = (rec.data || {}).messages || []; renderUsagePanel(); return; }
     const data = rec.data || {};
@@ -286,10 +291,13 @@ const chat = {
     else if (kind === 'get_state') {
       if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; setModelSelect(data.model.id); }
       setBusy(!!data.isStreaming);
+      state.sessionFile = (data.sessionFile || '').split('/').pop();
     } else if (kind === 'set_model') {
       if (data.id) { state.currentModel = data.id; setModelSelect(data.id); sysLine(`Model: ${data.id}`); this.send({ type: 'get_session_stats' }); }
-    } else if (kind === 'new_session') {
+    } else if (kind === 'new_session' || kind === 'switch_session') {
+      if (data.cancelled) return;
       this.send({ type: 'get_messages' });
+      this.send({ type: 'get_state' });
     }
   },
 
@@ -654,18 +662,83 @@ function closeUsagePanel() {
   $('usage').setAttribute('aria-expanded', 'false');
 }
 $('usage').addEventListener('click', () => (usage.open ? closeUsagePanel() : openUsagePanel()));
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && usage.open) closeUsagePanel(); });
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape') return;
+  if (usage.open) closeUsagePanel();
+  if (histPanel.open) closeHistory();
+});
 document.addEventListener('click', (ev) => {
   if (usage.open && !ev.target.closest('#usage-panel, #usage')) closeUsagePanel();
+  if (histPanel.open && !ev.target.closest('#history-panel, #history-btn')) closeHistory();
 });
 $('up-compact-btn').addEventListener('click', () => {
   $('up-compact-btn').disabled = true;
   chat.send({ type: 'compact' });
 });
+// ---------- Earlier conversations ----------
+// Pi keeps each conversation in a file; the server lists them, and Pi reopens the one chosen.
+const histPanel = { open: false };
+
+function shortDate(iso, secs) {
+  const d = iso ? new Date(iso) : new Date(secs * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const today = new Date().toDateString() === d.toDateString();
+  return today
+    ? `today ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+    : d.toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+
+async function loadHistory() {
+  const list = $('history-list');
+  list.replaceChildren(el('li', 'hist-note', 'Loading…'));
+  let items;
+  try { items = await api(`/api/projects/${encodeURIComponent(state.current)}/sessions`); }
+  catch (e) { list.replaceChildren(el('li', 'hist-note bad', `Could not list them: ${e.message}`)); return; }
+  list.replaceChildren();
+  if (!items.length) { list.append(el('li', 'hist-note', 'No conversation yet.')); return; }
+  for (const it of items) {
+    const li = el('li');
+    const b = el('button', 'hist-item');
+    b.type = 'button';
+    const current = it.file === state.sessionFile;
+    b.append(el('span', 'hist-title', it.name || it.first || '(no text)'),
+      el('span', 'hist-meta', `${shortDate(it.started, it.modified)} · ${plural(it.messages, 'message')}${current ? ' · open now' : ''}`));
+    if (current) b.classList.add('current');
+    b.disabled = current || state.busy;
+    if (state.busy && !current) b.title = 'Wait until the agent has finished';
+    b.addEventListener('click', () => {
+      closeHistory();
+      sysLine('Opening an earlier conversation…');
+      chat.send({ type: 'switch_session', session: it.file });
+    });
+    li.append(b);
+    list.append(li);
+  }
+}
+function openHistory() {
+  if (!state.current) return;
+  histPanel.open = true;
+  $('history-panel').hidden = false;
+  $('history-btn').setAttribute('aria-expanded', 'true');
+  loadHistory();
+}
+function closeHistory() {
+  histPanel.open = false;
+  $('history-panel').hidden = true;
+  $('history-btn').setAttribute('aria-expanded', 'false');
+}
+$('history-btn').addEventListener('click', () => (histPanel.open ? closeHistory() : openHistory()));
+$('history-new').addEventListener('click', () => {
+  closeHistory();
+  chat.send({ type: 'new_session' });
+});
+
 function setComposer(on) {
   $('input').disabled = !on;
   $('send-btn').disabled = !on;
   $('new-conv-btn').disabled = !on;
+  $('history-btn').disabled = !on;
+  if (!on) closeHistory();
 }
 
 $('composer').addEventListener('submit', (ev) => {

@@ -473,3 +473,34 @@ async fn terminal_runs_a_shell_in_the_project() {
         .status();
     assert!(found, "terminal output: {seen:?}");
 }
+
+#[tokio::test]
+async fn earlier_conversations_are_listed() {
+    let e = env().await;
+    e.app.store.create("site", Settings::default()).unwrap();
+    let (s, _, body) = call(&e.app, get("/api/projects/site/sessions", Some(&e.key))).await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, "[]"));
+    let dir = e.app.store.agent_dir("site").join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("2026-01-01T10-00-00-000Z_a.jsonl"),
+        r#"{"type":"message","message":{"role":"user","content":"hello"}}"#,
+    )
+    .unwrap();
+    let (_, _, body) = call(&e.app, get("/api/projects/site/sessions", Some(&e.key))).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v[0]["first"], "hello");
+    assert_eq!(v[0]["file"], "2026-01-01T10-00-00-000Z_a.jsonl");
+    assert_eq!(
+        call(&e.app, get("/api/projects/site/sessions", None))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&e.app, get("/api/projects/nope/sessions", Some(&e.key)))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}

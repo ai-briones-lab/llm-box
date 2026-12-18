@@ -340,3 +340,28 @@ details.tool pre {
 .p-reserve { background: repeating-linear-gradient(135deg, var(--border) 0 3px, transparent 3px 6px); }
 .sw.p-free { border: 1px solid var(--border); }
 details.tool.summary > summary { font-style: italic; }
+
+/* Earlier conversations, opened from the status line */
+.link-btn { background: none; border: 0; padding: 0 2px; color: var(--accent); font-size: 13px; }
+.link-btn:disabled { color: var(--muted); }
+.history-panel {
+  position: absolute; left: 12px; bottom: calc(100% + 4px); z-index: 20;
+  width: min(420px, calc(100vw - 24px)); max-height: min(60vh, 480px); overflow-y: auto;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: 0 6px 24px rgb(0 0 0 / .18);
+  padding: 12px 14px; font-size: 13px;
+}
+.history-list { list-style: none; margin: 8px 0; padding: 0; }
+.hist-item {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%;
+  text-align: left; background: none; border: 1px solid transparent; padding: 6px 8px; margin: 2px 0;
+}
+.hist-item:hover:not(:disabled) { background: var(--surface-2); border-color: var(--border); }
+.hist-item:disabled { opacity: 1; cursor: default; }
+.hist-item:disabled:not(.current) { opacity: .5; }
+.hist-item.current { border-color: var(--accent); }
+.hist-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.hist-meta { color: var(--muted); font-size: 12px; }
+.hist-note { color: var(--muted); padding: 6px 0; }
+.hist-note.bad { color: var(--danger); }

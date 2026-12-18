@@ -109,6 +109,43 @@ check 'SmolLM3 and Apertus fit a machine of 8 GB, OLMo does not' 'processor + RA
   "$(in_model cpu 8 '' catalogue_table | awk '$1 ~ /^(smollm3-3b|apertus-4b|olmo3-7b)$/ {print $6, $7, $8}' | sed 's/ *$//; s/^too big.*/too big/' | paste -sd'|')"
 rm -rf "$mt"
 
+# model get qwen4-abliterated: a stand-in Hugging Face (file://) and a stand-in cache.
+at=$(mktemp -d); shard=Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliterated-00001-of-00002.gguf
+mkdir -p "$at/hf/$ABLIT_REPO/resolve/main" "$at/hf/$QWEN4_REPO/resolve/main/UD-IQ4_XS" "$at/models" "$at/cache"
+for q in IQ3_S IQ2_S; do echo "shard $q" > "$at/hf/$ABLIT_REPO/resolve/main/Qwen4-35B-A3B-GSQ-RCO-$q-abliterated-00001-of-00002.gguf"; done
+echo table > "$at/hf/$QWEN4_REPO/resolve/main/$QWEN4_TABLE"
+printf 'version = 1\n[*]\nparallel = 1\n' > "$at/models.ini"
+in_ablit() { # in_ablit RAM CARD COMMAND...
+  local ram=$1 card=$2; shift 2
+  (INI=${AINI:-$at/models.ini} RAM_GB=$ram VRAM_GB=$card MODELS_DIR=$at/models HF_CACHE=$at/cache HF=file://$at/hf
+   as_llm() { "$@"; }; api() { :; }
+   lfs_sha() { if [ -n "${BAD_SUM:-}" ]; then echo 0000; else sha256sum < "$at/hf/$1/resolve/main/$2" | cut -d' ' -f1; fi; }
+   "$@") 2>&1
+}
+out=$(BAD_SUM=1 in_ablit 16 11 get_abliterated qwen4-abliterated) || true
+check 'a file that does not match its checksum is refused and deleted' '1|0|0' \
+  "$(grep -c 'does not match its checksum' <<<"$out")|$(ls "$at/models" | wc -l)|$(grep -c abliterated "$at/models.ini")"
+out=$(in_ablit 16 11 get_abliterated qwen4-abliterated)
+check 'get qwen4-abliterated takes the largest size that fits 16 GB + an 11 GB card' "IQ3_S|model = $at/models/$shard" \
+  "$(in_ablit 16 11 ablit_quant)|$(grep '^model = ' "$at/models.ini")"
+check 'without Qwen 4 here the n-gram table is downloaded beside it' 'table' "$(cat "$at/models/${shard/00001-of/00002-of}")"
+check 'its section has the settings of Qwen 4' '1|1' "$(grep -c '^\[qwen4-abliterated\]' "$at/models.ini")|$(grep -c '^lazy-mode = on' "$at/models.ini")"
+mkdir -p "$at/cache/hub/m/blobs" "$at/cache/hub/m/snapshots/1/UD-IQ4_XS"
+echo 'table of qwen4' > "$at/cache/hub/m/blobs/abc"
+ln -s ../../../blobs/abc "$at/cache/hub/m/snapshots/1/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+rm "$at/hf/$QWEN4_REPO/resolve/main/$QWEN4_TABLE"
+out=$(in_ablit 16 11 get_abliterated qwen4-abliterated:IQ2_S)
+check 'another size reuses the table of the Qwen 4 already here, as a hard link' 'table of qwen4|2' \
+  "$(cat "$at/models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00002-of-00002.gguf")|$(stat -c %h "$at/cache/hub/m/blobs/abc")"
+check 'and changes only the model line of the section' 'IQ2_S|1' "$(in_ablit 16 11 ablit_quant)|$(grep -c '^\[qwen4-abliterated\]' "$at/models.ini")"
+in_ablit 16 11 get_abliterated qwen4-abliterated >/dev/null
+check 'get without a size keeps the size chosen' IQ2_S "$(in_ablit 16 11 ablit_quant)"
+check 'an unknown size is refused' 1 "$(in_ablit 16 11 get_abliterated qwen4-abliterated:Q9 | grep -c 'has no size Q9')"
+check 'a machine too small is told so' 1 "$(AINI=$at/none in_ablit 8 0 get_abliterated qwen4-abliterated | grep -c 'no size of qwen4-abliterated fits')"
+check 'the table lists its sizes, the one in use marked' '3|1' \
+  "$(in_ablit 16 11 catalogue_table | grep -c '^  qwen4-abliterated:')|$(in_ablit 16 11 catalogue_table | grep -c '^  qwen4-abliterated:IQ2_S .*in use; fewer refusals (SC117)')"
+rm -rf "$at"
+
 two='Available devices:
   Vulkan0: Intel(R) UHD Graphics 630 (CML GT2) (31935 MiB, 31000 MiB free)
   Vulkan1: AMD Radeon Pro WX 9100 (RADV VEGA10) (16368 MiB, 16100 MiB free)'

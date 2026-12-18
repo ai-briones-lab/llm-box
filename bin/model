@@ -16,12 +16,26 @@ UD-IQ3_XXS 17.2 28.7
 UD-IQ2_M 15.1 26.6
 UD-IQ2_XXS 11.9 23.4'
 
+# Qwen 4 with fewer refusals ("abliterated", SC117, Apache 2.0), made from ISTA-DASLab's GSQ-RCO
+# quants: name, size in GB (card + RAM), size of the file in GB. Only the first file of each size
+# is published; the second, the n-gram table, is the one of any unsloth Qwen 4 size.
+ABLIT_REPO=SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF
+ABLIT_QUANTS='IQ3_S 16.6 16.6
+IQ3_XXS 15.5 15.5
+IQ2_S 13.4 13.4'
+QWEN4_TABLE=UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+QWEN4_TABLE_GB=11.5
+MODELS_DIR=${MODELS_DIR:-/srv/llm/models}
+HF_CACHE=${HF_CACHE:-/srv/llm/huggingface}
+HF=${HF_URL:-https://huggingface.co}
+
 usage() {
   cat <<'EOF'
 model list                     models the router knows, and the models of llm-box with what fits this machine
 model get NAME                 download a model, then load it
                                qwen4: the largest size of Qwen 4 that fits this machine;
                                qwen4:SIZE: that size (model list shows them);
+                               qwen4-abliterated[:SIZE]: Qwen 4 with fewer refusals (SC117);
                                lfm2.5-24b-a2b: fast on a machine without a graphics card;
                                smollm3-3b, apertus-4b, olmo3-7b, apertus-8b, olmo31-32b: fully open;
                                another section of models.ini, or a Hugging Face
@@ -250,6 +264,99 @@ choose_qwen4() {
   api "$URL/models?reload=1" >/dev/null
 }
 
+# Files of the model service are the user llm's.
+as_llm() {
+  if [ "$(id -un)" = llm ]; then "$@"
+  elif [ "$(id -u)" = 0 ]; then runuser -u llm -- "$@"
+  else sudo -u llm "$@"; fi
+}
+
+# sha256 of a file of a Hugging Face repository, from its listing: lfs_sha REPO PATH
+lfs_sha() {
+  local dir=${2%/*}; [ "$dir" != "$2" ] || dir=''
+  curl -fsS --max-time 60 "$HF/api/models/$1/tree/main${dir:+/$dir}" |
+    jq -r --arg p "$2" '.[] | select(.path == $p) | .lfs.oid // empty'
+}
+
+# fetch REPO PATH DEST: downloads (resumes a .part file), checks the sha256, then moves it in place.
+fetch() {
+  local sha
+  as_llm test -e "$3" && return 0
+  sha=$(lfs_sha "$1" "$2") && [ -n "$sha" ] || fail "cannot read the checksum of $2 on Hugging Face"
+  echo "Downloading $2 ($1)"
+  as_llm curl -fL -# -C - --retry 3 -o "$3.part" "$HF/$1/resolve/main/$2" ||
+    fail "download of $2 failed: run the same command again to resume"
+  echo 'Checking the file'
+  [ "$(as_llm sha256sum "$3.part" | cut -d' ' -f1)" = "$sha" ] ||
+    { as_llm rm -f "$3.part"; fail "$2 does not match its checksum: deleted, run the same command again"; }
+  as_llm mv "$3.part" "$3"
+}
+
+ablit_quant() { # the size in the [qwen4-abliterated] section, empty if there is none
+  awk '/^\[/ {s = ($0 == "[qwen4-abliterated]")} s && /^model *=/ {
+    if (match($0, /GSQ-RCO-[A-Z0-9_]+-abliterated/)) print substr($0, RSTART + 8, RLENGTH - 20) }' "$INI" 2>/dev/null
+}
+
+ablit_section() { # ablit_section MODEL_FILE
+  cat <<END
+
+; Qwen 4 with fewer refusals ($ABLIT_REPO, Apache 2.0; a research release:
+; check important answers). Written by "model get qwen4-abliterated"; the second file next to
+; it is the n-gram table of unsloth's Qwen 4 (a hard link when Qwen 4 is there).
+[qwen4-abliterated]
+model = $1
+load-mode = mmap
+lazy-mode = on
+c = 32768
+temp = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0.0
+END
+}
+
+# model get qwen4-abliterated[:QUANT]: chooses the size, downloads its file and the table, and
+# writes the section (only the model line when the size changes).
+get_abliterated() {
+  local want=${1#qwen4-abliterated} cur ram card resident first table found
+  want=${want#:}
+  cur=$(ablit_quant)
+  ram=$(ram_gb); card=$(card_gb)
+  if [ -z "$want" ]; then
+    if [ -n "$cur" ]; then want=$cur
+    else
+      [ -n "$card" ] || fail "cannot read the graphics card's memory (driver not working? llm-box report), or choose a size: model list"
+      while read -r want resident _; do
+        [ "$(runs_on "$resident" "$ram" "$card")" = 'too big' ] || break
+        want=''
+      done <<<"$ABLIT_QUANTS"
+      [ -n "$want" ] || fail "no size of qwen4-abliterated fits $ram GB of RAM$( [ "$card" = 0 ] || echo " and a $card GB card") (model list)"
+      echo "RAM $ram GB, card $card GB: qwen4-abliterated $want ($(runs_on "$resident" "$ram" "$card"))."
+    fi
+  fi
+  grep -q "^$want " <<<"$ABLIT_QUANTS" || fail "qwen4-abliterated has no size $want (model list)"
+  first="Qwen4-35B-A3B-GSQ-RCO-$want-abliterated-00001-of-00002.gguf"
+  table="$MODELS_DIR/${first/00001-of/00002-of}"
+  as_llm install -d "$MODELS_DIR"
+  fetch "$ABLIT_REPO" "$first" "$MODELS_DIR/$first"
+  if ! as_llm test -e "$table"; then
+    found=$(as_llm find "$HF_CACHE" -name 'Qwen4-35B-A3B-UD-*-00002-of-00002.gguf' 2>/dev/null | head -1)
+    if [ -n "$found" ]; then
+      echo 'The n-gram table comes from the Qwen 4 already here (no download).'
+      as_llm ln "$(as_llm readlink -f "$found")" "$table" 2>/dev/null || as_llm ln -s "$found" "$table"
+    else
+      fetch "$QWEN4_REPO" "$QWEN4_TABLE" "$table"
+    fi
+  fi
+  if [ -z "$cur" ]; then save_ini "$(cat "$INI")"$'\n'"$(ablit_section "$MODELS_DIR/$first")"
+  elif [ "$cur" != "$want" ]; then
+    save_ini "$(awk -v m="model = $MODELS_DIR/$first" '/^\[/ {s = ($0 == "[qwen4-abliterated]")}
+      s && /^model *=/ {print m; next} {print}' "$INI")"
+    echo "The files of $cur stay in $MODELS_DIR (delete them by hand if you need the space)."
+  fi
+  api "$URL/models?reload=1" >/dev/null
+}
+
 catalogue_table() {
   local ram card best cur quant resident download where mark name repo note
   ram=$(ram_gb); card=$(card_gb); cur=$(ini_quant)
@@ -257,20 +364,29 @@ catalogue_table() {
   if [ "$card" = 0 ]; then echo "Models for this machine (RAM $ram GB, no graphics card in use):"
   elif [ -n "$card" ]; then echo "Models for this machine (RAM $ram GB, card $card GB):"
   else echo "Models for this machine (RAM $ram GB, card memory unknown: driver not working?):"; fi
-  printf '  %-22s %7s %9s  %-16s\n' NAME 'MEMORY' 'DOWNLOAD' 'RUNS ON'
+  printf '  %-26s %7s %9s  %-16s\n' NAME 'MEMORY' 'DOWNLOAD' 'RUNS ON'
   while read -r quant resident download; do
     if [ -n "$card" ]; then where=$(runs_on "$resident" "$ram" "$card"); else where='?'; fi
     mark=''
     [ "$quant" != "$best" ] || [ -z "$card" ] || mark='largest Qwen 4 that fits'
     [ "$quant" != "$cur" ] || mark="in use${mark:+, $mark}"
-    printf '  %-22s %5s GB %6s GB  %-16s %s\n' "qwen4:$quant" "$resident" "$download" "$where" "$mark"
+    printf '  %-26s %5s GB %6s GB  %-16s %s\n' "qwen4:$quant" "$resident" "$download" "$where" "$mark"
   done <<<"$QWEN4_QUANTS"
+  local acur
+  acur=$(ablit_quant)
+  while read -r quant resident download; do
+    if [ -n "$card" ]; then where=$(runs_on "$resident" "$ram" "$card"); else where='?'; fi
+    mark='fewer refusals (SC117)'
+    [ "$quant" != "$acur" ] || mark="in use; $mark"
+    printf '  %-26s %5s GB %6s GB  %-16s %s\n' "qwen4-abliterated:$quant" "$resident" "$download" "$where" "$mark"
+  done <<<"$ABLIT_QUANTS"
   while read -r name repo resident download note; do
     if [ -n "$card" ]; then where=$(runs_on "$resident" "$ram" "$card"); else where='?'; fi
     grep -q "^\[$name\]" "$INI" 2>/dev/null && note="added; $note"
-    printf '  %-22s %5s GB %6s GB  %-16s %s\n' "$name" "$resident" "$download" "$where" "$note"
+    printf '  %-26s %5s GB %6s GB  %-16s %s\n' "$name" "$resident" "$download" "$where" "$note"
   done <<<"$OTHER_MODELS"
   echo '  "card" is fastest; "+ RAM" works, slower. Get one: model get NAME (model get qwen4: the largest that fits)'
+  echo "  qwen4-abliterated reuses the n-gram table of a Qwen 4 already here, else downloads it too ($QWEN4_TABLE_GB GB)"
 }
 
 # Follow the router's events for one model until it is loaded, downloaded, or has failed.
@@ -325,7 +441,9 @@ main() {
     get)
       [ -n "$name" ] || fail 'which model? (model help)'
       up
-      if [[ $name == qwen4 || $name == qwen4:* ]]; then choose_qwen4 "$name"; name=qwen4; else add_other "$name"; fi
+      if [[ $name == qwen4 || $name == qwen4:* ]]; then choose_qwen4 "$name"; name=qwen4
+      elif [[ $name == qwen4-abliterated || $name == qwen4-abliterated:* ]]; then get_abliterated "$name"; name=qwen4-abliterated
+      else add_other "$name"; fi
       if [ -z "$(state "$name")" ]; then
         [[ $name == */* ]] || fail "$name is neither a section of $INI nor an owner/repo name"
         follow "$name" downloaded &

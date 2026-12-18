@@ -47,6 +47,10 @@ measures the loaded model. (`sudo ./report.sh` in this folder does the same.)
    the others, `smollm3-3b` is the agent's first model. Larger, for a graphics card:
    `apertus-8b` (Apertus v1.5 8B, 5.7 GB, fits a 10 GB card; community GGUF) and
    `olmo31-32b` (OLMo 3.1 32B, 19.5 GB, the largest fully open one; slow on a small card).
+   `model get qwen4-abliterated` adds Qwen 4 with fewer refusals (SC117, Apache 2.0, a
+   research release: check important answers), in the largest of its three sizes that fits
+   (13.4 to 16.6 GB). It reuses the n-gram table of the Qwen 4 already there, or downloads
+   it too (11.5 GB); the files go to `/srv/llm/models`, checked against their checksums.
 5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
    and a user `agent` without sudo to run it.
 

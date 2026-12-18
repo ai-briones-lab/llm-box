@@ -50,23 +50,42 @@ if [ -n "${MODEL_LOADED:-}" ]; then
   out=$("$R" --speed 2>&1)
   ok 'the loaded model is named' "grep -q 'models .*$MODEL_LOADED (loaded)' <<<\"\$out\""
   ok '--speed measures it' "grep -q 'speed *$MODEL_LOADED: writes [0-9]* tokens/s, reads [0-9]* tokens/s' <<<\"\$out\""
+  ok '--speed checks the cache between messages' "grep -q 'cache *next message: [0-9]* tokens taken from memory' <<<\"\$out\""
+  echo "$out" | grep -E '^(speed|cache) |reads the whole'
 elif command -v node >/dev/null; then
-  # A stand-in router: one model loaded, fixed timings.
-  node -e '
-    const s = require("http").createServer((q, r) => {
-      r.setHeader("Content-Type", "application/json");
-      if (q.url === "/models") r.end(JSON.stringify({data: [{id: "fake", status: {value: "loaded"}}, {id: "other", status: {value: "unloaded"}}]}));
-      else if (q.url === "/v1/chat/completions") r.end(JSON.stringify({timings: {predicted_per_second: 41.7, prompt_per_second: 812.2}}));
-      else { r.statusCode = 404; r.end("{}"); }
-    });
-    s.listen(0, "127.0.0.1", () => console.log(s.address().port));' > "$t/port" &
-  fake=$!
-  for _ in $(seq 50); do [ -s "$t/port" ] && break; sleep 0.1; done
-  out=$(LLAMA_BASE_URL=http://127.0.0.1:$(cat "$t/port") "$R" --speed 2>&1)
-  kill $fake
+  # A stand-in router: one model loaded, fixed timings. With tools, the first request (ending on
+  # the tool's output) reads 900 tokens; the next one finds $1 of them in memory.
+  fake_router() {
+    node -e '
+      const cached = Number(process.argv[1]);
+      const s = require("http").createServer((q, r) => {
+        let body = "";
+        q.on("data", d => body += d).on("end", () => {
+          r.setHeader("Content-Type", "application/json");
+          if (q.url === "/models") return r.end(JSON.stringify({data: [{id: "fake", status: {value: "loaded"}}, {id: "other", status: {value: "unloaded"}}]}));
+          if (q.url !== "/v1/chat/completions") { r.statusCode = 404; return r.end("{}"); }
+          const req = JSON.parse(body), last = req.messages[req.messages.length - 1];
+          if (!req.tools) return r.end(JSON.stringify({timings: {predicted_per_second: 41.7, prompt_per_second: 812.2}}));
+          if (last.role === "tool") return r.end(JSON.stringify({choices: [{message: {content: "120 files.", reasoning_content: "Count them."}}], timings: {prompt_n: 900, cache_n: 0}}));
+          const answer = req.messages[req.messages.length - 2];
+          r.end(JSON.stringify({choices: [{message: {content: "120"}}],
+            timings: answer.reasoning_content === "Count them." ? {prompt_n: 920 - cached, cache_n: cached} : {prompt_n: 0, cache_n: -1}}));
+        });
+      });
+      s.listen(0, "127.0.0.1", () => console.log(s.address().port));' "$1" > "$t/port" &
+    fake=$!
+    for _ in $(seq 50); do [ -s "$t/port" ] && break; sleep 0.1; done
+    out=$(LLAMA_BASE_URL=http://127.0.0.1:$(cat "$t/port") "$R" --speed 2>&1)
+    kill $fake; rm -f "$t/port"
+  }
+  fake_router 899
   ok 'the loaded model is named' 'grep -q "models *fake (loaded), other (unloaded)" <<<"$out"'
   ok '--speed reports the router'\''s timings' 'grep -q "speed *fake: writes 42 tokens/s, reads 812 tokens/s" <<<"$out"'
   ok 'a loaded model is not listed as a problem' '! grep -q "no model loaded" <<<"$out"'
+  ok 'the answer goes back with its reasoning, and the cache is reported' 'grep -q "cache *next message: 899 tokens taken from memory, 21 read" <<<"$out"'
+  ok 'a cache that holds is not a problem' '! grep -q "reads the whole conversation" <<<"$out"'
+  fake_router 12
+  ok 'a cache lost between messages is listed as a problem' 'grep -q "fake reads the whole conversation again at each message (cache lost after 12 of 900 tokens)" <<<"$out"'
 else
   out=$("$R" --speed 2>&1)
   ok 'without a router --speed says there is nothing to measure' 'grep -q "nothing to measure" <<<"$out"'

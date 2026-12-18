@@ -4,7 +4,8 @@
 # report.sh: a short state of the box, to send to whoever helps you (fits one screen, so a
 # photo of it works too). It prints no key, password or token.
 #   sudo ./report.sh            state, and what to do about each problem found
-#   sudo ./report.sh --speed    also measures the loaded model (200 tokens, about a minute)
+#   sudo ./report.sh --speed    also measures the loaded model (200 tokens, about a minute) and
+#                               checks it keeps the conversation in memory between messages
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -121,16 +122,46 @@ speed_part() {
   nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/          card memory: /'
 }
 
+# An agent's conversation grows at each message; llama.cpp must keep what it already read. Some
+# chat templates write the earlier turns differently once a new message comes (Qwen3.5 drops their
+# <think> block), and then the whole last turn, tool output included, is read again each time.
+# Two requests like Pi's: a tool call and its output, then the answer and a new message.
+cache_part() {
+  local tools msgs r1 r2 n1 reused again
+  tools='[{"type":"function","function":{"name":"bash","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]'
+  msgs=$(jq -cn --arg files "$(seq -f 'file_%g.txt' 120)" '[
+    {role: "system", content: "You are a coding agent. Answer briefly."},
+    {role: "user", content: "List the files here."},
+    {role: "assistant", content: "", tool_calls: [{id: "c1", type: "function",
+      function: {name: "bash", arguments: "{\"command\":\"ls\"}"}}]},
+    {role: "tool", tool_call_id: "c1", content: $files}]')
+  ask_tools() { TIMEOUT=600 api -H 'Content-Type: application/json' -d "$(jq -cn --arg m "$LOADED" \
+             --argjson t "$tools" --argjson msgs "$1" --argjson n "$2" \
+             '{model: $m, max_tokens: $n, tools: $t, messages: $msgs}')" "$URL/v1/chat/completions"; }
+  r1=$(ask_tools "$msgs" 60) || { line cache 'the request failed'; return; }
+  # The answer goes back as Pi sends it: text, and the model's reasoning when there is some.
+  msgs=$(jq -c --argjson m "$(jq -c '.choices[0].message | {role: "assistant", content: (.content // "")}
+            + (if .reasoning_content then {reasoning_content} else {} end)' <<<"$r1")" \
+            '. + [$m, {role: "user", content: "How many files are there?"}]' <<<"$msgs")
+  r2=$(ask_tools "$msgs" 1) || { line cache 'the request failed'; return; }
+  n1=$(jq '.timings.prompt_n + (.timings.cache_n // 0)' <<<"$r1")
+  reused=$(jq '.timings.cache_n // 0' <<<"$r2"); again=$(jq '.timings.prompt_n' <<<"$r2")
+  line cache "next message: $reused tokens taken from memory, $again read"
+  [ "$reused" -ge $((n1 * 9 / 10)) ] ||
+    problem "$LOADED reads the whole conversation again at each message (cache lost after $reused of $n1 tokens): its chat template may need a fix"
+}
+
+
 main() {
   case ${1:-} in
     --speed) SPEED=1 ;;
     '') ;;
-    *) sed -n '4,7p' "$0"; exit 1 ;;
+    *) sed -n '4,8p' "$0"; exit 1 ;;
   esac
   [ "$(id -u)" = 0 ] || echo '(not root: some details missing; sudo ./report.sh shows all)'
   echo "llm-box report, $(date '+%F %H:%M')"
   system_part; card_part; llama_part; service_part; agent_part; network_part
-  [ -z "$SPEED" ] || speed_part
+  [ -z "$SPEED" ] || { speed_part; [ -z "${LOADED:-}" ] || cache_part; }
   if [ ${#PROBLEMS[@]} -eq 0 ]; then
     echo 'No problem found.'
   else

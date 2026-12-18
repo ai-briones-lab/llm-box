@@ -23,6 +23,7 @@ model get NAME                 download a model, then load it
                                qwen4: the largest size of Qwen 4 that fits this machine;
                                qwen4:SIZE: that size (model list shows them);
                                lfm2.5-24b-a2b: fast on a machine without a graphics card;
+                               smollm3-3b, apertus-4b, olmo3-7b: small, fully open;
                                another section of models.ini, or a Hugging Face
                                repository: owner/repo[:quant], e.g. unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 model load NAME                load a model (the one loaded before is unloaded)
@@ -126,7 +127,11 @@ save_ini() {
 }
 
 # Other models with settings of their own: NAME REPO:QUANT MEMORY_GB DOWNLOAD_GB, then a note.
-OTHER_MODELS='lfm2.5-24b-a2b LiquidAI/LFM2.5-24B-A2B-GGUF:Q4_K_M 14.5 14.5 fast without a card (LFM licence)'
+# MEMORY = file + about 0.5 GB for the context (c = 8192), until measured.
+OTHER_MODELS='lfm2.5-24b-a2b LiquidAI/LFM2.5-24B-A2B-GGUF:Q4_K_M 14.5 14.5 fast without a card (LFM licence)
+smollm3-3b ggml-org/SmolLM3-3B-GGUF:Q4_K_M 2.5 1.9 small, fully open, French (not measured yet)
+apertus-4b jondale/Apertus-v1.1-4B-Instruct-GGUF:Q4_K_M 3.0 2.4 small, fully open, Swiss, many languages (not measured yet)
+olmo3-7b unsloth/Olmo-3-7B-Instruct-GGUF:Q4_K_M 5.0 4.5 fully open, mainly English (not measured yet)'
 
 other_section() { # the models.ini section of a model of OTHER_MODELS
   case $1 in
@@ -142,6 +147,42 @@ load-mode = mmap
 c = 32768
 reasoning = off
 reasoning-budget = 0
+EOF
+    ;;
+    smollm3-3b) cat <<'EOF'
+
+; SmolLM3 3B (Hugging Face, Apache 2.0). Fully open: weights, public data mixture and
+; training configurations. French among its 6 languages; tool calls. For machines of 8 GB.
+; Thinking off for speed. Not measured on a real machine yet.
+[smollm3-3b]
+hf-repo = ggml-org/SmolLM3-3B-GGUF:Q4_K_M
+load-mode = mmap
+c = 8192
+reasoning = off
+reasoning-budget = 0
+EOF
+    ;;
+    apertus-4b) cat <<'EOF'
+
+; Apertus v1.1 4B Instruct (Swiss AI: EPFL, ETH Zurich, CSCS; Apache 2.0 with an acceptable
+; use policy). Fully open: weights, data (opt-outs of site owners respected), recipes;
+; 1811 languages. For machines of 8 GB. The GGUF file is a community conversion (Swiss AI
+; publishes none). Not measured on a real machine yet.
+[apertus-4b]
+hf-repo = jondale/Apertus-v1.1-4B-Instruct-GGUF:Q4_K_M
+load-mode = mmap
+c = 8192
+EOF
+    ;;
+    olmo3-7b) cat <<'EOF'
+
+; OLMo 3 7B Instruct (Allen Institute for AI, Apache 2.0). Fully open: weights, data
+; (Dolma 3, Dolci), code, checkpoints. Trained mainly in English. Needs about 9 GB of RAM
+; here (4 GB stay for the system). Not measured on a real machine yet.
+[olmo3-7b]
+hf-repo = unsloth/Olmo-3-7B-Instruct-GGUF:Q4_K_M
+load-mode = mmap
+c = 8192
 EOF
     ;;
   esac
@@ -171,7 +212,7 @@ choose_qwen4() {
     [ -z "$cur" ] || return 0
     [ -n "$card" ] || fail "cannot read the graphics card's memory (driver not working? sudo ./report.sh), or choose a size: model list"
     read -r want download <<<"$(pick_qwen4_quant "$ram" "$card")"
-    [ -n "$want" ] || fail "no size of Qwen 4 fits $ram GB of RAM $( [ "$card" = 0 ] && echo "without a graphics card" || echo "and a $card GB card"): use a smaller model (model help)"
+    [ -n "$want" ] || fail "no size of Qwen 4 fits $ram GB of RAM $( [ "$card" = 0 ] && echo "without a graphics card" || echo "and a $card GB card"): use a smaller model: model get smollm3-3b (model list)"
     echo "RAM $ram GB, card $card GB: Qwen 4 $want ($(runs_on "$(awk -v q="$want" '$1 == q {print $2}' <<<"$QWEN4_QUANTS")" "$ram" "$card"), download $download GB)."
   else
     grep -q "^$want " <<<"$QWEN4_QUANTS" || fail "Qwen 4 has no size $want (model list)"

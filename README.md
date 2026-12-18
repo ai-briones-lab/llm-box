@@ -38,6 +38,11 @@ measures the loaded model.
    Without a graphics card, `model get lfm2.5-24b-a2b` is faster: LFM2.5-24B-A2B (Liquid AI,
    14.5 GB, 2B active parameters; about 12 tokens/s on a Mac Pro 6,1 processor; LFM Open
    License, free below 10 M$ of yearly revenue). It is then the agent's first model.
+   Small and fully open (weights, training data and recipes published, Apache 2.0), not
+   measured yet: `smollm3-3b` (SmolLM3 3B, Hugging Face; French), `apertus-4b` (Apertus v1.1
+   4B, Swiss AI; many languages; community GGUF), both for machines of 8 GB, and `olmo3-7b`
+   (OLMo 3 7B, Allen AI; mainly English; about 9 GB of RAM). On a machine too small for
+   the others, `smollm3-3b` is the agent's first model.
 5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
    and a user `agent` without sudo to run it.
 

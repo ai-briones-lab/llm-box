@@ -242,9 +242,12 @@ install_node() {
 
 # Pi is the coding agent with built-in support for the llama.cpp router (/llama, /model).
 # It asks no permission before running commands, hence the separate user without sudo.
-# Without a graphics card LFM2.5-24B-A2B is the faster agent; with one, Qwen 4.
+# With a graphics card, Qwen 4. Without: LFM2.5-24B-A2B (faster), else Qwen 4, else SmolLM3 (8 GB).
 default_model() {
-  if [ "$BACKEND" = cpu ] && [ "$(runs_on 14.5 "$(ram_gb)" 0)" != 'too big' ]; then echo lfm2.5-24b-a2b; else echo qwen4; fi
+  if [ "$BACKEND" != cpu ]; then echo qwen4
+  elif [ "$(runs_on 14.5 "$(ram_gb)" 0)" != 'too big' ]; then echo lfm2.5-24b-a2b
+  elif [ -n "$(pick_qwen4_quant "$(ram_gb)" 0)" ]; then echo qwen4
+  else echo smollm3-3b; fi
 }
 
 install_agent() {
@@ -321,11 +324,11 @@ main() {
   cat <<EOF
   model list           the models and what fits this machine
 EOF
-  if [ "$first" = qwen4 ]; then
-    echo '  model get qwen4      chooses the largest size that fits, downloads it (23 to 36 GB) and loads it'
-  else
-    echo '  model get lfm2.5-24b-a2b   downloads (14.5 GB) and loads the model made for machines without a card'
-  fi
+  case $first in
+    qwen4) echo '  model get qwen4      chooses the largest size that fits, downloads it (23 to 36 GB) and loads it' ;;
+    lfm2.5-24b-a2b) echo '  model get lfm2.5-24b-a2b   downloads (14.5 GB) and loads the model made for machines without a card' ;;
+    *) echo "  model get $first   downloads and loads a small model (this machine is too small for the others)" ;;
+  esac
   cat <<EOF
   model status         service, card memory, disk
   agent-shell          a terminal as user 'agent' inside tmux; start the agent with: pi

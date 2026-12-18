@@ -84,7 +84,9 @@ service_part() {
   if models=$(api "$URL/models"); then
     LOADED=$(jq -r '[.data[] | select(.status.value == "loaded") | .id][0] // empty' <<<"$models")
     line models "$(jq -r '[.data[] | "\(.id) (\(.status.value))"] | join(", ")' <<<"$models" | cut -c1-150)"
-    [ -n "$LOADED" ] || problem 'no model loaded: model get qwen4 (downloads it the first time)'
+    # The router loads a model at the first question: none loaded is fine once one is set up.
+    [ -n "$LOADED" ] || grep -qE '^\[[^]*]+\]' "$INI" 2>/dev/null ||
+      problem 'no model yet: model get qwen4 (llm-box says which one suits this machine)'
   else
     line models "the router does not answer on $URL"
   fi

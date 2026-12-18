@@ -77,7 +77,7 @@ elif command -v node >/dev/null; then
         let body = "";
         q.on("data", d => body += d).on("end", () => {
           r.setHeader("Content-Type", "application/json");
-          if (q.url === "/models") return r.end(JSON.stringify({data: [{id: "fake", status: {value: "loaded"}}, {id: "other", status: {value: "unloaded"}}]}));
+          if (q.url === "/models") return r.end(JSON.stringify({data: [{id: "fake", status: {value: process.argv[2]}}, {id: "other", status: {value: "unloaded"}}]}));
           if (q.url !== "/v1/chat/completions") { r.statusCode = 404; return r.end("{}"); }
           const req = JSON.parse(body), last = req.messages[req.messages.length - 1];
           if (!req.tools) return r.end(JSON.stringify({timings: {predicted_per_second: 41.7, prompt_per_second: 812.2}}));
@@ -87,7 +87,7 @@ elif command -v node >/dev/null; then
             timings: answer.reasoning_content === "Count them." ? {prompt_n: 920 - cached, cache_n: cached} : {prompt_n: 0, cache_n: -1}}));
         });
       });
-      s.listen(0, "127.0.0.1", () => console.log(s.address().port));' "$1" > "$t/port" &
+      s.listen(0, "127.0.0.1", () => console.log(s.address().port));' "$1" "${2:-loaded}" > "$t/port" &
     fake=$!
     for _ in $(seq 50); do [ -s "$t/port" ] && break; sleep 0.1; done
     out=$(LLAMA_BASE_URL=http://127.0.0.1:$(cat "$t/port") "$R" --speed 2>&1)
@@ -96,11 +96,16 @@ elif command -v node >/dev/null; then
   fake_router 899
   ok 'the loaded model is named' 'grep -q "models *fake (loaded), other (unloaded)" <<<"$out"'
   ok '--speed reports the router'\''s timings' 'grep -q "speed *fake: writes 42 tokens/s$" <<<"$out" && grep -q "read *512 tokens/s (on a text of 900 tokens)" <<<"$out"'
-  ok 'a loaded model is not listed as a problem' '! grep -q "no model loaded" <<<"$out"'
+  ok 'a loaded model is not listed as a problem' '! grep -q "no model yet" <<<"$out"'
   ok 'the answer goes back with its reasoning, and the cache is reported' 'grep -q "cache *next message: 899 tokens taken from memory, 21 read" <<<"$out"'
   ok 'a cache that holds is not a problem' '! grep -q "reads the whole conversation" <<<"$out"'
   fake_router 12
   ok 'a cache lost between messages is listed as a problem' 'grep -q "fake reads the whole conversation again at each message (cache lost after 12 of 900 tokens)" <<<"$out"'
+  fake_router 899 unloaded
+  ok 'nothing loaded and nothing set up is a problem' 'grep -q "no model yet: model get qwen4" <<<"$out"'
+  printf '[qwen4]\nhf-repo = x/y:Q4\n' > "$t/ini"
+  LLM_BOX_INI=$t/ini fake_router 899 unloaded
+  ok 'nothing loaded is fine once a model is set up: it loads at the first question' '! grep -q "no model yet" <<<"$out"'
 else
   out=$("$R" --speed 2>&1)
   ok 'without a router --speed says there is nothing to measure' 'grep -q "nothing to measure" <<<"$out"'

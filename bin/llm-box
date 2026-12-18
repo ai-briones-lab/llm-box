@@ -134,7 +134,9 @@ web_on_vpn() { grep -q -- "--listen $VPN_ADDRESS:" "$WEB_UNIT" 2>/dev/null; }
 # ssh_target -> USER@ADDRESS: how this box is reached from the person's own computer.
 ssh_target() {
   local me=${SUDO_USER:-$(id -un)} lan
-  [ "$me" != root ] || [ -n "${SSH_CONNECTION:-}" ] || me=YOUR_USER
+  # Root at the console: the person most likely logs in from outside as the first user made.
+  [ "$me" != root ] || [ -n "${SSH_CONNECTION:-}" ] || me=$(getent passwd 1000 | cut -d: -f1)
+  me=${me:-YOUR_USER}
   lan=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
   echo "$me@${lan:-THIS_BOX}"
 }
@@ -146,6 +148,8 @@ from_your_computer() {
   printf '   chat page:  ssh -L 9931:127.0.0.1:9931 %s   then open http://127.0.0.1:9931\n' "$to"
   [ ! -e "$WEB_UNIT" ] ||
     printf '   agent page: ssh -L 9932:127.0.0.1:9932 %s   then open http://127.0.0.1:9932\n' "$to"
+  printf '   A port already taken on your computer (ssh says "Address already in use"):\n'
+  printf '   change the first number, e.g. ssh -L 19932:127.0.0.1:9932 ..., then open http://127.0.0.1:19932\n'
 }
 
 steps() {
@@ -179,6 +183,9 @@ cmd_web() {
   printf '\nThe agent'\''s page:\n'
   printf '   from your computer: ssh -L 9932:127.0.0.1:9932 %s\n' "$to"
   printf '                       then open http://127.0.0.1:9932\n'
+  printf '                       9932 already taken on your computer ("Address already in use")?\n'
+  printf '                       change the first number: ssh -L 19932:127.0.0.1:9932 %s\n' "$to"
+  printf '                       then open http://127.0.0.1:19932\n'
   ! web_on_vpn || printf '   through the VPN:    http://%s:9932\n' "$VPN_ADDRESS"
   printf '   the key it asks for: llm-box key   (keep it to yourself)\n'
 }

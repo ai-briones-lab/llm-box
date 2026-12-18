@@ -37,6 +37,7 @@ ok 'the install is done, with its build' 'grep -q "1. Install: done (build 13435
 ok 'the next commands are the short ones' 'grep -q "llm-box vpn " <<<"$out" && grep -q "llm-box web " <<<"$out" && ! grep -q "wireguard.sh\|web.sh" <<<"$out"'
 ok 'the SSH lines use the person and the address of the box' 'grep -q "ssh andres@192.168.20.150$" <<<"$out" && grep -q "ssh -L 9931:127.0.0.1:9931 andres@192.168.20.150" <<<"$out"'
 ok 'without the web page there is no agent page line' '! grep -q "agent page:" <<<"$out"'
+ok 'it says how to use another port on the computer' 'grep -q "ssh -L 19932:127.0.0.1:9932" <<<"$out"'
 ok 'it fits on one screen' '[ "$(wc -l <<<"$out")" -le 45 ]'
 rm "$t/efi/"*
 out=$(BOOT_TIME=$before "$B")
@@ -84,6 +85,7 @@ rm "$t/wg0"
 out=$("$B" web); c=$(calls)
 ok 'web installs the page when it is missing' '[ "$c" = "web.sh " ]'
 ok 'then says how to open it through SSH' 'grep -q "ssh -L 9932:127.0.0.1:9932 andres@192.168.20.150" <<<"$out" && grep -q "http://127.0.0.1:9932" <<<"$out"'
+ok 'and how to use another port on the computer' 'grep -q "ssh -L 19932:127.0.0.1:9932 andres@192.168.20.150" <<<"$out" && grep -q "http://127.0.0.1:19932" <<<"$out"'
 ok 'and how to get the key, without printing it' 'echo secret-key > "$t/key"; out=$("$B" web); rm -f "$t/calls"; grep -q "llm-box key" <<<"$out" && ! grep -q secret-key <<<"$out"'
 echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
 out=$("$B" web); c=$(calls)

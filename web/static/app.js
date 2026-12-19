@@ -462,18 +462,22 @@ const chat = {
   },
 
   handle(rec) {
+    this.dispatch(rec);
+    waiting.place();
+  },
+  dispatch(rec) {
     switch (rec.type) {
       case 'response': return this.onResponse(rec);
       case 'llmbox_status': return this.onStatus(rec);
       case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
-      case 'agent_start': setBusy(true); return;
+      case 'agent_start': setBusy(true); waiting.start(); return;
       case 'agent_settled': setBusy(false); this.live = null; this.send({ type: 'get_session_stats' }); return;
       case 'message_start': return this.onMessageStart(rec.message);
-      case 'message_update': return this.onMessageUpdate(rec.assistantMessageEvent);
+      case 'message_update': waiting.stop(); return this.onMessageUpdate(rec.assistantMessageEvent);
       case 'message_end': return this.onMessageEnd(rec.message);
-      case 'tool_execution_start': return this.onToolStart(rec);
+      case 'tool_execution_start': waiting.stop(); return this.onToolStart(rec);
       case 'tool_execution_update': return this.onToolUpdate(rec);
-      case 'tool_execution_end': return this.onToolEnd(rec);
+      case 'tool_execution_end': this.onToolEnd(rec); if (state.busy) waiting.start(); return;
       case 'compaction_start': sysLine('Compacting the conversation…'); return;
       case 'compaction_end': return this.onCompactionEnd(rec);
       case 'auto_retry_start': sysLine('Model error, retrying…'); return;
@@ -506,6 +510,8 @@ const chat = {
     else if (kind === 'get_state') {
       if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; }
       setBusy(!!data.isStreaming);
+      // A page opened in the middle of an answer: only a model that is loading is sure to be waited for.
+      if (data.isStreaming && !this.live) waiting.start(true);
       setThinking(data.thinkingLevel);
       state.sessionFile = (data.sessionFile || '').split('/').pop();
     } else if (kind === 'set_thinking_level') {
@@ -732,8 +738,59 @@ function setBusy(b) {
   state.busy = b;
   $('busy').hidden = !b;
   $('stop-btn').disabled = !b;
+  if (!b) waiting.stop();
   if (usage.open) renderUsagePanel();
 }
+
+// The line under the last message until the model's first word: a model that is loading, or one
+// that reads a long conversation without a graphics card, can be silent for minutes.
+const waiting = {
+  node: null,
+  timer: null,
+  start(onlyLoading = false) {
+    if (this.node) return;
+    const label = el('span'), seconds = el('span');
+    seconds.setAttribute('aria-hidden', 'true');
+    const node = el('div', 'sys waiting');
+    node.setAttribute('role', 'status');
+    node.hidden = true;
+    node.append(el('span', 'spinner'), label, seconds);
+    this.node = node;
+    const began = Date.now();
+    let loading = false;
+    const look = async () => {
+      let m = null;
+      try { m = (await api('/api/models')).find((x) => x.id === (state.boxModel || state.currentModel)); } catch (_) { /* asked again */ }
+      if (this.node !== node) return;
+      const was = loading;
+      loading = !!m && !m.loaded && m.status !== 'failed';
+      if (was && !loading) loadModels();
+      const text = loading ? `Loading the model ${m.id}…`
+        : 'The model is reading the conversation…';
+      if (label.textContent !== text) label.textContent = text;
+      node.hidden = onlyLoading && !loading;
+      this.place();
+    };
+    let ticks = 0;
+    this.timer = setInterval(() => {
+      const s = Math.round((Date.now() - began) / 1000);
+      seconds.textContent = s >= 3 ? `${s} s` : '';
+      if (++ticks % 2 === 0) look();
+    }, 1000);
+    look();
+  },
+  stop() {
+    clearInterval(this.timer);
+    if (this.node) this.node.remove();
+    this.node = null;
+  },
+  // Stays last, whatever was added to the conversation.
+  place() {
+    if (!this.node || messagesEl.lastElementChild === this.node) return;
+    messagesEl.append(this.node);
+    scrollDown();
+  },
+};
 function setConn(text) { $('conn').textContent = text; }
 
 const plural = (n, word) => `${n || 0} ${word}${n === 1 ? '' : 's'}`;

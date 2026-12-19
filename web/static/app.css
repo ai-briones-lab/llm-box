@@ -224,6 +224,9 @@ details.tool pre.tool-output:empty { display: none; }
 .open-preview { margin: 4px 0 8px; }
 .sys { color: var(--muted); font-size: 13px; text-align: center; margin: 6px 0 10px; }
 .sys.bad { color: var(--danger); }
+.waiting { display: flex; justify-content: center; align-items: center; gap: 6px; }
+.waiting[hidden] { display: none; }
+.waiting span:last-child { white-space: nowrap; }
 
 .status-line { display: flex; gap: 12px; padding: 0 16px; min-height: 20px; font-size: 13px; color: var(--muted); }
 .conn { margin-left: auto; }

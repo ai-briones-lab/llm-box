@@ -167,6 +167,7 @@ case $( (. ./openhands.sh; PREVIEW=1; run_args 10.9.0.1 | tr '\n' ' ') ) in
 esac
 check 'OpenHands with --preview publishes the agent pages on the same addresses' yes "$r"
 check 'OpenHands publishes no agent page unless asked' '' "$(oh_args 10.9.0.1 | grep -o 3000 || true)"
+check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart=.* --cors-origins \$CORS_ORIGINS$' install.sh)"
 check 'OpenHands never listens on every address' '' "$(oh_args 10.9.0.1 | grep -o '0\.0\.0\.0' || true)"
 check 'OpenHands gets a model of the local service through the relay' 'openai/qwen4 http://host.docker.internal:9931/v1 local' "$( (. ./openhands.sh; profile_json qwen4) | jq -r '.llm | "\(.model) \(.base_url) \(.api_key)"')"
 
@@ -198,7 +199,7 @@ c = 4096
 model = /nonexistent.gguf
 EOF
   HF_HOME=$work/hf "$LLAMA_BIN" serve --models-preset "$work/models.ini" --models-max 1 \
-    --host 127.0.0.1 --port $port > "$work/router.log" 2>&1 &
+    --host 127.0.0.1 --port $port --cors-origins "$CORS_ORIGINS" > "$work/router.log" 2>&1 &
   router=$!
   export LLAMA_BASE_URL=http://127.0.0.1:$port LLM_BOX_INI=$work/models.ini
   for _ in $(seq 20); do curl -fs "$LLAMA_BASE_URL/health" >/dev/null && break; sleep 0.5; done
@@ -206,6 +207,20 @@ EOF
   check 'list shows the preset as unloaded' 'unloaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
   bin/model get tiny
   check 'get downloads and loads a preset' 'loaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
+  # A website open in a browser of this machine: its requests carry its own Origin or, when its name
+  # is made to point here (DNS rebinding), its own Host. The router, then the model's own process.
+  status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+  child=$(curl -fs "$LLAMA_BASE_URL/models" | jq -r '.data[] | select(.id == "tiny") | .status.args | .[index("--port") + 1]')
+  for p in $port "$child"; do
+    u=http://127.0.0.1:$p/v1/models
+    check "port $p answers the tools of this machine" 200 "$(status "$u")"
+    check "port $p answers OpenHands' container" 200 "$(status -H 'Host: host.docker.internal:9931' "$u")"
+    check "port $p refuses another website" 403 "$(status -H 'Origin: https://example.com' "$u")"
+    check "port $p refuses a website's question sent without reading the answer" 403 \
+      "$(status -H 'Origin: https://example.com' -H 'Content-Type: text/plain' -d '{"model":"tiny","messages":[]}' "${u%models}chat/completions")"
+    check "port $p refuses a page the agent wrote" 403 "$(status -H 'Origin: null' "$u")"
+    check "port $p refuses a website's name pointing here" 403 "$(status -H 'Host: example.com' "$u")"
+  done
   check 'ask returns an answer' 1 "$(bin/model ask tiny 'Reply with the word yes.' | grep -c 'tokens/s')"
   check 'the report measures the loaded model' '0 failed' "$(MODEL_LOADED=tiny bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
   bin/model unload tiny

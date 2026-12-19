@@ -54,8 +54,10 @@ measures the loaded model. (`sudo ./report.sh` in this folder does the same.)
 5. Installs the [Pi](https://github.com/badlogic/pi-mono) coding agent (with Node.js 24)
    and a user `agent` without sudo to run it.
 
-Nothing listens on the network: every service is on `127.0.0.1`. Running it again updates
-llama.cpp and keeps your settings and models.
+Nothing listens on the network: every service is on `127.0.0.1`. The model service also refuses
+the requests of websites open in a browser on the same machine (or on one with an SSH tunnel to
+it); only its own chat page passes. Installed before 2026-12-19? Run `install.sh` again to get
+this. Running it again updates llama.cpp and keeps your settings and models.
 
 Options: `--nvidia-repo` (driver from NVIDIA's repository, for cards newer than Debian's
 driver, e.g. RTX 50), `--backend cuda|vulkan|cpu`, `--no-agent`. `LLAMA_TAG=b13171` pins a

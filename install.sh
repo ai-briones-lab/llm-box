@@ -13,6 +13,11 @@ LLAMA_ROOT=/opt/llama.cpp
 LLM_HOME=/srv/llm
 CONF_DIR=/etc/llm-box
 PORT=9931
+# A web page open in a browser on this machine (or on one with an SSH tunnel to the port) can send
+# requests to 127.0.0.1, and llama.cpp answers any site unless told otherwise. 'localhost' leaves
+# its own chat page only, and refuses other host names too (DNS rebinding). The second entry is
+# the name under which openhands.sh's container calls the service.
+CORS_ORIGINS=localhost,http://host.docker.internal:$PORT
 BACKEND=''
 NVIDIA_REPO=''
 WITH_AGENT=1
@@ -207,7 +212,7 @@ ${groups:+SupplementaryGroups=$groups}
 Environment=HF_HOME=$LLM_HOME/huggingface
 WorkingDirectory=$LLM_HOME
 $pre
-ExecStart=$LLAMA_ROOT/current/llama serve --models-preset $CONF_DIR/models.ini --models-max 1 --host 127.0.0.1 --port $PORT --no-slots
+ExecStart=$LLAMA_ROOT/current/llama serve --models-preset $CONF_DIR/models.ini --models-max 1 --host 127.0.0.1 --port $PORT --no-slots --cors-origins $CORS_ORIGINS
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=yes

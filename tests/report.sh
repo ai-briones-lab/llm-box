@@ -82,7 +82,8 @@ if [ -n "${MODEL_LOADED:-}" ]; then
   echo "$out" | grep -E '^(speed|cache) |reads the whole'
 elif command -v node >/dev/null; then
   # A stand-in router: one model loaded, fixed timings. With tools, the first request (ending on
-  # the tool's output) reads 900 tokens; the next one finds $1 of them in memory.
+  # the tool's output) reads 900 tokens; the next one finds $1 of them in memory. Like the installed
+  # service it refuses other sites, unless OPEN is set.
   fake_router() {
     node -e '
       const cached = Number(process.argv[1]);
@@ -90,6 +91,7 @@ elif command -v node >/dev/null; then
         let body = "";
         q.on("data", d => body += d).on("end", () => {
           r.setHeader("Content-Type", "application/json");
+          if (q.headers.origin && !process.env.OPEN) { r.statusCode = 403; return r.end("{}"); }
           if (q.url === "/models") return r.end(JSON.stringify({data: [{id: "fake", status: {value: process.argv[2]}}, {id: "other", status: {value: "unloaded"}}]}));
           if (q.url !== "/v1/chat/completions") { r.statusCode = 404; return r.end("{}"); }
           const req = JSON.parse(body), last = req.messages[req.messages.length - 1];
@@ -112,6 +114,9 @@ elif command -v node >/dev/null; then
   ok 'a loaded model is not listed as a problem' '! grep -q "no model yet" <<<"$out"'
   ok 'the answer goes back with its reasoning, and the cache is reported' 'grep -q "cache *next message: 899 tokens taken from memory, 21 read" <<<"$out"'
   ok 'a cache that holds is not a problem' '! grep -q "reads the whole conversation" <<<"$out"'
+  ok 'a service that refuses other websites is not a problem' '! grep -q "any website" <<<"$out"'
+  OPEN=1 fake_router 899
+  ok 'a service that answers any website is a problem' 'grep -q "any website open in a browser on this machine can use the model" <<<"$out"'
   fake_router 12
   ok 'a cache lost between messages is listed as a problem' 'grep -q "fake reads the whole conversation again at each message (cache lost after 12 of 900 tokens)" <<<"$out"'
   fake_router 899 unloaded

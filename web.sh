@@ -7,6 +7,7 @@
 #   sudo ./web.sh                          install or update, then start: open http://THIS_BOX
 #                                          from the local network, with a name and a password
 #   sudo ./web.sh --local-only [--listen ADDRESS]...   only 127.0.0.1 (SSH) and the ADDRESSes
+#   sudo ./web.sh app [remove]             the page in a window of its own, on this computer's desktop
 #   sudo ./web.sh password                 set the page's name and password (signs everyone out)
 #   sudo ./web.sh key                      the server's own key (for scripts on the box)
 #   sudo ./web.sh remove                   stop and remove (projects and settings stay)
@@ -35,6 +36,12 @@ FW_UNIT=/etc/systemd/system/llm-box-web-firewall.service
 FW_FILE=/etc/llm-box/web-firewall.nft
 # What the installed server was built from, readable by bin/llm-box (same fingerprint there).
 BUILT=/usr/local/share/llm-box-web/built-from
+# The desktop app (app/): same name as ID in app/src/main.rs, so the desktop knows its window.
+APP_ID=io.github.ai_briones_lab.llmbox
+APP_BIN=/usr/local/bin/llm-box-app
+APP_BUILT=/usr/local/share/llm-box-app/built-from
+APP_ENTRY=/usr/local/share/applications/$APP_ID.desktop
+APP_ICON=/usr/local/share/icons/hicolor/scalable/apps/$APP_ID.svg
 # In the unit of a page kept off the local network (--local-only); bin/llm-box reads it too.
 LOCAL_ONLY_MARK='# llm-box: local-only'
 PRIVATE='10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16'
@@ -130,7 +137,7 @@ install_user() {
   fi
 }
 
-# The page's sources, so llm-box web can tell when the folder holds a newer version.
+# The sources of the page or of the app, so llm-box can tell when the folder holds a newer version.
 web_fingerprint() {
   (cd "$1" && find . -type f ! -path './target/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 }
@@ -310,6 +317,53 @@ cmd_password() {
   echo "Saved. Everyone types: $name and this password. Those signed in before must sign in again."
 }
 
+# app_entry -> the app's line in the applications menu.
+app_entry() {
+  cat <<EOF
+[Desktop Entry]
+Type=Application
+Name=llm-box
+Comment=Work with the agent on the local model
+Exec=$APP_BIN
+Icon=$APP_ID
+Terminal=false
+Categories=Development;
+EOF
+}
+
+# The page in a window of its own, drawn by the system's WebKitGTK. It only shows the page: how
+# the page is served does not change.
+cmd_app() {
+  case ${1:-} in
+    '') ;;
+    remove) remove_app; echo "Removed the app; the page stays. Its sign-in, per person: ~/.local/share/llm-box-app"; return ;;
+    *) fail "app takes no option but remove, got '$1'" ;;
+  esac
+  [ -x $BIN ] && id $USER_NAME >/dev/null 2>&1 || fail 'the app shows the page, which is not installed: sudo ./web.sh --local-only'
+  say 'Packages'
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cargo pkg-config libwebkitgtk-6.0-dev
+  say 'Building the app (a few minutes the first time)'
+  rm -rf $STATE/app-src
+  install -d -o $USER_NAME -g $USER_NAME $STATE/app-src
+  cp -r "$HERE/app/." $STATE/app-src/
+  rm -rf $STATE/app-src/target
+  chown -R $USER_NAME:$USER_NAME $STATE/app-src
+  as_user cargo build --release --locked --manifest-path $STATE/app-src/Cargo.toml --target-dir $STATE/app-build
+  install -m 755 $STATE/app-build/release/llm-box-app $APP_BIN
+  install -d -m 755 "$(dirname $APP_BUILT)" "$(dirname $APP_ENTRY)" "$(dirname $APP_ICON)"
+  install -m 644 "$HERE/app/icon.svg" $APP_ICON
+  app_entry > $APP_ENTRY
+  web_fingerprint "$HERE/app" > $APP_BUILT
+  echo
+  echo 'The app is installed: llm-box in the applications menu, or type llm-box-app (not as root).'
+}
+
+remove_app() {
+  rm -f $APP_BIN $APP_BUILT $APP_ENTRY $APP_ICON
+  rm -rf $STATE/app-src $STATE/app-build
+}
+
 cmd_key() {
   cat $STATE/key
 }
@@ -320,10 +374,11 @@ cmd_remove() {
     as_user podman rm -a -f >/dev/null 2>&1 || true
   fi
   rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT
+  remove_app
   systemctl daemon-reload
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page removed' >/dev/null || true
   cat <<EOF
-Removed the service, its firewall table and the containers. Kept: the projects ($PROJECTS),
+Removed the service, the desktop app, the firewall table and the containers. Kept: the projects ($PROJECTS),
 the key, settings and conversations ($STATE) and the user $USER_NAME. To delete them too:
   sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -r $PROJECTS
 EOF
@@ -333,6 +388,7 @@ main() {
   [ "$(id -u)" = 0 ] || fail 'run as root: sudo ./web.sh'
   case ${1:-} in
     key) cmd_key ;;
+    app) shift; cmd_app "$@" ;;
     password) cmd_password ;;
     remove) cmd_remove ;;
     -h|--help) sed -n '4,13p' "$0" ;;

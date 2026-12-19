@@ -44,5 +44,9 @@ check 'serves on the loopback and the VPN' 2 "$(grep -o -- '--listen [0-9.:]*' <
 check 'uses the container image' 1 "$(grep -c -- '--image localhost/llm-box-agent' <<<"$line")"
 check 'no default model without the agent settings' 0 "$(grep -c -- '--default-model' <<<"$line")"
 
+entry=$(app_entry)
+check 'the app in the menu starts the program installed' "Exec=$APP_BIN" "$(grep '^Exec=' <<<"$entry")"
+check 'the desktop knows the app by the name the program gives itself' 1 "$(grep -c "^const ID: &str = \"$APP_ID\";" "$here/../app/src/main.rs")"
+
 echo "web tests: $passed passed, $failed failed"
 [ $failed = 0 ]

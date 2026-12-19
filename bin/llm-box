@@ -9,6 +9,7 @@
 #   llm-box report [--speed]   the state of the box, to send to whoever helps you
 #   llm-box web                install or start the agent's web page, and say how to open it:
 #                              http://THIS_BOX from the local network, with a name and a password
+#   llm-box app [remove]       that page in a window of its own, on this computer's desktop
 #   llm-box update [--llama]   the newest llm-box, with the options of the install; also llama.cpp
 #                              when it is 14 days old, or with --llama. Interrupts an agent at work
 #   llm-box password           set the name and password of the agent's web page
@@ -25,6 +26,7 @@ WEB_KEY=${WEB_KEY:-/var/lib/llm-box-web/key}
 WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
 WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
+APP_BUILT=${APP_BUILT:-/usr/local/share/llm-box-app/built-from}
 OS_RELEASE=${OS_RELEASE:-/etc/os-release}
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
 VPN_ADDRESS=10.9.0.1
@@ -169,6 +171,8 @@ web_fingerprint() {
 }
 # The folder holds a newer page than the one installed (after git pull).
 web_outdated() { [ -d "$CHECKOUT/web" ] && [ "$(cat "$WEB_BUILT" 2>/dev/null)" != "$(web_fingerprint "$CHECKOUT/web")" ]; }
+# The same for the desktop app, which has its file only once installed.
+app_outdated() { [ -d "$CHECKOUT/app" ] && [ "$(cat "$APP_BUILT" 2>/dev/null)" != "$(web_fingerprint "$CHECKOUT/app")" ]; }
 
 # ssh_target -> USER@ADDRESS: how this box is reached from the person's own computer.
 ssh_target() {
@@ -246,6 +250,7 @@ cmd_web() {
     printf '   not encrypted: fine on your own network, not on one you do not trust\n'
   else
     local to; to=$(ssh_target)
+    printf '   on this computer:   http://127.0.0.1:9932, or in a window of its own: llm-box app\n'
     printf '   from your computer: ssh -L 9932:127.0.0.1:9932 %s\n' "$to"
     printf '                       then open http://127.0.0.1:9932\n'
     printf '                       9932 already taken on your computer ("Address already in use")?\n'
@@ -254,6 +259,16 @@ cmd_web() {
     ! web_on_vpn || printf '   through the VPN:    http://%s:9932\n' "$VPN_ADDRESS"
     printf '   it asks for a name and password: llm-box password\n'
   fi
+}
+
+# The page in a window of its own. Installs or updates only the app: the page stays served as it is.
+cmd_app() {
+  need web.sh
+  if [ $# -gt 0 ]; then exec "$CHECKOUT/web.sh" app "$@"; fi
+  [ -e "$WEB_UNIT" ] || { echo 'llm-box: the app shows the agent'\''s page, which is not installed: llm-box web --local-only (for this computer only)' >&2; exit 1; }
+  if app_outdated; then "$CHECKOUT/web.sh" app || exit 1; fi
+  printf '\nThe app: llm-box in the applications menu, or type llm-box-app (not as root).\n'
+  printf '   it asks once for the name and password: llm-box password\n'
 }
 
 # page_listens -> '--listen' and the address, one per line, for those of the page besides 127.0.0.1.
@@ -305,6 +320,10 @@ cmd_update() {
     elif web_lan; then "$CHECKOUT/web.sh" || exit 1
     else echo 'It is only open through SSH; updating it opens it to the local network: llm-box web'; fi
   fi
+  if [ -e "$APP_BUILT" ] && app_outdated; then
+    printf '\nThe desktop app has a newer version too.\n'
+    "$CHECKOUT/web.sh" app || exit 1
+  fi
   printf '\nUpdated: llm-box %s\n' "$new"
 }
 
@@ -333,6 +352,7 @@ main() {
     list|get|load|unload|rm|reload|status|ask) exec "$(dirname "$(readlink -f "$0")")/model" "$@" ;;
     report) need report.sh; as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
     web) as_root "$@"; shift; cmd_web "$@" ;;
+    app) as_root "$@"; shift; cmd_app "$@" ;;
     vpn) as_root "$@"; shift; cmd_vpn "$@" ;;
     update) as_root "$@"; shift; cmd_update "$@" ;;
     password)
@@ -343,7 +363,7 @@ main() {
       [ -r "$WEB_KEY" ] || as_root "$@"
       [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }
       cat "$WEB_KEY" ;;
-    *) sed -n '3,16p' "$0"; exit 1 ;;
+    *) sed -n '3,17p' "$0"; exit 1 ;;
   esac
 }
 

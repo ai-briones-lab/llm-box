@@ -1,0 +1,16 @@
+[package]
+name = "llm-box-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+description = "llm-box-web's page in a window of its own, without a browser"
+
+# The versions that Debian 13's Rust (1.85) builds.
+[dependencies]
+gtk = { package = "gtk4", version = "0.10", features = ["v4_10"] }
+webkit6 = { version = "0.5", features = ["v2_42"] }
+
+[profile.release]
+strip = true
+lto = "thin"

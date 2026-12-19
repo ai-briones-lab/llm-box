@@ -35,7 +35,18 @@ llm-box ask "Bonjour ?"
 sudo ./web.sh --local-only    # the agent's page; asks you to choose a name and a password
 ```
 
-Then open <http://127.0.0.1:9932> on the same computer.
+Then open <http://127.0.0.1:9932> on the same computer. Or have it as an app, in a window of its
+own, without a browser:
+
+```sh
+llm-box app                   # then: llm-box in the applications menu, or type llm-box-app
+```
+
+It is a small Rust program (`app/`) that shows the same page with WebKitGTK, the web engine of the
+GNOME desktop. Building it takes a few minutes, up to 700 MB of Debian packages (less where GNOME is
+installed) and 400 MB of build files.
+The page must run, as for a browser; links to other sites open in your usual browser.
+`llm-box app remove` takes it away.
 
 - `--backend cpu` runs the models on the processor and installs no graphics driver. Without it,
   `install.sh` uses the graphics card and installs its driver if needed.
@@ -188,7 +199,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 
 `tests/test.sh` checks the quant choice, the VPN device manager, `report.sh`, `llm-box` and `web.sh`
 (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
-there (`cd web && cargo test`: the server with a stand-in router and agent, no container).
+there (`cd web && cargo test`: the server with a stand-in router and agent, no container). The app has
+one of its own (`cd app && cargo test`, with `libwebkitgtk-6.0-dev`).
 With `LLAMA_BIN=/path/to/llama` it also drives `bin/model` and `report.sh --speed` against
 a real router with a 0.5 GB model.
 

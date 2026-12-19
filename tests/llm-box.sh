@@ -145,6 +145,20 @@ echo 'v3' > "$t/checkout/web/static/app.js"
 out=$(WEB_UNIT=$t/web.service WEB_BUILT=$t/built "$B" web); c=$(calls)
 ok 'a changed file makes it older again' '[ -n "$c" ]'
 rm -r "$t/checkout/web"
+mkdir "$t/checkout/app"; echo v1 > "$t/checkout/app/main.rs"
+unit local-only 127.0.0.1
+app() { out=$(WEB_UNIT=${UNIT:-$t/web.service} APP_BUILT=$t/app-built "$B" app "$@" 2>&1); code=$?; c=$(calls); }
+app
+ok 'app installs the app and nothing else' '[ "$c" = "web.sh app" ] && grep -q "applications menu" <<<"$out"'
+(. "$here/../web.sh"; web_fingerprint "$t/checkout/app") > "$t/app-built"; app
+ok 'once installed it is left alone' '[ -z "$c" ] && [ $code = 0 ] && grep -q "applications menu" <<<"$out"'
+echo v2 > "$t/checkout/app/main.rs"; app
+ok 'an older app is rebuilt' '[ "$c" = "web.sh app" ]'
+app remove
+ok 'app remove is for web.sh' '[ "$c" = "web.sh app remove" ]'
+UNIT=$t/none app
+ok 'app without the page says to install it, for this computer only' '[ $code != 0 ] && [ -z "$c" ] && grep -q "llm-box web --local-only" <<<"$out"'
+rm -r "$t/checkout/app" "$t/app-built"
 out=$(WEB_UNIT=$t/web.service "$B" password); c=$(calls)
 ok 'password asks web.sh for it' '[ "$c" = "web.sh password" ]'
 out=$("$B" password 2>&1); c=$(calls)
@@ -181,7 +195,7 @@ fingerprint() { (. "$here/../web.sh"; web_fingerprint "$t/clone/web") > "$t/buil
 fingerprint
 update() { # update CONF_LINE [UNIT]
   printf 'CHECKOUT=%q\nFIRST_MODEL=x\n%s\n' "$t/clone" "$1" > "$t/conf2"
-  out=$(LLM_BOX_CONF=$t/conf2 WEB_BUILT=$t/built WEB_UNIT=${2:-$t/none} "$B" update ${3:-} 2>&1); code=$?; c=$(calls)
+  out=$(LLM_BOX_CONF=$t/conf2 WEB_BUILT=$t/built APP_BUILT=$t/app-built WEB_UNIT=${2:-$t/none} "$B" update ${3:-} 2>&1); code=$?; c=$(calls)
   keep=$(cat "$t/keep" 2>/dev/null); rm -f "$t/keep"
 }
 echo a > "$t/github/new"; publish 'Second version'
@@ -214,6 +228,11 @@ unit 0.0.0.0; update 'INSTALL_ARGS=()' "$t/web.service"
 ok 'a page on the network stays there' '[ "$c" = "install.sh |web.sh " ]'
 unit 127.0.0.1; update 'INSTALL_ARGS=()' "$t/web.service"
 ok 'a page from before, only through SSH, is not opened by an update' '[ "$c" = "install.sh " ] && grep -q "opens it to the local network: llm-box web" <<<"$out"'
+mkdir "$t/github/app"; echo v1 > "$t/github/app/main.rs"; publish 'New app'; update 'INSTALL_ARGS=()'
+ok 'an app that is not installed is not added by an update' '[ "$c" = "install.sh " ]'
+echo old > "$t/app-built"; update 'INSTALL_ARGS=()'
+ok 'an installed app is updated' '[ "$c" = "install.sh |web.sh app" ]'
+rm "$t/app-built"
 touch "$t/install.sh.fails"; unit 0.0.0.0; update 'INSTALL_ARGS=()' "$t/web.service"
 ok 'a failed install stops there' '[ $code != 0 ] && [ "$c" = "install.sh " ] && ! grep -q "^Updated" <<<"$out"'
 rm "$t/install.sh.fails"

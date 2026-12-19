@@ -31,7 +31,7 @@ sudo apt install git
 git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
 sudo ./install.sh --backend cpu --no-agent
 llm-box get smollm3-3b        # a small model, 1.9 GB
-llm-box ask smollm3-3b "Bonjour ?"
+llm-box ask "Bonjour ?"
 sudo ./web.sh --local-only    # the agent's page; asks you to choose a name and a password
 ```
 
@@ -111,7 +111,9 @@ llm-box list                   # models of the service; Qwen 4 sizes for this ma
 llm-box get qwen4:UD-IQ2_XXS   # another size of Qwen 4 (writes it in models.ini, may ask sudo)
 llm-box get unsloth/gemma-4-E4B-it-GGUF:Q4_K_M   # any GGUF repository on Hugging Face
 llm-box load qwen4             # switch model
-llm-box ask qwen4 "Bonjour ?"
+llm-box ask "Bonjour ?"        # the loaded model answers
+llm-box ask qwen4 "Bonjour ?"  # this one answers, loaded in place of the other if needed
+llm-box unload                 # free the memory
 llm-box rm unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 llm-box status
 ```

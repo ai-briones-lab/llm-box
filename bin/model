@@ -42,11 +42,11 @@ llm-box get NAME                 download a model, then load it
                                  another section of models.ini, or a Hugging Face
                                  repository: owner/repo[:quant], e.g. unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 llm-box load NAME                load a model (the one loaded before is unloaded)
-llm-box unload NAME              free the memory
+llm-box unload [NAME]            free the memory
 llm-box rm owner/repo[:quant]    delete a downloaded model
 llm-box reload                   read models.ini again
 llm-box status                   service, card memory, disk
-llm-box ask NAME "question"      one question, to check that it answers
+llm-box ask [NAME] "question"    one question, to the loaded model or to NAME (loaded in its place)
 EOF
 }
 
@@ -55,6 +55,16 @@ api() { curl -fsS --max-time "${TIMEOUT:-30}" "$@"; }
 post() { api -H 'Content-Type: application/json' -d "$2" "$URL$1"; }
 body() { jq -cn --arg m "$1" '{model: $m}'; }
 state() { api "$URL/models" | jq -r --arg m "$1" '.data[] | select(.id == $m) | .status.value'; }
+# The models in memory, one per line: one at most with the service of install.sh (--models-max 1).
+loaded() { api "$URL/models" | jq -r '.data[] | select(.status.value | IN("loaded", "loading", "sleeping")) | .id'; }
+# only_loaded COMMAND -> the model in memory, nothing when there is none; fails when there are several.
+only_loaded() {
+  local names; names=$(loaded)
+  [[ $names != *$'\n'* ]] || fail "several models are loaded (${names//$'\n'/, }): say which one, llm-box $1"
+  echo "$names"
+}
+# The id the router gives a model: NAME, or owner/repo:QUANT for owner/repo. Nothing when unknown.
+known() { api "$URL/models" | jq -r --arg m "$1" '[.data[].id | select(. == $m or startswith($m + ":"))][0] // empty'; }
 up() { api "$URL/health" >/dev/null 2>&1 || fail "the router does not answer on $URL (systemctl status llama)"; }
 
 ram_gb() { echo "${RAM_GB:-$(awk '/MemTotal/ {printf "%d", $2 / 1048576 + 0.5}' /proc/meminfo)}"; }
@@ -428,8 +438,33 @@ load() {
   wait $pid
 }
 
+# ask [NAME] QUESTION -> sets name and question. Without NAME: the loaded model, else the only one there is.
+ask_model() {
+  local now
+  case $# in
+    2) question=$2 name='' ;;
+    3) question=$3 name=$2 ;;
+    1) fail 'usage: llm-box ask [NAME] "question"' ;;
+    *) fail 'put the question in quotes: llm-box ask "What is a router?"' ;;
+  esac
+  [ -n "$question" ] || fail 'the question is empty'
+  up
+  if [ -z "$name" ]; then
+    [ -z "$(known "$question")" ] || fail "and the question? llm-box ask $question \"...\""
+    name=$(only_loaded 'ask NAME "question"')
+    [ -n "$name" ] || name=$(api "$URL/models" | jq -r '.data | if length == 1 then .[0].id else empty end')
+    [ -n "$name" ] || fail 'no model is loaded: llm-box ask NAME "question" (llm-box list shows the names)'
+  else
+    now=$name; name=$(known "$now")
+    [ -n "$name" ] || fail "no model '$now' here (llm-box list). A question goes in quotes: llm-box ask \"What is a router?\""
+  fi
+  now=$(loaded)
+  [[ $'\n'$now$'\n' == *$'\n'$name$'\n'* ]] ||
+    echo "Loading $name${now:+ (loaded now: ${now//$'\n'/, })}, this can take a while..." >&2
+}
+
 main() {
-  local cmd=${1:-help} name=${2:-} pid
+  local cmd=${1:-help} name=${2:-} pid question=''
   case $cmd in
     list)
       if api "$URL/health" >/dev/null 2>&1; then
@@ -459,7 +494,9 @@ main() {
       load "$name" ;;
     load) [ -n "$name" ] || fail 'which model?'; up; load "$name" ;;
     unload)
-      [ -n "$name" ] || fail 'which model?'; up
+      up
+      [ -n "$name" ] || name=$(only_loaded 'unload NAME')
+      [ -n "$name" ] || { echo 'No model is loaded.'; return; }
       post '/models/unload' "$(body "$name")" >/dev/null
       for _ in $(seq 60); do [ "$(state "$name")" = unloaded ] && break; sleep 0.5; done
       echo "$name: $(state "$name")" ;;
@@ -476,8 +513,10 @@ main() {
       free -g | awk '/^Mem/ {print "RAM: " $3 " GB used of " $2 " GB"}'
       df -h --output=avail,target /srv 2>/dev/null | awk 'NR == 2 {print "disk: " $1 " free on " $2}' ;;
     ask)
-      [ -n "${3:-}" ] || fail 'usage: llm-box ask NAME "question"'; up
-      TIMEOUT=1800 post '/v1/chat/completions' "$(jq -cn --arg m "$name" --arg q "$3" '{model: $m, messages: [{role: "user", content: $q}]}')" |
+      ask_model "$@"
+      # No /models/load first: asked directly, the router lets a model that is answering finish,
+      # then switches; a load is refused meanwhile.
+      TIMEOUT=1800 post '/v1/chat/completions' "$(jq -cn --arg m "$name" --arg q "$question" '{model: $m, messages: [{role: "user", content: $q}]}')" |
         jq -r '"\(.choices[0].message.content)\n(\(.timings.predicted_per_second | round) tokens/s)"' ;;
     help|-h|--help) usage ;;
     *) usage >&2; exit 1 ;;

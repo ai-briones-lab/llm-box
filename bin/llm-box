@@ -4,8 +4,8 @@
 #   llm-box                    the steps, each one done or to do, with the command to type
 #   llm-box list               the models: those here, and what fits this machine
 #   llm-box get NAME           download a model and load it
-#   llm-box load NAME          switch model (also: unload NAME, rm NAME, reload, status)
-#   llm-box ask NAME "..."     one question to a model
+#   llm-box load NAME          switch model (also: unload, rm NAME, reload, status)
+#   llm-box ask [NAME] "..."   one question to the loaded model, or to NAME
 #   llm-box report [--speed]   the state of the box, to send to whoever helps you
 #   llm-box web                install or start the agent's web page, and say how to open it:
 #                              http://THIS_BOX from the local network, with a name and a password

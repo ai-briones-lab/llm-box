@@ -171,7 +171,42 @@ out=$("$B" report --speed)
 ok 'report runs report.sh from the folder, with its option' '[ "$out" = "report --speed" ]'
 out=$("$B" list 2>&1)
 ok 'list shows the models that fit, also without the service' 'grep -q "does not answer" <<<"$out" && grep -q "smollm3-3b " <<<"$out"'
-for w in load unload rm; do
+# A stand-in model service: $t/models.json is its list, the questions go to $t/asked.
+stub curl 'case "$*" in */health*) ;; */models/unload*) echo "unload $*" >> '"$t"'/asked; sed -i "s/\"loaded\"/\"unloaded\"/" '"$t"'/models.json ;; */models*) cat '"$t"'/models.json ;;
+  */chat/completions*) echo "$*" >> '"$t"'/asked; echo "{\"choices\":[{\"message\":{\"content\":\"yes\"}}],\"timings\":{\"predicted_per_second\":9}}" ;; esac'
+service() { # service NAME=STATE...
+  local a l=''; for a in "$@"; do l+="${l:+,}{\"id\":\"${a%=*}\",\"status\":{\"value\":\"${a#*=}\"}}"; done
+  echo "{\"data\":[$l]}" > "$t/models.json"; rm -f "$t/asked"
+}
+run() { out=$("$B" "$@" 2>&1); code=$?; asked=$(grep -oE '"model": ?"[^"]*"' "$t/asked" 2>/dev/null | cut -d'"' -f4); }
+service a=loaded b=unloaded; run ask 'Hello ?'
+ok 'ask without a name goes to the loaded model' '[ "$asked" = a ] && grep -q "^yes$" <<<"$out" && ! grep -q Loading <<<"$out"'
+service a=loaded b=unloaded; run ask b 'Hello ?'
+ok 'ask with another name goes to that one and says it is loaded' '[ "$asked" = b ] && grep -q "^Loading b (loaded now: a)" <<<"$out"'
+service a=loaded o/r:Q4=unloaded; run ask o/r 'Hello ?'
+ok 'a repository is found without its size' '[ "$asked" = o/r:Q4 ]'
+service a=loaded b=loaded c=unloaded; run ask 'Hello ?'
+ok 'with two models loaded ask wants a name' '[ $code != 0 ] && [ -z "$asked" ] && grep -q "several models are loaded (a, b): say which one, llm-box ask NAME" <<<"$out"'
+run ask b 'Hello ?'
+ok 'and with the name it goes there, without loading' '[ "$asked" = b ] && ! grep -q Loading <<<"$out"'
+service a=loaded b=loaded; run unload
+ok 'with two models loaded unload wants a name' '[ $code != 0 ] && [ ! -e "$t/asked" ] && grep -q "several models are loaded (a, b): say which one, llm-box unload NAME" <<<"$out"'
+service a=unloaded b=unloaded; run ask 'Hello ?'
+ok 'with nothing loaded and a choice ask wants a name' '[ $code != 0 ] && [ -z "$asked" ] && grep -q "no model is loaded: llm-box ask NAME" <<<"$out"'
+service a=unloaded; run ask 'Hello ?'
+ok 'with one model on the machine ask loads it' '[ "$asked" = a ] && grep -q "^Loading a, " <<<"$out"'
+service a=loaded; run ask a
+ok 'a name alone is not taken for a question' '[ $code != 0 ] && [ -z "$asked" ] && grep -q "and the question" <<<"$out"'
+service a=loaded; run ask what is this
+ok 'a question without quotes is explained' '[ $code != 0 ] && [ -z "$asked" ] && grep -q "in quotes" <<<"$out"'
+run ask hello there
+ok 'also when it has two words' '[ $code != 0 ] && [ -z "$asked" ] && grep -q "no model .hello. here.*in quotes" <<<"$out"'
+service a=unloaded b=loaded; run unload
+ok 'unload without a name frees the loaded model' '[ "$asked" = b ] && [ "$out" = "b: unloaded" ]'
+run unload
+ok 'unload with nothing loaded says so' '[ $code = 0 ] && grep -q "No model is loaded" <<<"$out"'
+stub curl 'exit 7'
+for w in load rm; do
   out=$("$B" $w 2>&1); code=$?
   ok "$w without a name asks which model" '[ $code != 0 ] && grep -q "^llm-box: which model" <<<"$out"'
 done

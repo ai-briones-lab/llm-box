@@ -195,6 +195,10 @@ dedup-cache-models = true
 hf-repo = ggml-org/Qwen3.5-0.8B-GGUF:Q4_0
 no-mmproj = true
 c = 4096
+[tiny2]
+hf-repo = ggml-org/Qwen3.5-0.8B-GGUF:Q4_0
+no-mmproj = true
+c = 2048
 [broken]
 model = /nonexistent.gguf
 EOF
@@ -223,7 +227,14 @@ EOF
   done
   check 'ask returns an answer' 1 "$(bin/llm-box ask tiny 'Reply with the word yes.' | grep -c 'tokens/s')"
   check 'the report measures the loaded model' '0 failed' "$(MODEL_LOADED=tiny bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-  bin/llm-box unload tiny
+  check 'ask without a name uses the loaded model' 1 "$(bin/llm-box ask 'Reply with the word yes.' 2>&1 | grep -vc 'Loading' | awk '{print ($1 > 0)}')"
+  check 'and leaves it loaded' 'tiny' "$(bin/llm-box list | awk '$1 == "loaded" {print $2}')"
+  check 'ask says when it changes the model' 'Loading tiny2 (loaded now: tiny), this can take a while...' \
+    "$(bin/llm-box ask tiny2 'Reply with the word yes.' 2>&1 >/dev/null)"
+  check 'and that model is now the loaded one' 'tiny2' "$(bin/llm-box list | awk '$1 == "loaded" {print $2}')"
+  check 'unload needs no name' 'tiny2: unloaded' "$(bin/llm-box unload)"
+  check 'nothing loaded: unload says so' 'No model is loaded.' "$(bin/llm-box unload)"
+  bin/llm-box load tiny; bin/llm-box unload tiny
   check 'unload frees it' 'unloaded' "$(bin/llm-box list | awk '$2 == "tiny" {print $1}')"
   if bin/llm-box load broken; then check 'a model that cannot load is reported' fail ok; else check 'a model that cannot load is reported' ok ok; fi
   repo=ggml-org/embeddinggemma-300M-GGUF

@@ -182,8 +182,8 @@ write_presets() {
 version = 1
 
 ; One section per model. Keys are llama.cpp options without the leading dashes
-; (see: llama serve --help). After editing: model reload
-; Qwen 4 is added by "model get qwen4", which chooses its size for this machine (model list).
+; (see: llama serve --help). After editing: llm-box reload
+; Qwen 4 is added by "llm-box get qwen4", which chooses its size for this machine (llm-box list).
 [*]
 dedup-cache-models = true
 parallel = 1

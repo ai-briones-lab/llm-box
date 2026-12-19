@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # tests/test.sh            choices of install.sh and bin/model, report.sh, llm-box, vpn, web.sh; the web server with cargo (no root)
 # LLAMA_BIN=/path/to/llama tests/test.sh
-#                          also drives bin/model against a real router with a 0.5 GB model
+#                          also drives llm-box get, load, ask... against a real router with a 0.5 GB model
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . ./install.sh
@@ -52,7 +52,7 @@ check 'the Intel chip of the processor alone gets the CPU build' cpu "$(backend_
 check 'a server display chip gets the CPU build' cpu "$(backend_for '02:00.0 VGA compatible controller: ASPEED Technology, Inc. ASPEED Graphics Family')"
 check 'no display at all gets the CPU build' cpu "$(backend_for '')"
 
-# model get qwen4 chooses the size; model list says what fits. Stand-ins for the machine.
+# llm-box get qwen4 chooses the size; llm-box list says what fits. Stand-ins for the machine.
 mt=$(mktemp -d); mkdir -p "$mt/llama/current"
 printf 'version = 1\n[*]\nparallel = 1\n' > "$mt/models.ini"
 in_model() { # in_model BACKEND RAM CARD_READ COMMAND...: runs a function of bin/model on $mt
@@ -109,7 +109,7 @@ check 'SmolLM3 and Apertus fit a machine of 8 GB, OLMo does not' 'processor + RA
   "$(in_model cpu 8 '' catalogue_table | awk '$1 ~ /^(smollm3-3b|apertus-4b|olmo3-7b)$/ {print $6, $7, $8}' | sed 's/ *$//; s/^too big.*/too big/' | paste -sd'|')"
 rm -rf "$mt"
 
-# model get qwen4-abliterated: a stand-in Hugging Face (file://) and a stand-in cache.
+# llm-box get qwen4-abliterated: a stand-in Hugging Face (file://) and a stand-in cache.
 at=$(mktemp -d); shard=Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliterated-00001-of-00002.gguf
 mkdir -p "$at/hf/$ABLIT_REPO/resolve/main" "$at/hf/$QWEN4_REPO/resolve/main/UD-IQ4_XS" "$at/models" "$at/cache"
 for q in IQ3_S IQ2_S; do echo "shard $q" > "$at/hf/$ABLIT_REPO/resolve/main/Qwen4-35B-A3B-GSQ-RCO-$q-abliterated-00001-of-00002.gguf"; done
@@ -204,9 +204,9 @@ EOF
   export LLAMA_BASE_URL=http://127.0.0.1:$port LLM_BOX_INI=$work/models.ini
   for _ in $(seq 20); do curl -fs "$LLAMA_BASE_URL/health" >/dev/null && break; sleep 0.5; done
 
-  check 'list shows the preset as unloaded' 'unloaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
-  bin/model get tiny
-  check 'get downloads and loads a preset' 'loaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
+  check 'list shows the preset as unloaded' 'unloaded' "$(bin/llm-box list | awk '$2 == "tiny" {print $1}')"
+  bin/llm-box get tiny
+  check 'get downloads and loads a preset' 'loaded' "$(bin/llm-box list | awk '$2 == "tiny" {print $1}')"
   # A website open in a browser of this machine: its requests carry its own Origin or, when its name
   # is made to point here (DNS rebinding), its own Host. The router, then the model's own process.
   status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
@@ -221,15 +221,15 @@ EOF
     check "port $p refuses a page the agent wrote" 403 "$(status -H 'Origin: null' "$u")"
     check "port $p refuses a website's name pointing here" 403 "$(status -H 'Host: example.com' "$u")"
   done
-  check 'ask returns an answer' 1 "$(bin/model ask tiny 'Reply with the word yes.' | grep -c 'tokens/s')"
+  check 'ask returns an answer' 1 "$(bin/llm-box ask tiny 'Reply with the word yes.' | grep -c 'tokens/s')"
   check 'the report measures the loaded model' '0 failed' "$(MODEL_LOADED=tiny bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-  bin/model unload tiny
-  check 'unload frees it' 'unloaded' "$(bin/model list | awk '$2 == "tiny" {print $1}')"
-  if bin/model load broken; then check 'a model that cannot load is reported' fail ok; else check 'a model that cannot load is reported' ok ok; fi
+  bin/llm-box unload tiny
+  check 'unload frees it' 'unloaded' "$(bin/llm-box list | awk '$2 == "tiny" {print $1}')"
+  if bin/llm-box load broken; then check 'a model that cannot load is reported' fail ok; else check 'a model that cannot load is reported' ok ok; fi
   repo=ggml-org/embeddinggemma-300M-GGUF
-  bin/model get "$repo"
-  check 'get downloads a Hugging Face repository' 1 "$(bin/model list | grep -c "$repo")"
-  bin/model rm "$repo:Q8_0"
-  check 'rm deletes it' 0 "$(bin/model list | grep -c "$repo" || true)"
+  bin/llm-box get "$repo"
+  check 'get downloads a Hugging Face repository' 1 "$(bin/llm-box list | grep -c "$repo")"
+  bin/llm-box rm "$repo:Q8_0"
+  check 'rm deletes it' 0 "$(bin/llm-box list | grep -c "$repo" || true)"
 fi
 exit $failed

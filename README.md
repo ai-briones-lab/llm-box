@@ -30,8 +30,8 @@ chmod 700 ~                   # only you can open your home folder, not the user
 sudo apt install git
 git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
 sudo ./install.sh --backend cpu --no-agent
-model get smollm3-3b          # a small model, 1.9 GB
-model ask smollm3-3b "Bonjour ?"
+llm-box get smollm3-3b        # a small model, 1.9 GB
+llm-box ask smollm3-3b "Bonjour ?"
 sudo ./web.sh --local-only    # the agent's page; asks you to choose a name and a password
 ```
 
@@ -45,7 +45,7 @@ Then open <http://127.0.0.1:9932> on the same computer.
 - `--local-only` matters on a laptop: without it the page opens to the local network, and the
   Wi-Fi of a café or a hotel counts as one.
 - A model this small is good for a look around; as a coding agent it makes many mistakes.
-  `model list` shows what else fits your machine.
+  `llm-box list` shows what else fits your machine.
 
 Both services start with the computer. To stop them, also at the next starts, then to use them again:
 
@@ -73,12 +73,12 @@ on another system than Debian, use a virtual machine with Debian 13 (not tried y
    `127.0.0.1:9931`. It loads one model at a time, on demand. Models are stored in
    `/srv/llm/huggingface`.
 4. Writes `/etc/llm-box/models.ini`, the settings of the models. Qwen 4 is not in it yet:
-   `model get qwen4` adds it, once the graphics driver works, with the largest Qwen4-35B-A3B
+   `llm-box get qwen4` adds it, once the graphics driver works, with the largest Qwen4-35B-A3B
    quant that fits the RAM and the card (4-bit from 24 GB of RAM with an 8 GB card, 3-bit
    with 16 GB; without a card, 4-bit from 29 GB of RAM; none below 16 GB).
-   `model get qwen4:UD-IQ3_XXS` chooses a size by hand; `model list` shows them all, with
+   `llm-box get qwen4:UD-IQ3_XXS` chooses a size by hand; `llm-box list` shows them all, with
    what each runs on here (card, card + RAM, processor + RAM, too big).
-   Without a graphics card, `model get lfm2.5-24b-a2b` is faster: LFM2.5-24B-A2B (Liquid AI,
+   Without a graphics card, `llm-box get lfm2.5-24b-a2b` is faster: LFM2.5-24B-A2B (Liquid AI,
    14.5 GB, 2B active parameters; about 12 tokens/s on a Mac Pro 6,1 processor; LFM Open
    License, free below 10 M$ of yearly revenue). It is then the agent's first model.
    Small and fully open (weights, training data and recipes published, Apache 2.0), not
@@ -88,7 +88,7 @@ on another system than Debian, use a virtual machine with Debian 13 (not tried y
    the others, `smollm3-3b` is the agent's first model. Larger, for a graphics card:
    `apertus-8b` (Apertus v1.5 8B, 5.7 GB, fits a 10 GB card; community GGUF) and
    `olmo31-32b` (OLMo 3.1 32B, 19.5 GB, the largest fully open one; slow on a small card).
-   `model get qwen4-abliterated` adds Qwen 4 with fewer refusals (SC117, Apache 2.0, a
+   `llm-box get qwen4-abliterated` adds Qwen 4 with fewer refusals (SC117, Apache 2.0, a
    research release: check important answers), in the largest of its three sizes that fits
    (13.4 to 16.6 GB). It reuses the n-gram table of the Qwen 4 already there, or downloads
    it too (11.5 GB); the files go to `/srv/llm/models`, checked against their checksums.
@@ -107,17 +107,19 @@ llama.cpp build.
 ## Models
 
 ```sh
-model list                # models of the service; Qwen 4 sizes for this machine
-model get qwen4:UD-IQ2_XXS   # another size of Qwen 4 (writes it in models.ini, may ask sudo)
-model get unsloth/gemma-4-E4B-it-GGUF:Q4_K_M   # any GGUF repository on Hugging Face
-model load qwen4          # switch model
-model ask qwen4 "Bonjour ?"
-model rm unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
-model status
+llm-box list                   # models of the service; Qwen 4 sizes for this machine
+llm-box get qwen4:UD-IQ2_XXS   # another size of Qwen 4 (writes it in models.ini, may ask sudo)
+llm-box get unsloth/gemma-4-E4B-it-GGUF:Q4_K_M   # any GGUF repository on Hugging Face
+llm-box load qwen4             # switch model
+llm-box ask qwen4 "Bonjour ?"
+llm-box rm unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
+llm-box status
 ```
 
+These commands were first called `model list`, `model get`...: that form still works.
+
 Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models.ini`, then
-`model reload`.
+`llm-box reload`.
 
 ## Working from a distance
 

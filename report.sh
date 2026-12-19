@@ -88,7 +88,7 @@ service_part() {
     line models "$(jq -r '[.data[] | "\(.id) (\(.status.value))"] | join(", ")' <<<"$models" | cut -c1-150)"
     # The router loads a model at the first question: none loaded is fine once one is set up.
     [ -n "$LOADED" ] || grep -qE '^\[[^]*]+\]' "$INI" 2>/dev/null ||
-      problem 'no model yet: model get qwen4 (llm-box says which one suits this machine)'
+      problem 'no model yet: llm-box get qwen4 (llm-box says which one suits this machine)'
     # A service installed before --cors-origins answers any web page open in a browser here.
     [ "$(curl -s -o /dev/null --max-time 10 -w '%{http_code}' -H 'Origin: https://example.com' "$URL/models")" != 200 ] ||
       problem 'any website open in a browser on this machine can use the model: sudo ./install.sh closes that'

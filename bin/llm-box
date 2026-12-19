@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # llm-box: what is done on this box, what comes next, and how to use it.
 #   llm-box                    the steps, each one done or to do, with the command to type
+#   llm-box list               the models: those here, and what fits this machine
+#   llm-box get NAME           download a model and load it
+#   llm-box load NAME          switch model (also: unload NAME, rm NAME, reload, status)
+#   llm-box ask NAME "..."     one question to a model
 #   llm-box report [--speed]   the state of the box, to send to whoever helps you
 #   llm-box web                install or start the agent's web page, and say how to open it:
 #                              http://THIS_BOX from the local network, with a name and a password
@@ -78,8 +82,8 @@ model_step() {
              jq -r '[.data[] | select(.status.value == "loaded") | .id][0] // empty' 2>/dev/null)
     [[ " $have " == *" $first "* ]] || first=${have%% *}
     step 'Model' "done ($have${loaded:+; loaded now: $loaded})" \
-      'model list          every model, and what fits this machine' \
-      "model ask $first \"Bonjour ?\"   a first question"
+      'llm-box list        every model, and what fits this machine' \
+      "llm-box ask $first \"Bonjour ?\"   a first question"
   else
     local wait='' size
     case $first in
@@ -89,8 +93,8 @@ model_step() {
     esac
     [ "$BACKEND" = cpu ] || [ -n "${CARD_OK:-}" ] || wait='after step 2: the size depends on the card'
     step 'Model' 'to do' \
-      "model get $first     chooses the size for this machine, downloads it ($size), loads it" \
-      'model list          every model, and what fits this machine' ${wait:+"$wait"}
+      "llm-box get $first     chooses the size for this machine, downloads it ($size), loads it" \
+      'llm-box list        every model, and what fits this machine' ${wait:+"$wait"}
   fi
 }
 
@@ -271,6 +275,8 @@ cmd_vpn() {
 main() {
   case ${1:-} in
     ''|help|-h|--help) steps ;;
+    # bin/model, next to this file in the folder and once installed.
+    list|get|load|unload|rm|reload|status|ask) exec "$(dirname "$(readlink -f "$0")")/model" "$@" ;;
     report) need report.sh; as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
     web) as_root "$@"; shift; cmd_web "$@" ;;
     vpn) as_root "$@"; shift; cmd_vpn "$@" ;;
@@ -282,7 +288,7 @@ main() {
       [ -r "$WEB_KEY" ] || as_root "$@"
       [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }
       cat "$WEB_KEY" ;;
-    *) sed -n '3,10p' "$0"; exit 1 ;;
+    *) sed -n '3,14p' "$0"; exit 1 ;;
   esac
 }
 

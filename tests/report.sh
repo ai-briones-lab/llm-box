@@ -120,7 +120,7 @@ elif command -v node >/dev/null; then
   fake_router 12
   ok 'a cache lost between messages is listed as a problem' 'grep -q "fake reads the whole conversation again at each message (cache lost after 12 of 900 tokens)" <<<"$out"'
   fake_router 899 unloaded
-  ok 'nothing loaded and nothing set up is a problem' 'grep -q "no model yet: model get qwen4" <<<"$out"'
+  ok 'nothing loaded and nothing set up is a problem' 'grep -q "no model yet: llm-box get qwen4" <<<"$out"'
   printf '[qwen4]\nhf-repo = x/y:Q4\n' > "$t/ini"
   LLM_BOX_INI=$t/ini fake_router 899 unloaded
   ok 'nothing loaded is fine once a model is set up: it loads at the first question' '! grep -q "no model yet" <<<"$out"'

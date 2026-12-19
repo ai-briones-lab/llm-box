@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# model: download, load and remove models of the local llama.cpp router.
+# Download, load and remove models of the local llama.cpp router. Used as "llm-box get", "llm-box load"...;
+# installed as "model", its older name, which still works.
 set -euo pipefail
 
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
@@ -31,25 +32,25 @@ HF=${HF_URL:-https://huggingface.co}
 
 usage() {
   cat <<'EOF'
-model list                     models the router knows, and the models of llm-box with what fits this machine
-model get NAME                 download a model, then load it
-                               qwen4: the largest size of Qwen 4 that fits this machine;
-                               qwen4:SIZE: that size (model list shows them);
-                               qwen4-abliterated[:SIZE]: Qwen 4 with fewer refusals (SC117);
-                               lfm2.5-24b-a2b: fast on a machine without a graphics card;
-                               smollm3-3b, apertus-4b, olmo3-7b, apertus-8b, olmo31-32b: fully open;
-                               another section of models.ini, or a Hugging Face
-                               repository: owner/repo[:quant], e.g. unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
-model load NAME                load a model (the one loaded before is unloaded)
-model unload NAME              free the memory
-model rm owner/repo[:quant]    delete a downloaded model
-model reload                   read models.ini again
-model status                   service, card memory, disk
-model ask NAME "question"      one question, to check that it answers
+llm-box list                     models the router knows, and the models of llm-box with what fits this machine
+llm-box get NAME                 download a model, then load it
+                                 qwen4: the largest size of Qwen 4 that fits this machine;
+                                 qwen4:SIZE: that size (llm-box list shows them);
+                                 qwen4-abliterated[:SIZE]: Qwen 4 with fewer refusals (SC117);
+                                 lfm2.5-24b-a2b: fast on a machine without a graphics card;
+                                 smollm3-3b, apertus-4b, olmo3-7b, apertus-8b, olmo31-32b: fully open;
+                                 another section of models.ini, or a Hugging Face
+                                 repository: owner/repo[:quant], e.g. unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
+llm-box load NAME                load a model (the one loaded before is unloaded)
+llm-box unload NAME              free the memory
+llm-box rm owner/repo[:quant]    delete a downloaded model
+llm-box reload                   read models.ini again
+llm-box status                   service, card memory, disk
+llm-box ask NAME "question"      one question, to check that it answers
 EOF
 }
 
-fail() { echo "model: $*" >&2; exit 1; }
+fail() { echo "llm-box: $*" >&2; exit 1; }
 api() { curl -fsS --max-time "${TIMEOUT:-30}" "$@"; }
 post() { api -H 'Content-Type: application/json' -d "$2" "$URL$1"; }
 body() { jq -cn --arg m "$1" '{model: $m}'; }
@@ -102,7 +103,7 @@ qwen4_section() {
   cat <<EOF
 
 ; Qwen4-35B-A3B, settings from https://unsloth.ai/docs/models/qwen4. Size chosen by
-; "model get qwen4"; another size: model get qwen4:SIZE (model list shows them).
+; "llm-box get qwen4"; another size: llm-box get qwen4:SIZE (llm-box list shows them).
 ; llama.cpp decides by itself how much goes on the card (--fit). Do not add an "ot" (override
 ; tensor) line: it switches that off, and the whole model then overflows the card (measured on a
 ; 16 GB Radeon: 8 tokens/s instead of 20). To tune by hand: n-cpu-moe = N (expert weights of the
@@ -229,7 +230,7 @@ EOF
   esac
 }
 
-# model get NAME for a model of OTHER_MODELS: writes its section the first time.
+# llm-box get NAME for a model of OTHER_MODELS: writes its section the first time.
 add_other() {
   local memory ram card
   memory=$(awk -v n="$1" '$1 == n {print $3}' <<<"$OTHER_MODELS")
@@ -237,13 +238,13 @@ add_other() {
   grep -q "^\[$1\]" "$INI" 2>/dev/null && return 0
   ram=$(ram_gb); card=$(card_gb)
   if [ "$(runs_on "$memory" "$ram" "${card:-0}")" = 'too big' ]; then
-    fail "$1 needs about $memory GB and does not fit $ram GB of RAM$( [ "${card:-0}" = 0 ] || echo " and a $card GB card") (model list)"
+    fail "$1 needs about $memory GB and does not fit $ram GB of RAM$( [ "${card:-0}" = 0 ] || echo " and a $card GB card") (llm-box list)"
   fi
   save_ini "$(cat "$INI")"$'\n'"$(other_section "$1")"
   api "$URL/models?reload=1" >/dev/null
 }
 
-# model get qwen4[:QUANT]: decides the size and writes it in models.ini before the download.
+# llm-box get qwen4[:QUANT]: decides the size and writes it in models.ini before the download.
 choose_qwen4() {
   local want=${1#qwen4} cur ram card download
   want=${want#:}
@@ -251,16 +252,16 @@ choose_qwen4() {
   ram=$(ram_gb); card=$(card_gb)
   if [ -z "$want" ]; then
     [ -z "$cur" ] || return 0
-    [ -n "$card" ] || fail "cannot read the graphics card's memory (driver not working? sudo ./report.sh), or choose a size: model list"
+    [ -n "$card" ] || fail "cannot read the graphics card's memory (driver not working? sudo ./report.sh), or choose a size: llm-box list"
     read -r want download <<<"$(pick_qwen4_quant "$ram" "$card")"
-    [ -n "$want" ] || fail "no size of Qwen 4 fits $ram GB of RAM $( [ "$card" = 0 ] && echo "without a graphics card" || echo "and a $card GB card"): use a smaller model: model get smollm3-3b (model list)"
+    [ -n "$want" ] || fail "no size of Qwen 4 fits $ram GB of RAM $( [ "$card" = 0 ] && echo "without a graphics card" || echo "and a $card GB card"): use a smaller model: llm-box get smollm3-3b (llm-box list)"
     echo "RAM $ram GB, card $card GB: Qwen 4 $want ($(runs_on "$(awk -v q="$want" '$1 == q {print $2}' <<<"$QWEN4_QUANTS")" "$ram" "$card"), download $download GB)."
   else
-    grep -q "^$want " <<<"$QWEN4_QUANTS" || fail "Qwen 4 has no size $want (model list)"
+    grep -q "^$want " <<<"$QWEN4_QUANTS" || fail "Qwen 4 has no size $want (llm-box list)"
   fi
   [ "$want" != "$cur" ] || return 0
   write_qwen4 "$want"
-  [ -z "$cur" ] || echo "If $cur was downloaded, its files stay on disk (model status shows the free space)."
+  [ -z "$cur" ] || echo "If $cur was downloaded, its files stay on disk (llm-box status shows the free space)."
   api "$URL/models?reload=1" >/dev/null
 }
 
@@ -301,7 +302,7 @@ ablit_section() { # ablit_section MODEL_FILE
   cat <<END
 
 ; Qwen 4 with fewer refusals ($ABLIT_REPO, Apache 2.0; a research release:
-; check important answers). Written by "model get qwen4-abliterated"; the second file next to
+; check important answers). Written by "llm-box get qwen4-abliterated"; the second file next to
 ; it is the n-gram table of unsloth's Qwen 4 (a hard link when Qwen 4 is there).
 [qwen4-abliterated]
 model = $1
@@ -315,7 +316,7 @@ min-p = 0.0
 END
 }
 
-# model get qwen4-abliterated[:QUANT]: chooses the size, downloads its file and the table, and
+# llm-box get qwen4-abliterated[:QUANT]: chooses the size, downloads its file and the table, and
 # writes the section (only the model line when the size changes).
 get_abliterated() {
   local want=${1#qwen4-abliterated} cur ram card resident first table found
@@ -325,16 +326,16 @@ get_abliterated() {
   if [ -z "$want" ]; then
     if [ -n "$cur" ]; then want=$cur
     else
-      [ -n "$card" ] || fail "cannot read the graphics card's memory (driver not working? llm-box report), or choose a size: model list"
+      [ -n "$card" ] || fail "cannot read the graphics card's memory (driver not working? llm-box report), or choose a size: llm-box list"
       while read -r want resident _; do
         [ "$(runs_on "$resident" "$ram" "$card")" = 'too big' ] || break
         want=''
       done <<<"$ABLIT_QUANTS"
-      [ -n "$want" ] || fail "no size of qwen4-abliterated fits $ram GB of RAM$( [ "$card" = 0 ] || echo " and a $card GB card") (model list)"
+      [ -n "$want" ] || fail "no size of qwen4-abliterated fits $ram GB of RAM$( [ "$card" = 0 ] || echo " and a $card GB card") (llm-box list)"
       echo "RAM $ram GB, card $card GB: qwen4-abliterated $want ($(runs_on "$resident" "$ram" "$card"))."
     fi
   fi
-  grep -q "^$want " <<<"$ABLIT_QUANTS" || fail "qwen4-abliterated has no size $want (model list)"
+  grep -q "^$want " <<<"$ABLIT_QUANTS" || fail "qwen4-abliterated has no size $want (llm-box list)"
   first="Qwen4-35B-A3B-GSQ-RCO-$want-abliterated-00001-of-00002.gguf"
   table="$MODELS_DIR/${first/00001-of/00002-of}"
   as_llm install -d "$MODELS_DIR"
@@ -385,7 +386,7 @@ catalogue_table() {
     grep -q "^\[$name\]" "$INI" 2>/dev/null && note="added; $note"
     printf '  %-26s %5s GB %6s GB  %-16s %s\n' "$name" "$resident" "$download" "$where" "$note"
   done <<<"$OTHER_MODELS"
-  echo '  "card" is fastest; "+ RAM" works, slower. Get one: model get NAME (model get qwen4: the largest that fits)'
+  echo '  "card" is fastest; "+ RAM" works, slower. Get one: llm-box get NAME (llm-box get qwen4: the largest that fits)'
   echo "  qwen4-abliterated reuses the n-gram table of a Qwen 4 already here, else downloads it too ($QWEN4_TABLE_GB GB)"
 }
 
@@ -439,7 +440,7 @@ main() {
       fi
       echo; catalogue_table ;;
     get)
-      [ -n "$name" ] || fail 'which model? (model help)'
+      [ -n "$name" ] || fail 'which model? (llm-box list)'
       up
       if [[ $name == qwen4 || $name == qwen4:* ]]; then choose_qwen4 "$name"; name=qwen4
       elif [[ $name == qwen4-abliterated || $name == qwen4-abliterated:* ]]; then get_abliterated "$name"; name=qwen4-abliterated
@@ -453,7 +454,7 @@ main() {
         wait $pid
         # The router names a download owner/repo:QUANT.
         name=$(api "$URL/models?reload=1" | jq -r --arg m "$name" '[.data[].id | select(. == $m or startswith($m + ":"))][0] // empty')
-        [ -n "$name" ] || fail 'the download is not in the list (model list)'
+        [ -n "$name" ] || fail 'the download is not in the list (llm-box list)'
       fi
       load "$name" ;;
     load) [ -n "$name" ] || fail 'which model?'; up; load "$name" ;;
@@ -475,7 +476,7 @@ main() {
       free -g | awk '/^Mem/ {print "RAM: " $3 " GB used of " $2 " GB"}'
       df -h --output=avail,target /srv 2>/dev/null | awk 'NR == 2 {print "disk: " $1 " free on " $2}' ;;
     ask)
-      [ -n "${3:-}" ] || fail 'usage: model ask NAME "question"'; up
+      [ -n "${3:-}" ] || fail 'usage: llm-box ask NAME "question"'; up
       TIMEOUT=1800 post '/v1/chat/completions' "$(jq -cn --arg m "$name" --arg q "$3" '{model: $m, messages: [{role: "user", content: $q}]}')" |
         jq -r '"\(.choices[0].message.content)\n(\(.timings.predicted_per_second | round) tokens/s)"' ;;
     help|-h|--help) usage ;;

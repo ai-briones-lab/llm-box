@@ -32,7 +32,7 @@ printf '\x07\x00\x00\x00\x01' > "$t/efi/SecureBoot-8be4df61-93ca-11d2-aa0d-00e09
 out=$(BOOT_TIME=$before "$B")
 ok 'right after the install it says to restart' 'grep -q "2. Graphics card: TO DO, restart" <<<"$out" && grep -q "sudo reboot" <<<"$out"'
 ok 'with Secure Boot it explains the blue screen' 'grep -q "Enroll MOK, Continue" <<<"$out"'
-ok 'the model waits for the card' 'grep -q "model get qwen4 .*23 to 36 GB" <<<"$out" && grep -q "after step 2" <<<"$out"'
+ok 'the model waits for the card' 'grep -q "llm-box get qwen4 .*23 to 36 GB" <<<"$out" && grep -q "after step 2" <<<"$out"'
 ok 'the install is done, with its build' 'grep -q "1. Install: done (build 13435, cuda version" <<<"$out"'
 ok 'the next commands are the short ones' 'grep -q "llm-box vpn " <<<"$out" && grep -q "llm-box web " <<<"$out" && ! grep -q "wireguard.sh\|web.sh" <<<"$out"'
 ok 'the SSH lines use the person and the address of the box' 'grep -q "ssh andres@192.168.20.150$" <<<"$out" && grep -q "ssh -L 9931:127.0.0.1:9931 andres@192.168.20.150" <<<"$out"'
@@ -51,7 +51,7 @@ ok 'a working card is done' 'grep -q "2. Graphics card: done (NVIDIA GeForce RTX
 ok 'then the model is the next thing, without waiting' 'grep -q "3. Model: to do" <<<"$out" && ! grep -q "after step 2" <<<"$out"'
 printf '[qwen4]\nhf-repo = unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL\n' >> "$t/models.ini"
 out=$("$B")
-ok 'a model in models.ini is done' 'grep -q "3. Model: done (qwen4)" <<<"$out" && grep -q "model ask qwen4" <<<"$out"'
+ok 'a model in models.ini is done' 'grep -q "3. Model: done (qwen4)" <<<"$out" && grep -q "llm-box ask qwen4" <<<"$out"'
 
 echo cpu > "$t/llama/current/.backend"; llama ''
 out=$("$B")
@@ -169,7 +169,14 @@ rm "$t/key"; out=$("$B" key 2>&1)
 ok 'key without the page says to install it' 'grep -q "web page is not installed" <<<"$out"'
 out=$("$B" report --speed)
 ok 'report runs report.sh from the folder, with its option' '[ "$out" = "report --speed" ]'
+out=$("$B" list 2>&1)
+ok 'list shows the models that fit, also without the service' 'grep -q "does not answer" <<<"$out" && grep -q "smollm3-3b " <<<"$out"'
+for w in load unload rm; do
+  out=$("$B" $w 2>&1); code=$?
+  ok "$w without a name asks which model" '[ $code != 0 ] && grep -q "^llm-box: which model" <<<"$out"'
+done
 out=$("$B" nonsense 2>&1)
+ok 'the usage shows the model commands and ends with the key' 'grep -q "llm-box get NAME" <<<"$out" && tail -1 <<<"$out" | grep -q "llm-box key"'
 ok 'an unknown word shows the usage' 'grep -q "llm-box report" <<<"$out"'
 echo "llm-box tests: $pass passed, $fail failed"
 [ $fail = 0 ]

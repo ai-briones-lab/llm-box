@@ -178,6 +178,9 @@ check 'web.sh builds its firewall and service' 'web tests: 26 passed, 0 failed' 
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 gt=$(mktemp -d)
 check 'install.sh tells llm-box its folder and first model' "$PWD qwen4" "$( (CONF_DIR=$gt; BACKEND=cuda; install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "$CHECKOUT $FIRST_MODEL") )"
+check 'and keeps the options of the install for llm-box update' '3 --backend|cpu|--no-agent| b13171' \
+  "$( (CONF_DIR=$gt; BACKEND=cpu; LLAMA_TAG=b13171; ARGS=(--backend cpu --no-agent); install() { :; }; install_guide; unset LLAMA_TAG; . "$gt/llm-box.conf"; echo "${#INSTALL_ARGS[@]} $(printf '%s|' "${INSTALL_ARGS[@]}") $LLAMA_TAG") )"
+check 'none is kept as none' 0 "$( (CONF_DIR=$gt; BACKEND=cpu; ARGS=(); install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "${#INSTALL_ARGS[@]}") )"
 rm -rf "$gt"
 if command -v cargo >/dev/null; then
   if (cd web && cargo test -q >/dev/null 2>&1); then check 'the web server passes its tests' ok ok; else check 'the web server passes its tests (cd web && cargo test)' ok fail; fi

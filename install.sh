@@ -21,6 +21,7 @@ CORS_ORIGINS=localhost,http://host.docker.internal:$PORT
 BACKEND=''
 NVIDIA_REPO=''
 WITH_AGENT=1
+ARGS=()
 REBOOT_NEEDED=''
 KEY_STATE=
 
@@ -271,14 +272,19 @@ install_agent() {
 }
 
 # The command llm-box: what is done and what comes next. It needs this folder (report.sh,
-# web.sh) and the agent's first model. The file's date also tells it whether the machine
-# restarted since this install.
+# web.sh), the agent's first model, and the options of this install for llm-box update. The
+# file's date also tells it whether the machine restarted since this install.
 install_guide() {
   install -m 755 "$HERE/bin/llm-box" /usr/local/bin/llm-box
-  printf 'CHECKOUT=%q\nFIRST_MODEL=%q\n' "$HERE" "$(default_model)" > "$CONF_DIR/llm-box.conf"
+  {
+    printf 'CHECKOUT=%q\nFIRST_MODEL=%q\n' "$HERE" "$(default_model)"
+    echo "INSTALL_ARGS=(${ARGS[*]@Q})"
+    [ -z "${LLAMA_TAG:-}" ] || printf 'LLAMA_TAG=%q\n' "$LLAMA_TAG"
+  } > "$CONF_DIR/llm-box.conf"
 }
 
 main() {
+  ARGS=("$@")
   while [ $# -gt 0 ]; do
     case $1 in
       --nvidia-repo) NVIDIA_REPO=1 ;;

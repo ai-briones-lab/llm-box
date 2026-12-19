@@ -54,6 +54,8 @@ sudo systemctl disable --now llm-box-web llama
 sudo systemctl start llama llm-box-web
 ```
 
+`llm-box update` updates everything, with the same options.
+
 `sudo ./web.sh remove` takes the page away and keeps the projects. There is no command yet to
 remove the rest (the service `llama`, `/opt/llama.cpp`, `/etc/llm-box`, the models in `/srv/llm`,
 the users `llm` and `llmbox`, the Debian packages). To keep all of it apart from your system, or
@@ -98,7 +100,12 @@ on another system than Debian, use a virtual machine with Debian 13 (not tried y
 Nothing listens on the network: every service is on `127.0.0.1`. The model service also refuses
 the requests of websites open in a browser on the same machine (or on one with an SSH tunnel to
 it); only its own chat page passes. Installed before 2026-12-19? Run `install.sh` again to get
-this. Running it again updates llama.cpp and keeps your settings and models.
+this.
+
+`llm-box update` takes the newest llm-box and llama.cpp and installs them with the options of the
+first install (kept in `/etc/llm-box/llm-box.conf`); your settings and models stay, and the page
+stays as open or closed as it was. It restarts the services: an agent at work is interrupted. To
+change the options, run `sudo ./install.sh` with the new ones.
 
 Options: `--nvidia-repo` (driver from NVIDIA's repository, for cards newer than Debian's
 driver, e.g. RTX 50), `--backend cuda|vulkan|cpu`, `--no-agent`. `LLAMA_TAG=b13171` pins a

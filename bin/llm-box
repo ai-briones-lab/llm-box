@@ -9,6 +9,8 @@
 #   llm-box report [--speed]   the state of the box, to send to whoever helps you
 #   llm-box web                install or start the agent's web page, and say how to open it:
 #                              http://THIS_BOX from the local network, with a name and a password
+#   llm-box update             the newest llm-box and llama.cpp, with the options of the install;
+#                              models and settings stay, an agent at work is interrupted
 #   llm-box password           set the name and password of the agent's web page
 #   llm-box vpn [--endpoint HOST:PORT]   install the VPN, and say how to add a device
 #   llm-box key                the page server's own key (for scripts on the box)
@@ -201,7 +203,7 @@ steps() {
   step 'Check' 'any time' 'llm-box report --speed   the state of the box and the speed of the model;' \
     '                         send its output to whoever helps you'
   from_your_computer
-  printf '\nUpdate: cd %s && git pull && sudo ./install.sh   (keeps settings and models)\n' "${CHECKOUT:-llm-box}"
+  printf '\nUpdate: llm-box update   (keeps settings and models)\n'
   echo 'This list again: llm-box'
 }
 
@@ -219,7 +221,7 @@ cmd_web() {
     if web_outdated || { vpn_on && ! web_on_vpn; }; then
       ! web_outdated || echo 'The folder has a newer version of the page: updating it.'
       # Keep the addresses it serves on besides 127.0.0.1, and add the VPN's if it came since.
-      for a in $(grep -o -- '--listen [0-9.]*' "$WEB_UNIT" | cut -d' ' -f2 | grep -vx 127.0.0.1); do listen+=(--listen "$a"); done
+      mapfile -t listen < <(page_listens)
       if vpn_on && ! web_on_vpn; then listen+=(--listen "$VPN_ADDRESS"); fi
       "$CHECKOUT/web.sh" --local-only "${listen[@]}" || exit 1
     else
@@ -254,6 +256,53 @@ cmd_web() {
   fi
 }
 
+# page_listens -> '--listen' and the address, one per line, for those of the page besides 127.0.0.1.
+page_listens() {
+  local a
+  for a in $(grep -o -- '--listen [0-9.]*' "$WEB_UNIT" | cut -d' ' -f2 | grep -vx 127.0.0.1); do printf '%s\n' --listen "$a"; done
+}
+
+# git in the llm-box folder as its owner: root would leave files there that the owner cannot change.
+git_checkout() {
+  local uid; uid=$(stat -c %u "$CHECKOUT")
+  if [ "$uid" = "$(id -u)" ]; then git -C "$CHECKOUT" "$@"
+  else
+    runuser -u "$(stat -c %U "$CHECKOUT")" -- env HOME="$(getent passwd "$uid" | cut -d: -f6)" git -C "$CHECKOUT" "$@"
+  fi
+}
+
+# The same install again from the newest version of the folder. It opens nothing: the page keeps
+# the addresses it has.
+cmd_update() {
+  need install.sh
+  local old new listen=()
+  [ $# = 0 ] || { echo "llm-box: update takes no option; to change those of the install: sudo $CHECKOUT/install.sh OPTIONS" >&2; exit 1; }
+  if ! declare -p INSTALL_ARGS >/dev/null 2>&1; then
+    # Installed before the options were kept: read them from what is there.
+    INSTALL_ARGS=()
+    [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" != cpu ] || INSTALL_ARGS+=(--backend cpu)
+    command -v pi >/dev/null || INSTALL_ARGS+=(--no-agent)
+  fi
+  echo "Updating $CHECKOUT"
+  old=$(git_checkout rev-parse --short HEAD) || { echo "llm-box: $CHECKOUT is not a git folder: nothing updated" >&2; exit 1; }
+  git_checkout pull --ff-only --quiet || {
+    echo "llm-box: the new version could not be taken (see above), nothing changed. Files changed by hand there? git -C $CHECKOUT status" >&2; exit 1; }
+  new=$(git_checkout rev-parse --short HEAD)
+  if [ "$old" = "$new" ]; then echo "llm-box is the newest already ($new)."
+  else echo "llm-box $old -> $new:"; git_checkout log --format='  %s' "$old..$new"; fi
+  echo "Installing with the same options: ${INSTALL_ARGS[*]:-none}${LLAMA_TAG:+, llama.cpp kept at $LLAMA_TAG}"
+  env ${LLAMA_TAG:+LLAMA_TAG="$LLAMA_TAG"} "$CHECKOUT/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || exit 1
+  if [ -e "$WEB_UNIT" ] && web_outdated; then
+    printf '\nThe page has a newer version too.\n'
+    if web_local_only; then
+      mapfile -t listen < <(page_listens)
+      "$CHECKOUT/web.sh" --local-only ${listen[@]+"${listen[@]}"} || exit 1
+    elif web_lan; then "$CHECKOUT/web.sh" || exit 1
+    else echo 'It is only open through SSH; updating it opens it to the local network: llm-box web'; fi
+  fi
+  printf '\nUpdated: llm-box %s\n' "$new"
+}
+
 start_page() {
   [ "$(systemctl is-active llm-box-web.service 2>/dev/null)" != active ] || return 0
   echo 'The page had stopped: starting it.'
@@ -280,6 +329,7 @@ main() {
     report) need report.sh; as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
     web) as_root "$@"; shift; cmd_web "$@" ;;
     vpn) as_root "$@"; shift; cmd_vpn "$@" ;;
+    update) as_root "$@"; shift; cmd_update "$@" ;;
     password)
       need web.sh; as_root "$@"
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
@@ -288,7 +338,7 @@ main() {
       [ -r "$WEB_KEY" ] || as_root "$@"
       [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }
       cat "$WEB_KEY" ;;
-    *) sed -n '3,14p' "$0"; exit 1 ;;
+    *) sed -n '3,16p' "$0"; exit 1 ;;
   esac
 }
 

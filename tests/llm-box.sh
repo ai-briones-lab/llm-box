@@ -169,6 +169,54 @@ rm "$t/key"; out=$("$B" key 2>&1)
 ok 'key without the page says to install it' 'grep -q "web page is not installed" <<<"$out"'
 out=$("$B" report --speed)
 ok 'report runs report.sh from the folder, with its option' '[ "$out" = "report --speed" ]'
+# llm-box update: a folder cloned from a stand-in GitHub, whose install.sh and web.sh log their options.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+stub runuser 'echo "runuser $2" >> '"$t"'/owner; while [ "$1" != -- ]; do shift; done; shift; "$@"'
+git init -q -b main "$t/github"
+for s in install.sh web.sh; do printf '#!/bin/bash\necho "%s $*${LLAMA_TAG:+ tag=$LLAMA_TAG}" >> %s/calls\n[ ! -e %s/%s.fails ]\n' "$s" "$t" "$t" "$s" > "$t/github/$s"; chmod +x "$t/github/$s"; done
+mkdir "$t/github/web"; echo v1 > "$t/github/web/page"
+publish() { git -C "$t/github" add -A; git -C "$t/github" commit -q -m "$1"; }
+publish 'First version'; git clone -q "$t/github" "$t/clone"
+fingerprint() { (. "$here/../web.sh"; web_fingerprint "$t/clone/web") > "$t/built"; }
+fingerprint
+update() { # update CONF_LINE [UNIT]
+  printf 'CHECKOUT=%q\nFIRST_MODEL=x\n%s\n' "$t/clone" "$1" > "$t/conf2"
+  out=$(LLM_BOX_CONF=$t/conf2 WEB_BUILT=$t/built WEB_UNIT=${2:-$t/none} "$B" update 2>&1); code=$?; c=$(calls)
+}
+echo a > "$t/github/new"; publish 'Second version'
+update "INSTALL_ARGS=('--backend' 'cpu' '--no-agent')"
+ok 'update takes the new version and installs it with the same options' '[ $code = 0 ] && [ "$c" = "install.sh --backend cpu --no-agent" ] && [ -e "$t/clone/new" ] && grep -q "^  Second version$" <<<"$out"'
+ok 'the folder is changed as its owner, not as root' 'grep -qx "runuser $(stat -c %U "$t/clone")" "$t/owner"'
+update 'INSTALL_ARGS=()'
+ok 'an install without options is updated without' '[ "$c" = "install.sh " ] && grep -q "is the newest already" <<<"$out"'
+update $'INSTALL_ARGS=()\nLLAMA_TAG=b13171'
+ok 'a pinned llama.cpp stays pinned' '[ "$c" = "install.sh  tag=b13171" ]'
+echo cpu > "$t/llama/current/.backend"; rm -f "$t/bin/pi"
+update ''
+ok 'options not kept by an older install are read from the machine' '[ "$c" = "install.sh --backend cpu --no-agent" ]'
+echo cuda > "$t/llama/current/.backend"; stub pi true
+update ''
+ok 'also with a card and the agent' '[ "$c" = "install.sh " ]'
+unit local-only 127.0.0.1 10.9.0.1; update 'INSTALL_ARGS=()' "$t/web.service"
+ok 'a page that did not change is left alone' '[ "$c" = "install.sh " ]'
+echo v2 > "$t/github/web/page"; publish 'New page'
+update 'INSTALL_ARGS=()' "$t/web.service"
+ok 'a local page is updated and stays local, on its addresses' '[ "$c" = "install.sh |web.sh --local-only --listen 10.9.0.1" ]'
+unit local-only 127.0.0.1; update 'INSTALL_ARGS=()' "$t/web.service"
+ok 'also with no other address' '[ "$c" = "install.sh |web.sh --local-only" ]'
+unit 0.0.0.0; update 'INSTALL_ARGS=()' "$t/web.service"
+ok 'a page on the network stays there' '[ "$c" = "install.sh |web.sh " ]'
+unit 127.0.0.1; update 'INSTALL_ARGS=()' "$t/web.service"
+ok 'a page from before, only through SSH, is not opened by an update' '[ "$c" = "install.sh " ] && grep -q "opens it to the local network: llm-box web" <<<"$out"'
+touch "$t/install.sh.fails"; unit 0.0.0.0; update 'INSTALL_ARGS=()' "$t/web.service"
+ok 'a failed install stops there' '[ $code != 0 ] && [ "$c" = "install.sh " ] && ! grep -q "^Updated" <<<"$out"'
+rm "$t/install.sh.fails"
+echo mine > "$t/clone/new"; echo theirs > "$t/github/new"; publish 'Third version'; update 'INSTALL_ARGS=()'
+ok 'a file changed by hand is kept: nothing is installed' '[ $code != 0 ] && [ -z "$c" ] && [ "$(cat "$t/clone/new")" = mine ] && grep -q "nothing changed" <<<"$out"'
+out=$(LLM_BOX_CONF=$t/conf2 "$B" update --backend cpu 2>&1); c=$(calls)
+ok 'update takes no option' '[ -z "$c" ] && grep -q "takes no option" <<<"$out"'
+ok 'the steps name the command' '"$B" | grep -q "^Update: llm-box update"'
+
 out=$("$B" list 2>&1)
 ok 'list shows the models that fit, also without the service' 'grep -q "does not answer" <<<"$out" && grep -q "smollm3-3b " <<<"$out"'
 # A stand-in model service: $t/models.json is its list, the questions go to $t/asked.

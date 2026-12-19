@@ -557,6 +557,7 @@ const chat = {
     }
     if (m.stopReason === 'error' && m.errorMessage) box.append(el('div', 'sys bad', m.errorMessage));
     if (m.stopReason === 'aborted') box.append(el('div', 'sys', 'Stopped.'));
+    if (m.stopReason === 'length') box.append(el('div', 'sys', 'Cut off: the answer reached the longest length this model may write.'));
     const u = usageLine(m);
     if (u) box.append(el('div', 'usage-line', u));
     messagesEl.append(box);

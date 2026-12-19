@@ -155,7 +155,7 @@ save_ini() {
 # MEMORY = file + about 0.5 GB for the context (c = 8192; 1 to 1.5 GB for c = 16384), until measured.
 OTHER_MODELS='lfm2.5-24b-a2b LiquidAI/LFM2.5-24B-A2B-GGUF:Q4_K_M 14.5 14.5 fast without a card (LFM licence)
 smollm3-3b ggml-org/SmolLM3-3B-GGUF:Q4_K_M 2.5 1.9 small, fully open, French (not measured yet)
-apertus-4b jondale/Apertus-v1.1-4B-Instruct-GGUF:Q4_K_M 3.0 2.4 small, fully open, Swiss, many languages (not measured yet)
+apertus-4b jondale/Apertus-v1.1-4B-Instruct-GGUF:Q4_K_M 3.0 2.4 small, fully open, Swiss, many languages; chat only, no tools (not measured yet)
 olmo3-7b unsloth/Olmo-3-7B-Instruct-GGUF:Q4_K_M 5.0 4.5 fully open, mainly English (not measured yet)
 apertus-8b faruk-zahiragic/Apertus-v1.5-8B-GGUF:Q4_K_M 6.7 5.7 fully open, Swiss, French, fits a 10 GB card (not measured yet)
 olmo31-32b unsloth/Olmo-3.1-32B-Instruct-GGUF:Q4_K_M 21.0 19.5 largest fully open, mainly English, slow on a small card (not measured yet)'
@@ -194,7 +194,8 @@ EOF
 ; Apertus v1.1 4B Instruct (Swiss AI: EPFL, ETH Zurich, CSCS; Apache 2.0 with an acceptable
 ; use policy). Fully open: weights, data (opt-outs of site owners respected), recipes;
 ; 1811 languages. For machines of 8 GB. The GGUF file is a community conversion (Swiss AI
-; publishes none). Not measured on a real machine yet.
+; publishes none). Chat only: its chat template tells the model it has no tools, so the agent
+; cannot read files, run commands or look online with it. Not measured on a real machine yet.
 [apertus-4b]
 hf-repo = jondale/Apertus-v1.1-4B-Instruct-GGUF:Q4_K_M
 load-mode = mmap

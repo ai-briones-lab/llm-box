@@ -31,6 +31,14 @@ pub fn compaction(context: u64) -> (u64, u64) {
     (context / 4, context / 4)
 }
 
+/// The longest answer asked of a model: half of its context, at most Pi's own default. Pi takes an
+/// answer cut below this limit for one that lacked room, summarises the conversation and tries
+/// again, once: with a limit the context cannot hold, a small model that never stops by itself
+/// ends in "Truncated response recovery failed".
+pub fn max_answer(context: u64) -> u64 {
+    (context / 2).min(16384)
+}
+
 /// host:port of an http:// URL (the router is plain HTTP on this machine).
 pub fn host_port(url: &str) -> io::Result<String> {
     let rest = url.strip_prefix("http://").ok_or_else(|| {
@@ -148,6 +156,10 @@ pub async fn models(router: &str) -> io::Result<Vec<Model>> {
 /// template's `enable_thinking` on each request: templates without that variable ignore it, and
 /// it wins over a preset's `reasoning = off`. The level's token budget (Pi's `thinkingBudgets`:
 /// low 2048, medium 8192, high 16384) goes as llama.cpp's per-request `thinking_budget_tokens`.
+/// Pi keeps 4096 tokens of the context free when it works out the limit it sends: with a context
+/// of 8192 it would ask for answers (and summaries) of one token once the conversation passes
+/// 4096. `samplingParams` go in the request last, so the limit is always `max_answer`;
+/// llama.cpp itself stops at the end of the context.
 pub fn models_json(router_for_agent: &str, models: &[Model]) -> Value {
     let list: Vec<Value> = models
         .iter()
@@ -155,6 +167,8 @@ pub fn models_json(router_for_agent: &str, models: &[Model]) -> Value {
             json!({
                 "id": m.id,
                 "contextWindow": m.context,
+                "maxTokens": max_answer(m.context),
+                "samplingParams": {"max_completion_tokens": max_answer(m.context)},
                 "reasoning": true,
                 "compat": {
                     "thinkingFormat": "qwen-chat-template",
@@ -287,6 +301,8 @@ mod tests {
         );
         let first = &mj["providers"][PROVIDER]["models"][0];
         assert_eq!(first["contextWindow"], 16384);
+        assert_eq!(first["maxTokens"], 8192);
+        assert_eq!(first["samplingParams"]["max_completion_tokens"], 8192);
         assert_eq!(first["reasoning"], true);
         assert_eq!(first["compat"]["thinkingFormat"], "qwen-chat-template");
         assert_eq!(
@@ -340,6 +356,13 @@ mod tests {
             std::fs::read_to_string(t.path().join("settings.json")).unwrap(),
             "not json"
         );
+    }
+
+    #[test]
+    fn an_answer_fits_in_the_context() {
+        assert_eq!(max_answer(8192), 4096);
+        assert_eq!(max_answer(32768), 16384);
+        assert_eq!(max_answer(131072), 16384);
     }
 
     #[test]

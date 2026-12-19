@@ -433,7 +433,7 @@ main() {
     list)
       if api "$URL/health" >/dev/null 2>&1; then
         echo 'Known by the model service:'
-        api "$URL/models" | jq -r '.data[] | "  \(.status.value)\t\(.id)"' | sort -k2 | column -t -s $'\t'
+        api "$URL/models" | jq -r '.data[] | "  \(.status.value)\t\(.id)"' | sort -k2 | awk -F'\t' '{printf "%-12s %s\n", $1, $2}'
       else
         echo "The model service does not answer on $URL (systemctl status llama)."
       fi

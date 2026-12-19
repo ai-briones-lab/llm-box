@@ -18,6 +18,47 @@ the state of the box on one screen (card, driver, service, models, agent, VPN; n
 password) and what to do about each problem it finds. `llm-box report --speed` also
 measures the loaded model. (`sudo ./report.sh` in this folder does the same.)
 
+## Try it on your own laptop or computer
+
+llm-box is made for a machine of its own, but a small model runs on an everyday computer too:
+Debian 13, x86_64, 8 GB of RAM or more, no graphics card needed. This setup leaves your graphics
+driver alone and opens nothing to the network. Not tried yet from start to end on a real laptop:
+tell us what fails. Work from your own account, not as root (`sudo whoami` must answer `root`):
+
+```sh
+chmod 700 ~                   # only you can open your home folder, not the users llm-box adds
+sudo apt install git
+git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
+sudo ./install.sh --backend cpu --no-agent
+model get smollm3-3b          # a small model, 1.9 GB
+model ask smollm3-3b "Bonjour ?"
+sudo ./web.sh --local-only    # the agent's page; asks you to choose a name and a password
+```
+
+Then open <http://127.0.0.1:9932> on the same computer.
+
+- `--backend cpu` runs the models on the processor and installs no graphics driver. Without it,
+  `install.sh` uses the graphics card and installs its driver if needed.
+- `--no-agent` leaves out the agent in a terminal, which runs commands without asking and is not
+  in a container. On the page, each project has its own container; leave its Internet switch off
+  unless the project needs it.
+- `--local-only` matters on a laptop: without it the page opens to the local network, and the
+  Wi-Fi of a café or a hotel counts as one.
+- A model this small is good for a look around; as a coding agent it makes many mistakes.
+  `model list` shows what else fits your machine.
+
+Both services start with the computer. To stop them, also at the next starts, then to use them again:
+
+```sh
+sudo systemctl disable --now llm-box-web llama
+sudo systemctl start llama llm-box-web
+```
+
+`sudo ./web.sh remove` takes the page away and keeps the projects. There is no command yet to
+remove the rest (the service `llama`, `/opt/llama.cpp`, `/etc/llm-box`, the models in `/srv/llm`,
+the users `llm` and `llmbox`, the Debian packages). To keep all of it apart from your system, or
+on another system than Debian, use a virtual machine with Debian 13 (not tried yet).
+
 ## What `install.sh` does
 
 1. Finds the graphics card. NVIDIA: installs Debian's driver (non-free, headless) and the

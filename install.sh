@@ -126,8 +126,20 @@ pick_vulkan_device() {
        END { if (n > 1 && pick != "") print pick }'
 }
 
+# llama.cpp publishes several builds a day (850 MB each for an NVIDIA card): llm-box update sets
+# LLAMA_KEEP_DAYS to leave a build installed less than that many days ago.
+keep_llama() {
+  local now=$LLAMA_ROOT/current
+  [ -n "${LLAMA_KEEP_DAYS:-}" ] && [ -z "${LLAMA_TAG:-}" ] && [ -x "$now/llama" ] || return 1
+  [ "$(cat "$now/.backend" 2>/dev/null)" = "$BACKEND" ] || return 1
+  # .backend is written by the install, the other files carry the date of the build.
+  [ -n "$(find "$now/.backend" -mtime "-$LLAMA_KEEP_DAYS")" ] || return 1
+  echo "llama.cpp $(readlink "$now") ($BACKEND) was installed less than $LLAMA_KEEP_DAYS days ago: kept (the newest: llm-box update --llama)."
+}
+
 install_llama() {
   local tag=${LLAMA_TAG:-} release pattern asset stage
+  if keep_llama; then return; fi
   stage=$(mktemp -d)
   # Newest build by default: Qwen4 support landed on 2026-12-03 and is still being fixed.
   if [ -n "$tag" ]; then
@@ -303,7 +315,8 @@ main() {
 
   say 'Base packages'
   apt-get update -qq
-  apt_install ca-certificates curl jq pciutils tmux git
+  # libgomp1: llama.cpp's builds need it, and a minimal Debian lacks it.
+  apt_install ca-certificates curl jq pciutils tmux git libgomp1
 
   [ -n "$BACKEND" ] || BACKEND=$(detect_backend)
   [[ $BACKEND =~ ^(cuda|vulkan|cpu)$ ]] || fail '--backend must be cuda, vulkan or cpu'

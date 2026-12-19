@@ -102,9 +102,10 @@ the requests of websites open in a browser on the same machine (or on one with a
 it); only its own chat page passes. Installed before 2026-12-19? Run `install.sh` again to get
 this.
 
-`llm-box update` takes the newest llm-box and llama.cpp and installs them with the options of the
-first install (kept in `/etc/llm-box/llm-box.conf`); your settings and models stay, and the page
-stays as open or closed as it was. It restarts the services: an agent at work is interrupted. To
+`llm-box update` takes the newest llm-box and installs it with the options of the first install
+(kept in `/etc/llm-box/llm-box.conf`); your settings and models stay, and the page stays as open
+or closed as it was. llama.cpp, which publishes several builds a day, is left alone until it was
+installed 14 days ago; `llm-box update --llama` takes its newest build at once. The update restarts the services: an agent at work is interrupted. To
 change the options, run `sudo ./install.sh` with the new ones.
 
 Options: `--nvidia-repo` (driver from NVIDIA's repository, for cards newer than Debian's

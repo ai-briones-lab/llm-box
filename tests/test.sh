@@ -180,6 +180,14 @@ gt=$(mktemp -d)
 check 'install.sh tells llm-box its folder and first model' "$PWD qwen4" "$( (CONF_DIR=$gt; BACKEND=cuda; install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "$CHECKOUT $FIRST_MODEL") )"
 check 'and keeps the options of the install for llm-box update' '3 --backend|cpu|--no-agent| b13171' \
   "$( (CONF_DIR=$gt; BACKEND=cpu; LLAMA_TAG=b13171; ARGS=(--backend cpu --no-agent); install() { :; }; install_guide; unset LLAMA_TAG; . "$gt/llm-box.conf"; echo "${#INSTALL_ARGS[@]} $(printf '%s|' "${INSTALL_ARGS[@]}") $LLAMA_TAG") )"
+mkdir "$gt/b1"; printf '#!/bin/sh\n' > "$gt/b1/llama"; chmod +x "$gt/b1/llama"; echo cpu > "$gt/b1/.backend"; ln -s b1 "$gt/current"
+keeps() { (LLAMA_ROOT=$gt; BACKEND=$1; LLAMA_KEEP_DAYS=$2; LLAMA_TAG=$3; if keep_llama >/dev/null; then echo kept; else echo newest; fi); }
+check 'update keeps a llama.cpp installed lately' kept "$(keeps cpu 14 '')"
+check 'install.sh by itself takes the newest' newest "$(keeps cpu '' '')"
+check 'a build for another card is replaced' newest "$(keeps cuda 14 '')"
+check 'a pinned build is taken as asked' newest "$(keeps cpu 14 b2)"
+touch -d '15 days ago' "$gt/b1/.backend"
+check 'an older one is replaced' newest "$(keeps cpu 14 '')"
 check 'none is kept as none' 0 "$( (CONF_DIR=$gt; BACKEND=cpu; ARGS=(); install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "${#INSTALL_ARGS[@]}") )"
 rm -rf "$gt"
 if command -v cargo >/dev/null; then

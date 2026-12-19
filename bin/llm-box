@@ -9,8 +9,8 @@
 #   llm-box report [--speed]   the state of the box, to send to whoever helps you
 #   llm-box web                install or start the agent's web page, and say how to open it:
 #                              http://THIS_BOX from the local network, with a name and a password
-#   llm-box update             the newest llm-box and llama.cpp, with the options of the install;
-#                              models and settings stay, an agent at work is interrupted
+#   llm-box update [--llama]   the newest llm-box, with the options of the install; also llama.cpp
+#                              when it is 14 days old, or with --llama. Interrupts an agent at work
 #   llm-box password           set the name and password of the agent's web page
 #   llm-box vpn [--endpoint HOST:PORT]   install the VPN, and say how to add a device
 #   llm-box key                the page server's own key (for scripts on the box)
@@ -275,8 +275,13 @@ git_checkout() {
 # the addresses it has.
 cmd_update() {
   need install.sh
-  local old new listen=()
-  [ $# = 0 ] || { echo "llm-box: update takes no option; to change those of the install: sudo $CHECKOUT/install.sh OPTIONS" >&2; exit 1; }
+  local old new listen=() keep=14
+  case $* in
+    '') ;;
+    --llama) keep=''
+      [ -z "${LLAMA_TAG:-}" ] || { echo "llm-box: the install keeps llama.cpp at $LLAMA_TAG; to follow the newest again, without LLAMA_TAG: sudo $CHECKOUT/install.sh ${INSTALL_ARGS[*]:-}" >&2; exit 1; } ;;
+    *) echo "llm-box: update takes no option but --llama; to change those of the install: sudo $CHECKOUT/install.sh OPTIONS" >&2; exit 1 ;;
+  esac
   if ! declare -p INSTALL_ARGS >/dev/null 2>&1; then
     # Installed before the options were kept: read them from what is there.
     INSTALL_ARGS=()
@@ -291,7 +296,7 @@ cmd_update() {
   if [ "$old" = "$new" ]; then echo "llm-box is the newest already ($new)."
   else echo "llm-box $old -> $new:"; git_checkout log --format='  %s' "$old..$new"; fi
   echo "Installing with the same options: ${INSTALL_ARGS[*]:-none}${LLAMA_TAG:+, llama.cpp kept at $LLAMA_TAG}"
-  env ${LLAMA_TAG:+LLAMA_TAG="$LLAMA_TAG"} "$CHECKOUT/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || exit 1
+  env LLAMA_KEEP_DAYS=$keep ${LLAMA_TAG:+LLAMA_TAG="$LLAMA_TAG"} "$CHECKOUT/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || exit 1
   if [ -e "$WEB_UNIT" ] && web_outdated; then
     printf '\nThe page has a newer version too.\n'
     if web_local_only; then

@@ -173,7 +173,7 @@ ok 'report runs report.sh from the folder, with its option' '[ "$out" = "report 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 stub runuser 'echo "runuser $2" >> '"$t"'/owner; while [ "$1" != -- ]; do shift; done; shift; "$@"'
 git init -q -b main "$t/github"
-for s in install.sh web.sh; do printf '#!/bin/bash\necho "%s $*${LLAMA_TAG:+ tag=$LLAMA_TAG}" >> %s/calls\n[ ! -e %s/%s.fails ]\n' "$s" "$t" "$t" "$s" > "$t/github/$s"; chmod +x "$t/github/$s"; done
+for s in install.sh web.sh; do printf '#!/bin/bash\necho "%s $*${LLAMA_TAG:+ tag=$LLAMA_TAG}" >> %s/calls\n[ $0 = %s ] || echo "keep=$LLAMA_KEEP_DAYS" > %s/keep\n[ ! -e %s/%s.fails ]\n' "$s" "$t" "$t/clone/web.sh" "$t" "$t" "$s" > "$t/github/$s"; chmod +x "$t/github/$s"; done
 mkdir "$t/github/web"; echo v1 > "$t/github/web/page"
 publish() { git -C "$t/github" add -A; git -C "$t/github" commit -q -m "$1"; }
 publish 'First version'; git clone -q "$t/github" "$t/clone"
@@ -181,12 +181,18 @@ fingerprint() { (. "$here/../web.sh"; web_fingerprint "$t/clone/web") > "$t/buil
 fingerprint
 update() { # update CONF_LINE [UNIT]
   printf 'CHECKOUT=%q\nFIRST_MODEL=x\n%s\n' "$t/clone" "$1" > "$t/conf2"
-  out=$(LLM_BOX_CONF=$t/conf2 WEB_BUILT=$t/built WEB_UNIT=${2:-$t/none} "$B" update 2>&1); code=$?; c=$(calls)
+  out=$(LLM_BOX_CONF=$t/conf2 WEB_BUILT=$t/built WEB_UNIT=${2:-$t/none} "$B" update ${3:-} 2>&1); code=$?; c=$(calls)
+  keep=$(cat "$t/keep" 2>/dev/null); rm -f "$t/keep"
 }
 echo a > "$t/github/new"; publish 'Second version'
 update "INSTALL_ARGS=('--backend' 'cpu' '--no-agent')"
 ok 'update takes the new version and installs it with the same options' '[ $code = 0 ] && [ "$c" = "install.sh --backend cpu --no-agent" ] && [ -e "$t/clone/new" ] && grep -q "^  Second version$" <<<"$out"'
 ok 'the folder is changed as its owner, not as root' 'grep -qx "runuser $(stat -c %U "$t/clone")" "$t/owner"'
+ok 'and leaves a recent llama.cpp' '[ "$keep" = keep=14 ]'
+update 'INSTALL_ARGS=()' "$t/none" --llama
+ok 'update --llama takes the newest llama.cpp' '[ "$c" = "install.sh " ] && [ "$keep" = keep= ]'
+update $'INSTALL_ARGS=(--no-agent)\nLLAMA_TAG=b13171' "$t/none" --llama
+ok 'but not when the install pinned one: it says how to change that' '[ $code != 0 ] && [ -z "$c" ] && grep -q "keeps llama.cpp at b13171.*install.sh --no-agent$" <<<"$out"'
 update 'INSTALL_ARGS=()'
 ok 'an install without options is updated without' '[ "$c" = "install.sh " ] && grep -q "is the newest already" <<<"$out"'
 update $'INSTALL_ARGS=()\nLLAMA_TAG=b13171'
@@ -214,7 +220,7 @@ rm "$t/install.sh.fails"
 echo mine > "$t/clone/new"; echo theirs > "$t/github/new"; publish 'Third version'; update 'INSTALL_ARGS=()'
 ok 'a file changed by hand is kept: nothing is installed' '[ $code != 0 ] && [ -z "$c" ] && [ "$(cat "$t/clone/new")" = mine ] && grep -q "nothing changed" <<<"$out"'
 out=$(LLM_BOX_CONF=$t/conf2 "$B" update --backend cpu 2>&1); c=$(calls)
-ok 'update takes no option' '[ -z "$c" ] && grep -q "takes no option" <<<"$out"'
+ok 'update takes no other option' '[ -z "$c" ] && grep -q "takes no option but --llama" <<<"$out"'
 ok 'the steps name the command' '"$B" | grep -q "^Update: llm-box update"'
 
 out=$("$B" list 2>&1)

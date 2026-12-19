@@ -114,9 +114,66 @@ pub fn list(dir: &Path, cwd: &str) -> io::Result<Vec<Session>> {
     Ok(out)
 }
 
+/// After the project's folder moved (a rename with the local runtime): the conversations held
+/// in `from` are rewritten to say `to`, or Pi would refuse to reopen them.
+pub fn move_cwd(dir: &Path, from: &str, to: &str) -> io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !valid_file(&name) || !e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = e.path();
+        let text = std::fs::read_to_string(&path)?;
+        let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
+        let Ok(mut header) = serde_json::from_str::<Value>(first) else {
+            continue;
+        };
+        if header["type"] != "session" || header["cwd"] != from {
+            continue;
+        }
+        header["cwd"] = to.into();
+        let tmp = dir.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, format!("{header}\n{rest}"))?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_folder_keeps_its_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let msg = r#"{"type":"message","message":{"role":"user","content":"hi /old"}}"#;
+        let held = |cwd: &str| {
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"a\",\"timestamp\":\"t\",\"cwd\":\"{cwd}\"}}\n{msg}\n"
+            )
+        };
+        std::fs::write(dir.path().join("a.jsonl"), held("/old")).unwrap();
+        std::fs::write(dir.path().join("b.jsonl"), held("/elsewhere")).unwrap();
+        move_cwd(dir.path(), "/old", "/new").unwrap();
+        assert_eq!(list(dir.path(), "/new").unwrap().len(), 1);
+        let a = std::fs::read_to_string(dir.path().join("a.jsonl")).unwrap();
+        assert!(a.ends_with(&format!("\n{msg}\n")), "rest kept: {a}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.jsonl")).unwrap(),
+            held("/elsewhere")
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "no temp file left"
+        );
+        move_cwd(&dir.path().join("missing"), "/old", "/new").unwrap();
+    }
 
     #[test]
     fn file_names() {

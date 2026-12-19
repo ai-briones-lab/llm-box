@@ -187,8 +187,12 @@ pub fn status_line(pi: &str, detail: &str) -> String {
     json!({"type": "llmbox_status", "pi": pi, "detail": detail}).to_string()
 }
 
+/// serde_json writes keys sorted, not in the order of `status_line`: parse, never match a prefix.
 pub fn is_exit_status(line: &str) -> bool {
-    line.starts_with(r#"{"type":"llmbox_status""#) && line.contains(r#""pi":"exited""#)
+    line.len() < 4096
+        && line.contains(r#""llmbox_status""#)
+        && serde_json::from_str::<Value>(line)
+            .is_ok_and(|v| v["type"] == "llmbox_status" && v["pi"] == "exited")
 }
 
 #[derive(Default)]
@@ -379,6 +383,15 @@ async fn run_pi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_status_is_recognised() {
+        assert!(is_exit_status(&status_line("exited", "signal: 9")));
+        assert!(!is_exit_status(&status_line("running", "")));
+        assert!(!is_exit_status(
+            r#"{"type":"message_update","text":"\"llmbox_status\" \"pi\":\"exited\""}"#
+        ));
+    }
 
     #[test]
     fn token_updates_lose_the_whole_message_but_keep_the_token() {

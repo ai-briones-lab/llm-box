@@ -16,7 +16,7 @@
   <span class="spacer"></span>
   <select id="model-select" title="The model of the box, for every project (it holds one at a time)" aria-label="Model"></select>
   <button id="think-btn" type="button" class="small think-btn" aria-pressed="false" disabled title="Thinking: the model reasons before answering (slower, often better on hard tasks)">Thinking off</button>
-  <button id="panel-btn" class="icon-btn" aria-label="Files, preview, terminal" title="Files, preview, terminal">&#9707;</button>
+  <button id="panel-btn" class="icon-btn" aria-label="Show or hide files, preview, terminal" title="Show or hide files, preview, terminal">&#9707;</button>
 </header>
 
 <div class="layout">
@@ -65,6 +65,7 @@
   </main>
 
   <section id="panel" class="panel">
+    <div id="panel-resize" class="panel-resize" role="separator" aria-orientation="vertical" aria-label="Resize the panel" title="Drag to resize, double-click for the default width"></div>
     <nav class="tabs">
       <button data-tab="files" class="tab active">Files</button>
       <button data-tab="preview" class="tab">Preview</button>
@@ -85,7 +86,8 @@
         <button type="submit" class="small">Open</button>
         <button id="preview-reload" type="button" class="small">Reload</button>
       </form>
-      <iframe id="preview-frame" class="preview-frame" sandbox="allow-scripts allow-forms allow-modals allow-popups" title="Preview"></iframe>
+      <p id="preview-empty" class="preview-empty">Nothing to show yet: type a file of the project (index.html) and press Open, or press an “Open … in preview” button in the conversation.</p>
+      <iframe id="preview-frame" class="preview-frame" sandbox="allow-scripts allow-forms allow-modals allow-popups" title="Preview" hidden></iframe>
     </div>
     <div id="tab-terminal" class="tab-body">
       <div id="terminal" class="terminal"></div>

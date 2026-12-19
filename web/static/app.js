@@ -77,8 +77,11 @@ function renderProjects() {
       const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!p.internet;
       cb.addEventListener('click', (ev) => ev.stopPropagation());
       cb.addEventListener('change', async () => {
+        cb.disabled = true;
+        chat.hold = true;
         try { await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'PATCH', json: { internet: cb.checked } }); }
         catch (e) { alert('Could not change internet access: ' + e.message); }
+        chat.wake(p.name);
         loadProjects();
       });
       toggle.append(cb, document.createTextNode(' Internet'));
@@ -86,8 +89,10 @@ function renderProjects() {
       ss.addEventListener('click', async (ev) => {
         ev.stopPropagation();
         ss.disabled = true;
-        try { await api(`/api/projects/${encodeURIComponent(p.name)}/${p.running ? 'stop' : 'start'}`, { method: 'POST' }); }
-        catch (e) { alert(e.message); }
+        try {
+          await api(`/api/projects/${encodeURIComponent(p.name)}/${p.running ? 'stop' : 'start'}`, { method: 'POST' });
+          if (!p.running) chat.wake(p.name);
+        } catch (e) { alert(e.message); }
         loadProjects();
       });
       const rn = el('button', 'small', 'Rename');
@@ -146,7 +151,7 @@ async function selectProject(name) {
   try { state.viewBase = (await api(`/api/projects/${encodeURIComponent(name)}/view`)).base; }
   catch (e) { console.error(e); }
   loadFiles('');
-  $('preview-frame').removeAttribute('src');
+  clearPreview();
   $('preview-path').value = '';
   term.reset();
   if (activeTab === 'terminal') term.connect(name);
@@ -385,6 +390,7 @@ const chat = {
   pending: {},        // request id -> command type
   live: null,         // { el, blocks: {index: {kind, el, text, args}} } for the streaming assistant message
   tools: {},          // toolCallId -> details element
+  hold: false,        // the internet switch is restarting the agent
 
   connect(project) {
     this.close();
@@ -419,14 +425,29 @@ const chat = {
       try { rec = JSON.parse(ev.data); } catch (_) { return; }
       this.handle(rec);
     };
-    ws.onclose = () => {
+    ws.onclose = async () => {
       if (this.ws !== ws) return;
       setComposer(false);
       setBusy(false);
+      // The internet switch is restarting the agent: wake() reconnects once it is done.
+      if (this.hold) { this.ws = null; setConn('restarting the agent…'); return; }
+      // Reconnecting would start a stopped project again: wait for its Start button.
+      await loadProjects();
+      if (this.ws !== ws || this.project !== project) return;
+      if (state.projects.some((p) => p.name === project && !p.running)) {
+        this.ws = null;
+        setConn('project stopped: press Start to talk to the agent');
+        return;
+      }
       const delay = Math.min(15000, 500 * 2 ** this.retry++);
       setConn(`disconnected, retrying in ${Math.round(delay / 1000)} s`);
       this.timer = setTimeout(() => { if (this.project === project) this.open(); }, delay);
     };
+  },
+  // After the project started again: reconnect a page left waiting.
+  wake(project) {
+    this.hold = false;
+    if (this.project === project && !this.ws) { clearTimeout(this.timer); this.open(); }
   },
   send(cmd) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
@@ -982,10 +1003,68 @@ function showTab(name) {
   if (name === 'files' && state.current) loadFiles(state.filesPath);
 }
 $('menu-btn').addEventListener('click', () => document.body.classList.toggle('menu-open'));
-$('panel-btn').addEventListener('click', () => {
-  document.body.classList.toggle('panel-open');
-  if (activeTab === 'terminal') setTimeout(() => term.fit(), 50);
+
+// ---------- Side panel: hide, show, resize ----------
+// On wide screens the panel is a column the person can hide or resize (kept in this browser);
+// on narrow ones it opens over the conversation.
+const wideScreen = window.matchMedia('(min-width: 1001px)');
+const prefs = {
+  get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
+  set(k, v) {
+    try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, String(v)); } catch (_) { /* not kept */ }
+  },
+};
+const layoutEl = document.querySelector('.layout');
+function showPanel(show) {
+  if (wideScreen.matches) {
+    document.body.classList.toggle('panel-hidden', !show);
+    prefs.set('llmbox-panel-hidden', show ? null : '1');
+  } else {
+    document.body.classList.toggle('panel-open', show);
+  }
+}
+const panelShown = () => (wideScreen.matches
+  ? !document.body.classList.contains('panel-hidden')
+  : document.body.classList.contains('panel-open'));
+$('panel-btn').addEventListener('click', () => showPanel(!panelShown()));
+if (prefs.get('llmbox-panel-hidden')) document.body.classList.add('panel-hidden');
+
+// The width is a share of the page, so it follows when the window changes size.
+function setPanelShare(pct) {
+  if (pct === null) { layoutEl.style.removeProperty('--panel-w'); return; }
+  layoutEl.style.setProperty('--panel-w', pct.toFixed(1) + '%');
+}
+function clampPanelShare(px) {
+  const total = layoutEl.clientWidth;
+  const sidebar = $('sidebar').offsetWidth;
+  const max = Math.min(0.7 * total, total - sidebar - 320);  // the chat keeps 320 px
+  return (100 * Math.max(260, Math.min(max, px))) / total;
+}
+const savedShare = Number(prefs.get('llmbox-panel-width'));
+if (savedShare > 0 && savedShare < 90) setPanelShare(savedShare);
+const resizer = $('panel-resize');
+resizer.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  resizer.setPointerCapture(ev.pointerId);
+  document.body.classList.add('resizing');
+  let share = null;
+  const move = (e) => {
+    share = clampPanelShare(layoutEl.getBoundingClientRect().right - e.clientX);
+    setPanelShare(share);
+  };
+  const done = () => {
+    resizer.removeEventListener('pointermove', move);
+    resizer.removeEventListener('pointerup', done);
+    resizer.removeEventListener('pointercancel', done);
+    document.body.classList.remove('resizing');
+    if (share !== null) prefs.set('llmbox-panel-width', share.toFixed(1));
+  };
+  resizer.addEventListener('pointermove', move);
+  resizer.addEventListener('pointerup', done);
+  resizer.addEventListener('pointercancel', done);
 });
+resizer.addEventListener('dblclick', () => { setPanelShare(null); prefs.set('llmbox-panel-width', null); });
 
 // ---------- Files ----------
 function relativePath(p) {
@@ -1058,7 +1137,7 @@ function openPreview(path) {
   $('preview-path').value = path;
   loadPreview();
   showTab('preview');
-  if (window.matchMedia('(max-width: 1000px)').matches) document.body.classList.add('panel-open');
+  showPanel(true);
 }
 function loadPreview() {
   const path = relativePath($('preview-path').value.trim() || 'index.html');
@@ -1066,6 +1145,14 @@ function loadPreview() {
   if (!url) return;
   // A changing query string makes the browser fetch the page again instead of using its cache.
   $('preview-frame').src = url + (url.includes('?') ? '&' : '?') + '_=' + Date.now();
+  $('preview-frame').hidden = false;
+  $('preview-empty').hidden = true;
+}
+// An empty frame would be a white block in a dark theme: show a note in the page's colours.
+function clearPreview() {
+  $('preview-frame').removeAttribute('src');
+  $('preview-frame').hidden = true;
+  $('preview-empty').hidden = false;
 }
 $('preview-bar').addEventListener('submit', (ev) => { ev.preventDefault(); loadPreview(); });
 $('preview-reload').addEventListener('click', loadPreview);

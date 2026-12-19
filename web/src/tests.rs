@@ -516,7 +516,44 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
         v["type"] == "llmbox_status" && v["pi"] == "exited"
     })
     .await;
-    assert_eq!(st["pi"], "exited");
+    assert_eq!(st["detail"], "project stopped");
+    assert_closed(&mut a).await;
+
+    // The internet switch restarts Pi: the page is told why, its socket closes, and the page
+    // reconnecting gets a new Pi.
+    let mut a = ws(&addr, "/api/projects/site/agent", &e.key).await;
+    next_text(&mut a, |v| v["type"] == "hello").await;
+    let (s, _, _) = call(
+        &e.app,
+        send_json(
+            "PATCH",
+            "/api/projects/site",
+            &e.key,
+            json!({"internet": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let st = next_text(&mut a, |v| {
+        v["type"] == "llmbox_status" && v["pi"] == "exited"
+    })
+    .await;
+    assert_eq!(st["detail"], "internet turned on, restarting");
+    assert_closed(&mut a).await;
+    let mut a = ws(&addr, "/api/projects/site/agent", &e.key).await;
+    next_text(&mut a, |v| v["type"] == "hello").await;
+}
+
+async fn assert_closed(s: &mut Ws) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(m)) = s.next().await {
+            if m.is_close() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the server closes the socket");
 }
 
 #[tokio::test]
@@ -700,6 +737,16 @@ async fn projects_are_renamed_with_their_files_settings_and_conversations() {
     let sessions = e.app.store.agent_dir("site").join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
     std::fs::write(sessions.join("one.jsonl"), "{}").unwrap();
+    let held_in = e.app.store.root.join("site").display().to_string();
+    std::fs::write(
+        sessions.join("two.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type": "session", "version": 3, "id": "b", "timestamp": "t", "cwd": held_in}),
+            json!({"type": "message", "message": {"role": "user", "content": "hello"}})
+        ),
+    )
+    .unwrap();
     let rename = |from: &str, to: &str| {
         send_json(
             "POST",
@@ -735,6 +782,13 @@ async fn projects_are_renamed_with_their_files_settings_and_conversations() {
             .exists()
     );
     assert!(!e.app.store.state_dir("site").exists());
+    let (_, _, body) = call(&e.app, get("/api/projects/web/sessions", Some(&e.key))).await;
+    let listed: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        listed.len(),
+        1,
+        "the conversation follows the folder: {body}"
+    );
 
     assert_eq!(
         call(&e.app, rename("web", "other")).await.0,

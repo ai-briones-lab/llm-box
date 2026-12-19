@@ -437,7 +437,12 @@ async fn update_project(
         }
         // The network is fixed when a container is created: make a new one.
         let was_running = app.runtime.is_running(&name).await;
-        app.agents.stop(&name);
+        let why = if u.internet {
+            "internet turned on, restarting"
+        } else {
+            "internet turned off, restarting"
+        };
+        app.agents.restart(&name, why);
         if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
             return io_error(e);
         }
@@ -464,7 +469,7 @@ async fn stop_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> 
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
-    app.agents.stop(&name);
+    app.agents.restart(&name, "project stopped");
     match app.runtime.stop(&name).await {
         Ok(()) => Json(project_json(&app, &name).await).into_response(),
         Err(e) => io_error(e),
@@ -502,10 +507,21 @@ async fn rename_project(
     if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
         return io_error(e);
     }
-    match app.store.rename(&name, &to.name) {
-        Ok(()) => Json(project_json(&app, &to.name).await).into_response(),
-        Err(e) => io_error(e),
+    let from_cwd = app.runtime.work_dir(&app.store, &name);
+    if let Err(e) = app.store.rename(&name, &to.name) {
+        return io_error(e);
     }
+    if let (Ok(from), Ok(to_cwd)) = (from_cwd, app.runtime.work_dir(&app.store, &to.name)) {
+        if from != to_cwd {
+            let dir = app.store.agent_dir(&to.name).join("sessions");
+            let moved =
+                tokio::task::spawn_blocking(move || sessions::move_cwd(&dir, &from, &to_cwd)).await;
+            if let Ok(Err(e)) | Err(e) = moved.map_err(io::Error::other) {
+                eprintln!("[{}] conversations not moved: {e}", to.name);
+            }
+        }
+    }
+    Json(project_json(&app, &to.name).await).into_response()
 }
 
 /// Deletes the project for good: its agent and container, its folder, its settings and

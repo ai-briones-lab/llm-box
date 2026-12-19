@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The llama.cpp router: its model list, Pi's settings for it, and the Unix-socket relay that
-//! containers without a network use to reach it.
+//! The llama.cpp router: its model list and Pi's settings for it.
 
 use std::{io, path::Path};
 
@@ -8,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixListener},
+    net::TcpStream,
 };
 
 pub const PROVIDER: &str = "llm-box";
@@ -225,31 +224,6 @@ pub fn write_agent_config(
     Ok(())
 }
 
-/// Relays every connection on `socket` to the router: containers without a network mount the
-/// socket's folder and reach the router through it.
-pub async fn relay(socket: &Path, router: String) -> io::Result<()> {
-    let _ = std::fs::remove_file(socket);
-    if let Some(dir) = socket.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let listener = UnixListener::bind(socket)?;
-    let target = host_port(&router)?;
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut client, _)) = listener.accept().await else {
-                continue;
-            };
-            let target = target.clone();
-            tokio::spawn(async move {
-                if let Ok(mut up) = TcpStream::connect(&target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
-                }
-            });
-        }
-    });
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,7 +345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_reaches_the_router_and_get_json_reads_it() {
+    async fn get_json_reads_the_router() {
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         tokio::spawn(async move {
@@ -393,14 +367,5 @@ mod tests {
         });
         let router = format!("http://{addr}");
         assert_eq!(models(&router).await.unwrap().len(), 2);
-
-        let t = tempfile::tempdir().unwrap();
-        let sock = t.path().join("run/router.sock");
-        relay(&sock, router).await.unwrap();
-        let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
-        c.write_all(b"GET /models HTTP/1.0\r\n\r\n").await.unwrap();
-        let mut out = String::new();
-        c.read_to_string(&mut out).await.unwrap();
-        assert!(out.contains("\"tiny\""));
     }
 }

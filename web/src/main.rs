@@ -7,6 +7,7 @@ mod auth;
 mod boxmodel;
 mod llama;
 mod projects;
+mod relay;
 mod runtime;
 mod sessions;
 mod terminal;
@@ -86,7 +87,7 @@ pub struct App {
     pub pi: Vec<String>,
     pub default_model: Option<String>,
     pub agents: Agents,
-    pub model: boxmodel::BoxModel,
+    pub model: Arc<boxmodel::BoxModel>,
 }
 
 #[tokio::main]
@@ -140,13 +141,19 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
     std::fs::create_dir_all(&args.projects)?;
     std::fs::create_dir_all(&args.state)?;
     let keys = Keys::load_or_create(&args.state.join("key"))?;
+    let model = Arc::new(boxmodel::BoxModel::load(args.state.join("model")));
     let runtime = if args.runtime == "local" {
         Runtime::Local {
             router: args.router.clone(),
         }
     } else {
         let socket_dir = args.state.join("run");
-        llama::relay(&socket_dir.join("router.sock"), args.router.clone()).await?;
+        relay::serve(
+            &socket_dir.join("router.sock"),
+            args.router.clone(),
+            model.clone(),
+        )
+        .await?;
         Runtime::Podman(Podman {
             program: args.podman.clone(),
             image: args.image.clone(),
@@ -167,7 +174,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         pi: args.pi.split_whitespace().map(String::from).collect(),
         default_model: args.default_model.clone(),
         agents: Agents::default(),
-        model: boxmodel::BoxModel::load(args.state.join("model")),
+        model,
     })
 }
 

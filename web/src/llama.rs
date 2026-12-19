@@ -146,7 +146,8 @@ pub async fn models(router: &str) -> io::Result<Vec<Model>> {
 /// OpenAI-compatible provider of its own, rewritten at every start with the router's models.
 /// Every model is marked as reasoning so Pi's thinking level reaches llama.cpp as the chat
 /// template's `enable_thinking` on each request: templates without that variable ignore it, and
-/// it wins over a preset's `reasoning = off`.
+/// it wins over a preset's `reasoning = off`. The level's token budget (Pi's `thinkingBudgets`:
+/// low 2048, medium 8192, high 16384) goes as llama.cpp's per-request `thinking_budget_tokens`.
 pub fn models_json(router_for_agent: &str, models: &[Model]) -> Value {
     let list: Vec<Value> = models
         .iter()
@@ -155,7 +156,10 @@ pub fn models_json(router_for_agent: &str, models: &[Model]) -> Value {
                 "id": m.id,
                 "contextWindow": m.context,
                 "reasoning": true,
-                "compat": {"thinkingFormat": "qwen-chat-template"}
+                "compat": {
+                    "thinkingFormat": "qwen-chat-template",
+                    "thinkingTokenBudgetField": "thinking_budget_tokens"
+                }
             })
         })
         .collect();
@@ -285,6 +289,10 @@ mod tests {
         assert_eq!(first["contextWindow"], 16384);
         assert_eq!(first["reasoning"], true);
         assert_eq!(first["compat"]["thinkingFormat"], "qwen-chat-template");
+        assert_eq!(
+            first["compat"]["thinkingTokenBudgetField"],
+            "thinking_budget_tokens"
+        );
         let s: Value =
             serde_json::from_slice(&std::fs::read(t.path().join("settings.json")).unwrap())
                 .unwrap();

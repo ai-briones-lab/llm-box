@@ -15,7 +15,12 @@
   <span id="current-project" class="current-project">No project</span>
   <span class="spacer"></span>
   <select id="model-select" title="The model of the box, for every project (it holds one at a time)" aria-label="Model"></select>
-  <button id="think-btn" type="button" class="small think-btn" aria-pressed="false" disabled title="Thinking: the model reasons before answering (slower, often better on hard tasks)">Thinking off</button>
+  <select id="think-select" class="think-select" disabled aria-label="Thinking" title="Thinking: the model reasons before answering, up to about 2k / 8k / 16k tokens (slower, often better on hard tasks)">
+    <option value="off">Thinking off</option>
+    <option value="low">Thinking low</option>
+    <option value="medium">Thinking medium</option>
+    <option value="high">Thinking high</option>
+  </select>
   <button id="panel-btn" class="icon-btn" aria-label="Show or hide files, preview, terminal" title="Show or hide files, preview, terminal">&#9707;</button>
 </header>
 

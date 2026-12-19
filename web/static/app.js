@@ -217,16 +217,20 @@ $('model-select').addEventListener('change', async () => {
   }
 });
 
-// Pi has levels off..max; llama.cpp's chat templates only know thinking on or off.
-function setThinking(level) {
-  const on = !!level && level !== 'off';
-  const b = $('think-btn');
-  b.setAttribute('aria-pressed', String(on));
-  b.textContent = on ? 'Thinking on' : 'Thinking off';
+// Pi's levels off..max, shown as four: each level's budget caps the thinking tokens in llama.cpp.
+function thinkingChoice(level) {
+  if (!level || level === 'off') return 'off';
+  if (level === 'minimal') return 'low';
+  if (level === 'xhigh' || level === 'max') return 'high';
+  return level;
 }
-$('think-btn').addEventListener('click', () => {
-  const on = $('think-btn').getAttribute('aria-pressed') === 'true';
-  chat.send({ type: 'set_thinking_level', level: on ? 'off' : 'medium' });
+function setThinking(level) {
+  const s = $('think-select');
+  s.value = thinkingChoice(level);
+  s.classList.toggle('on', s.value !== 'off');
+}
+$('think-select').addEventListener('change', () => {
+  chat.send({ type: 'set_thinking_level', level: $('think-select').value });
 });
 
 // ---------- Light markdown (code fences and inline code only; everything as text nodes) ----------
@@ -508,9 +512,10 @@ const chat = {
       this.send({ type: 'get_state' });
     } else if (kind === 'new_session' || kind === 'switch_session') {
       if (data.cancelled) return;
-      // Pi starts a new conversation at the project's default (off): keep the switch as it was.
-      if (kind === 'new_session' && $('think-btn').getAttribute('aria-pressed') === 'true') {
-        this.send({ type: 'set_thinking_level', level: 'medium' });
+      // Pi starts a new conversation at the project's default (off): keep the menu's level.
+      const think = $('think-select').value;
+      if (kind === 'new_session' && think !== 'off') {
+        this.send({ type: 'set_thinking_level', level: think });
       }
       this.send({ type: 'get_messages' });
       this.send({ type: 'get_state' });
@@ -970,7 +975,7 @@ function setComposer(on) {
   $('send-btn').disabled = !on;
   $('new-conv-btn').disabled = !on;
   $('history-btn').disabled = !on;
-  $('think-btn').disabled = !on;
+  $('think-select').disabled = !on;
   if (!on) closeHistory();
 }
 

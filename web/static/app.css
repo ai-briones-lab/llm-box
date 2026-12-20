@@ -249,6 +249,8 @@ details.tool pre.tool-output:empty { display: none; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+.model-note { margin: 0; padding: 6px 12px; border-top: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 13px; }
+.model-note:not([hidden]) + .composer { border-top: 0; padding-top: 0; }
 .composer {
   display: flex;
   gap: 8px;

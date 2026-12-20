@@ -97,16 +97,19 @@ check 'a name outside the catalogue is left to the router' '' "$(in_model cpu 32
 check 'without a card the agent starts on LFM' lfm2.5-24b-a2b "$(BACKEND=cpu RAM_GB=32; default_model)"
 check 'unless LFM does not fit' qwen4 "$(BACKEND=cpu RAM_GB=16; default_model)"
 check 'with a card the agent starts on Qwen 4' qwen4 "$(BACKEND=cuda RAM_GB=64; default_model)"
-check 'a machine of 8 GB without a card starts on SmolLM3' smollm3-3b "$(BACKEND=cpu RAM_GB=8; default_model)"
+check 'a machine of 8 GB without a card starts on Qwen3.5 4B' qwen3.5-4b "$(BACKEND=cpu RAM_GB=8; default_model)"
+check 'a smaller one on SmolLM3' smollm3-3b "$(BACKEND=cpu RAM_GB=7; default_model)"
 check 'between them, Qwen 4 on the processor' qwen4 "$(BACKEND=cpu RAM_GB=17; default_model)"
 same=yes
 while read -r name repo _; do
   [ "$(other_section "$name" | sed -n 's/^hf-repo = //p')" = "$repo" ] || { same="no: $name"; break; }
 done <<<"$OTHER_MODELS"
 check 'every model of the list has its settings, with the same file' yes "$same"
+check 'the page marks the chat only models of the list' "$(awk '/chat only/ {print $1}' <<<"$OTHER_MODELS" | sort | paste -sd' ')" \
+  "$(sed -n '/^const CHAT_ONLY/,/;$/p' web/src/llama.rs | grep -oE '"[^"]+"' | tr -d '"' | grep -Fxf <(awk '{print $1}' <<<"$OTHER_MODELS") | sort | paste -sd' ')"
 printf 'version = 1\n[*]\n' > "$mt/models.ini"
-check 'SmolLM3 and Apertus fit a machine of 8 GB, OLMo does not' 'processor + RAM|processor + RAM|too big' \
-  "$(in_model cpu 8 '' catalogue_table | awk '$1 ~ /^(smollm3-3b|apertus-4b|olmo3-7b)$/ {print $6, $7, $8}' | sed 's/ *$//; s/^too big.*/too big/' | paste -sd'|')"
+check 'Qwen3.5 4B, SmolLM3 and Apertus fit a machine of 8 GB, OLMo does not' 'processor + RAM|processor + RAM|processor + RAM|too big' \
+  "$(in_model cpu 8 '' catalogue_table | awk '$1 ~ /^(qwen3.5-4b|smollm3-3b|apertus-4b|olmo3-7b)$/ {print $6, $7, $8}' | sed 's/ *$//; s/^too big.*/too big/' | paste -sd'|')"
 rm -rf "$mt"
 
 # llm-box get qwen4-abliterated: a stand-in Hugging Face (file://) and a stand-in cache.

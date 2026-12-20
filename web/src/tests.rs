@@ -339,7 +339,7 @@ async fn models_come_from_the_router() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
-        json!([{"id": "tiny", "loaded": true, "status": "loaded", "context": 4096, "compact_at": 3072}])
+        json!([{"id": "tiny", "loaded": true, "status": "loaded", "context": 4096, "compact_at": 3072, "chat_only": false}])
     );
 }
 

@@ -260,11 +260,13 @@ install_node() {
 
 # Pi is the coding agent with built-in support for the llama.cpp router (/llama, /model).
 # It asks no permission before running commands, hence the separate user without sudo.
-# With a graphics card, Qwen 4. Without: LFM2.5-24B-A2B (faster), else Qwen 4, else SmolLM3 (8 GB).
+# With a graphics card, Qwen 4. Without: LFM2.5-24B-A2B (faster), else Qwen 4,
+# else Qwen3.5 4B (8 GB), else SmolLM3, which can only chat.
 default_model() {
   if [ "$BACKEND" != cpu ]; then echo qwen4
   elif [ "$(runs_on 14.5 "$(ram_gb)" 0)" != 'too big' ]; then echo lfm2.5-24b-a2b
   elif [ -n "$(pick_qwen4_quant "$(ram_gb)" 0)" ]; then echo qwen4
+  elif [ "$(runs_on 4.0 "$(ram_gb)" 0)" != 'too big' ]; then echo qwen3.5-4b
   else echo smollm3-3b; fi
 }
 

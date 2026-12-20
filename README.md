@@ -30,7 +30,7 @@ chmod 700 ~                   # only you can open your home folder, not the user
 sudo apt install git
 git clone https://github.com/ai-briones-lab/llm-box && cd llm-box
 sudo ./install.sh --backend cpu --no-agent
-llm-box get smollm3-3b        # a small model, 1.9 GB
+llm-box get qwen3.5-4b        # a small model, 2.7 GB
 llm-box ask "Bonjour ?"
 sudo ./web.sh --local-only    # the agent's page; asks you to choose a name and a password
 ```
@@ -94,12 +94,15 @@ on another system than Debian, use a virtual machine with Debian 13 (not tried y
    Without a graphics card, `llm-box get lfm2.5-24b-a2b` is faster: LFM2.5-24B-A2B (Liquid AI,
    14.5 GB, 2B active parameters; about 12 tokens/s on a Mac Pro 6,1 processor; LFM Open
    License, free below 10 M$ of yearly revenue). It is then the agent's first model.
+   For a machine of 8 GB or a laptop: `qwen3.5-4b` (Qwen3.5 4B, Alibaba; 2.7 GB, Apache 2.0, many
+   languages; its training data is not published). It is the smallest one here that works as an
+   agent: files, commands, looking online.
    Small and fully open (weights, training data and recipes published, Apache 2.0):
    `smollm3-3b` (SmolLM3 3B, Hugging Face; French) and `apertus-4b` (Apertus v1.1 4B, Swiss
    AI; many languages; community GGUF), both for machines of 8 GB and for chat only (they
-   cannot read files, run commands or look online), and `olmo3-7b` (OLMo 3 7B, Allen AI;
-   mainly English; about 9 GB of RAM; not measured yet). On a machine too small for
-   the others, `smollm3-3b` is the agent's first model. Larger, for a graphics card:
+   cannot read files, run commands or look online; the page marks them "chat only"), and
+   `olmo3-7b` (OLMo 3 7B, Allen AI; mainly English; about 9 GB of RAM; not measured yet). On a machine too small for
+   Qwen 4, `qwen3.5-4b` is the agent's first model. Larger, for a graphics card:
    `apertus-8b` (Apertus v1.5 8B, 5.7 GB, fits a 10 GB card; community GGUF) and
    `olmo31-32b` (OLMo 3.1 32B, 19.5 GB, the largest fully open one; slow on a small card).
    `llm-box get qwen4-abliterated` adds Qwen 4 with fewer refusals (SC117, Apache 2.0, a

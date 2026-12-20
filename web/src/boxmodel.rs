@@ -63,6 +63,7 @@ mod tests {
             status: if loaded { "loaded" } else { "unloaded" }.into(),
             context: 4096,
             compact_at: 3072,
+            chat_only: false,
         }
     }
 

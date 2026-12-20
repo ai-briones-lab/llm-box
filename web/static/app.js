@@ -171,7 +171,8 @@ async function loadModels() {
   state.models = Object.fromEntries(models.map((m) => [m.id, m]));
   sel.replaceChildren();
   for (const m of models) {
-    const note = m.loaded ? ' (loaded)' : m.status === 'loading' ? ' (loading…)' : '';
+    const note = (m.chat_only ? ' · chat only' : '')
+      + (m.loaded ? ' (loaded)' : m.status === 'loading' ? ' (loading…)' : '');
     const o = el('option', null, m.id + note);
     o.value = m.id;
     sel.append(o);
@@ -184,6 +185,9 @@ function setModelSelect(id) {
     const o = el('option', null, id); o.value = id; sel.append(o);
   }
   sel.value = id;
+  const only = !!(state.models[id] && state.models[id].chat_only);
+  $('model-note').hidden = !only;
+  if (only) $('model-note').textContent = `${id} can only chat: it cannot read files, run commands or look online.`;
 }
 // Follows a model the router is loading until it is there (a big one takes a while).
 let loadingTimer = null;

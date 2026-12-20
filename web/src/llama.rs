@@ -22,6 +22,18 @@ pub struct Model {
     pub context: u64,
     /// Context tokens above which Pi summarises the older messages.
     pub compact_at: u64,
+    /// Cannot work with files or commands: the page says so.
+    pub chat_only: bool,
+}
+
+/// Models that only chat, by a part of their name (a section of models.ini or a Hugging Face
+/// repository): their chat template leaves the tools out, and they failed at tools with a
+/// corrected one. The same models say "chat only" in `llm-box list` (bin/model).
+const CHAT_ONLY: [&str; 3] = ["smollm3-3b", "apertus-4b", "apertus-v1.1-4b"];
+
+pub fn chat_only(id: &str) -> bool {
+    let id = id.to_lowercase();
+    CHAT_ONLY.iter().any(|m| id.contains(m))
 }
 
 /// Pi summarises the conversation when fewer than `reserveTokens` are free, and keeps the last
@@ -136,6 +148,7 @@ pub fn parse_models(v: &Value) -> Vec<Model> {
                 .filter(|c| *c > 0)
                 .unwrap_or(DEFAULT_CONTEXT);
             Some(Model {
+                chat_only: chat_only(&id),
                 id,
                 loaded: state == "loaded",
                 status: state,
@@ -255,6 +268,16 @@ mod tests {
     }
 
     #[test]
+    fn knows_the_models_that_only_chat() {
+        assert!(chat_only("apertus-4b"));
+        assert!(chat_only("jondale/Apertus-v1.1-4B-Instruct-GGUF:Q4_K_M"));
+        assert!(chat_only("ggml-org/SmolLM3-3B-GGUF:Q4_K_M"));
+        for id in ["qwen3.5-4b", "qwen4", "apertus-8b", "olmo3-7b"] {
+            assert!(!chat_only(id), "{id}");
+        }
+    }
+
+    #[test]
     fn reads_the_router_list() {
         let m = parse_models(&sample());
         assert_eq!(
@@ -265,14 +288,16 @@ mod tests {
                     loaded: true,
                     status: "loaded".into(),
                     context: 16384,
-                    compact_at: 12288
+                    compact_at: 12288,
+                    chat_only: false
                 },
                 Model {
                     id: "big".into(),
                     loaded: false,
                     status: "unloaded".into(),
                     context: DEFAULT_CONTEXT,
-                    compact_at: 24576
+                    compact_at: 24576,
+                    chat_only: false
                 },
             ]
         );

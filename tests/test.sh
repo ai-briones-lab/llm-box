@@ -155,24 +155,7 @@ two='Available devices:
 check 'the card is preferred to the integrated chip' 'Vulkan1' "$(pick_vulkan_device <<<"$two")"
 check 'a single device needs no choice' '' "$(pick_vulkan_device <<<"$(sed 2d <<<"$two")")"
 
-oh_args() { (. ./openhands.sh; run_args "$@" | tr '\n' ' '); }
-case $(oh_args) in
-  *'-p 127.0.0.1:8000:8000 -e AGENT_CANVAS_ALLOW_LAN_SESSION_KEY=true ghcr.io/'*) r=yes ;; *) r=no ;;
-esac
-check 'OpenHands on loopback only hands its key to the browser' yes "$r"
-case $(oh_args 10.9.0.1) in
-  *ALLOW_LAN_SESSION_KEY*) r='key handed out' ;;
-  *'-p 127.0.0.1:8000:8000 -p 10.9.0.1:8000:8000 ghcr.io/'*) r=yes ;; *) r=no ;;
-esac
-check 'OpenHands on another address asks for the key' yes "$r"
-case $( (. ./openhands.sh; PREVIEW=1; run_args 10.9.0.1 | tr '\n' ' ') ) in
-  *'-p 127.0.0.1:3000-3009:3000-3009 '*'-p 10.9.0.1:3000-3009:3000-3009 '*) r=yes ;; *) r=no ;;
-esac
-check 'OpenHands with --preview publishes the agent pages on the same addresses' yes "$r"
-check 'OpenHands publishes no agent page unless asked' '' "$(oh_args 10.9.0.1 | grep -o 3000 || true)"
 check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart=.* --cors-origins \$CORS_ORIGINS$' install.sh)"
-check 'OpenHands never listens on every address' '' "$(oh_args 10.9.0.1 | grep -o '0\.0\.0\.0' || true)"
-check 'OpenHands gets a model of the local service through the relay' 'openai/qwen4 http://host.docker.internal:9931/v1 local' "$( (. ./openhands.sh; profile_json qwen4) | jq -r '.llm | "\(.model) \(.base_url) \(.api_key)"')"
 
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
@@ -232,7 +215,6 @@ EOF
   for p in $port "$child"; do
     u=http://127.0.0.1:$p/v1/models
     check "port $p answers the tools of this machine" 200 "$(status "$u")"
-    check "port $p answers OpenHands' container" 200 "$(status -H 'Host: host.docker.internal:9931' "$u")"
     check "port $p refuses another website" 403 "$(status -H 'Origin: https://example.com' "$u")"
     check "port $p refuses a website's question sent without reading the answer" 403 \
       "$(status -H 'Origin: https://example.com' -H 'Content-Type: text/plain' -d '{"model":"tiny","messages":[]}' "${u%models}chat/completions")"

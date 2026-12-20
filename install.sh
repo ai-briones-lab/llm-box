@@ -15,9 +15,8 @@ CONF_DIR=/etc/llm-box
 PORT=9931
 # A web page open in a browser on this machine (or on one with an SSH tunnel to the port) can send
 # requests to 127.0.0.1, and llama.cpp answers any site unless told otherwise. 'localhost' leaves
-# its own chat page only, and refuses other host names too (DNS rebinding). The second entry is
-# the name under which openhands.sh's container calls the service.
-CORS_ORIGINS=localhost,http://host.docker.internal:$PORT
+# its own chat page only, and refuses other host names too (DNS rebinding).
+CORS_ORIGINS=localhost
 BACKEND=''
 NVIDIA_REPO=''
 WITH_AGENT=1

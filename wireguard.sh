@@ -64,10 +64,6 @@ main() {
     echo "$lan:$PORT" > $DIR/endpoint
   fi
   install -m 755 "$HERE/bin/vpn" /usr/local/sbin/vpn
-  # Docker publishes pages on the tunnel's address: it must exist before Docker starts.
-  install -d -m 755 /etc/systemd/system/docker.service.d
-  printf '[Unit]\nAfter=wg-quick@wg0.service\n' > /etc/systemd/system/docker.service.d/99local_after-wireguard.conf
-  chmod 644 /etc/systemd/system/docker.service.d/99local_after-wireguard.conf
   systemctl daemon-reload
   systemctl enable --now wg-quick@wg0
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: wireguard' >/dev/null || true

@@ -178,17 +178,6 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   off the network: `sudo ./web.sh --local-only`, then `ssh -L 9932:127.0.0.1:9932 <box>`
   and <http://127.0.0.1:9932>.
   `sudo ./web.sh remove` takes it away and keeps the projects.
-- Agent in a web page, optional (installs and starts on Debian 13; little tested beyond that): `sudo ./openhands.sh` adds
-  [OpenHands](https://github.com/OpenHands/OpenHands) Agent Canvas (MIT) in a Docker
-  container. The agent works on the folders of `/srv/llm-box/projects` with the local
-  model; the container has Internet access and reaches the model service through a relay
-  of its own. Page: `ssh -L 8000:127.0.0.1:8000 <box>`, then
-  <http://127.0.0.1:8000/canvas>; the script prints the three model settings to enter the
-  first time. `--listen ADDRESS` also serves the page on one more address of the box (a
-  VPN address, for example): there it asks for the key shown by `sudo ./openhands.sh key`,
-  and it is not encrypted. `--preview` also publishes the ports 3000 to 3009 on the same
-  addresses, without a key, to open a page the agent serves (untested).
-  `sudo ./openhands.sh remove` takes it away.
 - Without SSH, optional: `llm-box vpn` (or `sudo ./wireguard.sh`) makes the box a
   [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `sudo vpn add
   <name>` creates a device and shows the QR code for the WireGuard app. A device reaches

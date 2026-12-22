@@ -296,6 +296,13 @@ install_guide() {
   } > "$CONF_DIR/llm-box.conf"
 }
 
+# An installed page (web.sh) gets the firewall table of this version: llm-box update runs this
+# script, and rebuilds the page only when web/ changed.
+refresh_web_firewall() {
+  [ -e "$CONF_DIR/web-firewall.nft" ] && [ -x "$HERE/web.sh" ] || return 0
+  "$HERE/web.sh" firewall || echo "Warning: the page's firewall table was not brought up to date (see above): sudo $HERE/web.sh firewall"
+}
+
 main() {
   ARGS=("$@")
   while [ $# -gt 0 ]; do
@@ -333,6 +340,7 @@ main() {
   install_service
   if [ -n "$WITH_AGENT" ]; then say 'Coding agent (Pi)'; install_agent; fi
   install_guide
+  refresh_web_firewall
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box install' >/dev/null || true
 
   say 'Done'

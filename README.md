@@ -119,7 +119,7 @@ this.
 
 `llm-box update` takes the newest llm-box and installs it with the options of the first install
 (kept in `/etc/llm-box/llm-box.conf`); your settings and models stay, and the page stays as open
-or closed as it was. llama.cpp, which publishes several builds a day, is left alone until it was
+or closed as it was (its firewall table is rewritten with the rules of the new version). llama.cpp, which publishes several builds a day, is left alone until it was
 installed 14 days ago; `llm-box update --llama` takes its newest build at once. The update restarts the services: an agent at work is interrupted. To
 change the options, run `sudo ./install.sh` with the new ones.
 
@@ -162,7 +162,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   files and conversations to a new name (not while the agent works) and "Delete" removes
   the project for good, files and conversations included, once its name is typed. Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch per project);
-  even with Internet, a firewall table keeps the containers off your local network. The
+  even with Internet, a firewall table keeps the containers off your local network. (only
+  them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched). The
   model menu chooses one model for every project (the box holds one at a time); it waits
   until no agent is working, then loads it and switches every project to it. The
   "Thinking" button next to the model turns the model's reasoning on or off for the

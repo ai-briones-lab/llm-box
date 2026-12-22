@@ -21,6 +21,13 @@ check '64 GB RAM does not go above the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qw
 
 check '31 GB RAM + 16 GB card takes the 4-bit quant' 'UD-Q4_K_XL 36.2' "$(pick_qwen4_quant 31 16)"
 
+# refresh_web_firewall with a stand-in web.sh: only an installed page has a table to bring up to date.
+ft=$(mktemp -d); printf '#!/bin/bash\necho "web.sh $*" >> %s/calls\n' "$ft" > "$ft/web.sh"; chmod +x "$ft/web.sh"
+check 'without the page, the install leaves the firewall alone' '' "$(HERE=$ft CONF_DIR=$ft; refresh_web_firewall; cat "$ft/calls" 2>/dev/null)"
+touch "$ft/web-firewall.nft"
+check 'with the page, the install (so llm-box update) brings its firewall table up to date' 'web.sh firewall' "$(HERE=$ft CONF_DIR=$ft; refresh_web_firewall; cat "$ft/calls")"
+rm -rf "$ft"
+
 drm=$(mktemp -d); mkdir -p "$drm/card0/device" "$drm/card1/device"
 echo 17163091968 > "$drm/card1/device/mem_info_vram_total"
 check 'the memory of an AMD card is read from the kernel driver' 16 "$(PATH=/nonexistent:$PATH SYS_DRM=$drm gpu_vram_gb)"
@@ -160,7 +167,7 @@ check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-check 'web.sh builds its firewall and service' 'web tests: 28 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'web.sh builds its firewall and service' 'web tests: 39 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 gt=$(mktemp -d)
 check 'install.sh tells llm-box its folder and first model' "$PWD qwen4" "$( (CONF_DIR=$gt; BACKEND=cuda; install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "$CHECKOUT $FIRST_MODEL") )"

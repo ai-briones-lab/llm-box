@@ -10,6 +10,7 @@
 #   sudo ./web.sh app [remove]             the page in a window of its own, on this computer's desktop
 #   sudo ./web.sh password                 set the page's name and password (signs everyone out)
 #   sudo ./web.sh key                      the server's own key (for scripts on the box)
+#   sudo ./web.sh firewall                 rewrite the firewall table of an installed page (install.sh does)
 #   sudo ./web.sh remove                   stop and remove (projects and settings stay)
 #
 # Installed on one real machine (2026-12-18); the local-network part not yet.
@@ -63,6 +64,8 @@ next_subid_range() {
 # page and, through pasta, every container) may answer connections, reach the model service and
 # DNS, and go to the Internet; never to private, loopback or link-local addresses. With lan, the
 # page's port takes connections from private addresses only, and port80 sends port 80 to it.
+# The drops name the user: a packet the kernel makes itself (WireGuard's handshake to an endpoint
+# with a private address) has no owner, and 'meta skuid != UID' does not match it either.
 nft_rules() {
   echo 'table inet llm_box_web {'
   if [ "${2:-local}" = lan ]; then
@@ -87,8 +90,8 @@ EOF
     ct state established,related accept
     ip daddr 127.0.0.1 tcp dport $LLAMA_PORT accept
     meta l4proto { tcp, udp } th dport 53 accept
-    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
-    ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } drop
+    meta skuid $1 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+    meta skuid $1 ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } drop
   }
 }
 EOF
@@ -193,6 +196,34 @@ ExecStop=/usr/sbin/nft delete table inet llm_box_web
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+# fw_mode FILE -> "lan|local port80|no-port80": what an installed firewall file was written with.
+fw_mode() {
+  local mode=local port80=no-port80
+  ! grep -q 'hook input' "$1" || mode=lan
+  ! grep -q 'hook prerouting' "$1" || port80=port80
+  echo "$mode $port80"
+}
+
+# Rewrites the firewall file of an installed page with the rules of this version, same choices
+# (local network, port 80), and loads it in one step: the page and its containers keep running,
+# and are at no moment without the rules. install.sh runs it, so llm-box update brings a
+# corrected table without rebuilding the page.
+cmd_firewall() {
+  [ -e $FW_FILE ] && id $USER_NAME >/dev/null 2>&1 || { echo 'The page is not installed: no firewall table to refresh.'; return 0; }
+  local new; new=$(mktemp)
+  # shellcheck disable=SC2046  # two words: the mode and the port 80 choice
+  nft_rules "$(id -u $USER_NAME)" $(fw_mode $FW_FILE) > "$new"
+  if cmp -s "$new" $FW_FILE; then rm -f "$new"; return 0; fi
+  nft -c -f "$new" || { rm -f "$new"; fail "the new firewall rules do not load (see above); $FW_FILE is unchanged"; }
+  install -m 644 "$new" $FW_FILE; rm -f "$new"
+  if systemctl is-active --quiet llm-box-web-firewall.service; then
+    { printf 'table inet llm_box_web\ndelete table inet llm_box_web\n'; cat $FW_FILE; } | nft -f - ||
+      fail "the new firewall rules were written but not loaded: systemctl restart llm-box-web-firewall"
+  fi
+  command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web firewall' >/dev/null || true
+  echo "The page's firewall table was brought up to date ($FW_FILE)."
 }
 
 install_service() {
@@ -390,8 +421,9 @@ main() {
     key) cmd_key ;;
     app) shift; cmd_app "$@" ;;
     password) cmd_password ;;
+    firewall) cmd_firewall ;;
     remove) cmd_remove ;;
-    -h|--help) sed -n '4,13p' "$0" ;;
+    -h|--help) sed -n '4,14p' "$0" ;;
     *) cmd_install "$@" ;;
   esac
 }

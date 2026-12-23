@@ -833,11 +833,14 @@ const chat = {
   hold: false,        // the internet switch is restarting the agent
   intent: null,       // the conversation to open once the agent answers: { file } (null: a new one)
   empty: true,        // the open conversation has no message yet
+  note: null,         // something the server says once (the container was made anew), not yet under a loaded conversation
+  noted: new Set(),   // the notes already shown there
 
   connect(project) {
     this.close();
     this.project = project;
     this.retry = 0;
+    this.note = null;
     messagesEl.replaceChildren();
     this.open();
   },
@@ -992,6 +995,12 @@ const chat = {
   onStatus(rec) {
     const text = `Agent ${rec.pi}${rec.detail ? ': ' + rec.detail : ''}`;
     sysLine(text, rec.pi === 'exited');
+    // Comes with every status while that agent lives: shown once here, and once more under the
+    // conversation, whose loading clears these lines.
+    if (rec.note && rec.note !== this.note && !this.noted.has(this.project + '\n' + rec.note)) {
+      this.note = rec.note;
+      sysLine(rec.note);
+    }
     if (rec.pi === 'exited') setBusy(false);
     if (rec.pi === 'running') { this.send({ type: 'get_state' }); }
   },
@@ -1010,6 +1019,11 @@ const chat = {
       else if (m.role === 'assistant') this.addAssistant(m);
       else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.toolName, { content: m.content }, m.isError, null);
       else if (m.role === 'compactionSummary') messagesEl.append(this.summaryBlock(m.summary));
+    }
+    if (this.note) {
+      sysLine(this.note);
+      this.noted.add(this.project + '\n' + this.note);
+      this.note = null;
     }
     scrollDown(true);
   },

@@ -64,6 +64,8 @@ pub struct Agent {
     /// Pi's sessions folder as Pi sees it (in the container, or on this machine).
     sessions_dir: String,
     status: Mutex<String>,
+    /// Said with every status while this agent lives: its container was made anew.
+    note: Mutex<Option<String>>,
     kill: Notify,
     /// A run (prompt, follow-ups, retries) or a compaction is going on: it uses the model.
     running: AtomicBool,
@@ -80,7 +82,7 @@ impl Agent {
     }
 
     fn set_status(&self, pi: &str, detail: &str) {
-        let line = status_line(pi, detail);
+        let line = status_with_note(pi, detail, self.note.lock().unwrap().as_deref());
         *self.status.lock().unwrap() = line.clone();
         let _ = self.events.send(line);
     }
@@ -184,7 +186,17 @@ pub fn slim(line: String) -> String {
 }
 
 pub fn status_line(pi: &str, detail: &str) -> String {
-    json!({"type": "llmbox_status", "pi": pi, "detail": detail}).to_string()
+    status_with_note(pi, detail, None)
+}
+
+/// `note` is something the person must read once, whatever the agent does next: the page
+/// shows it again under the conversation it loads.
+fn status_with_note(pi: &str, detail: &str, note: Option<&str>) -> String {
+    let mut v = json!({"type": "llmbox_status", "pi": pi, "detail": detail});
+    if let Some(n) = note {
+        v["note"] = json!(n);
+    }
+    v.to_string()
 }
 
 /// serde_json writes keys sorted, not in the order of `status_line`: parse, never match a prefix.
@@ -214,6 +226,7 @@ impl Agents {
             input,
             sessions_dir: format!("{}/sessions", app.runtime.agent_dir(&app.store, project)),
             status: Mutex::new(status_line("starting", "")),
+            note: Mutex::new(None),
             kill: Notify::new(),
             running: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
@@ -270,6 +283,7 @@ async fn run_pi(
 ) -> std::io::Result<String> {
     agent.set_status("starting", "starting the container");
     app.runtime.ensure_running(&app.store, project).await?;
+    *agent.note.lock().unwrap() = app.runtime.remade_note(project);
     let models = llama::models(&app.router).await.unwrap_or_else(|e| {
         eprintln!("[{project}] router model list failed: {e}");
         vec![]
@@ -387,6 +401,16 @@ mod tests {
     #[test]
     fn exit_status_is_recognised() {
         assert!(is_exit_status(&status_line("exited", "signal: 9")));
+        assert!(is_exit_status(&status_with_note(
+            "exited",
+            "",
+            Some("made anew")
+        )));
+        let v: Value =
+            serde_json::from_str(&status_with_note("running", "", Some("made anew"))).unwrap();
+        assert_eq!(v["note"], "made anew");
+        let v: Value = serde_json::from_str(&status_line("running", "")).unwrap();
+        assert!(v.get("note").is_none(), "no note, no field");
         assert!(!is_exit_status(&status_line("running", "")));
         assert!(!is_exit_status(
             r#"{"type":"message_update","text":"\"llmbox_status\" \"pi\":\"exited\""}"#

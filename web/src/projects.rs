@@ -9,6 +9,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::limits::Limits;
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -19,6 +21,9 @@ pub struct Store {
 pub struct Settings {
     #[serde(default)]
     pub internet: bool,
+    /// The project's own limits; what is absent follows the machine (`limits::Machine`).
+    #[serde(default, skip_serializing_if = "Limits::is_empty")]
+    pub limits: Limits,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,7 +212,14 @@ mod tests {
     #[test]
     fn create_list_and_settings_outside_the_project() {
         let (_t, s) = store();
-        s.create("web", Settings { internet: true }).unwrap();
+        s.create(
+            "web",
+            Settings {
+                internet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         s.create("api", Settings::default()).unwrap();
         assert!(s.create("web", Settings::default()).is_err());
         assert!(s.create("Bad", Settings::default()).is_err());
@@ -215,8 +227,44 @@ mod tests {
         assert!(s.settings("web").internet);
         assert!(!s.settings("api").internet);
         assert!(!s.root.join("web/settings.json").exists());
-        s.save_settings("api", Settings { internet: true }).unwrap();
+        s.save_settings(
+            "api",
+            Settings {
+                internet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(s.settings("api").internet);
+    }
+
+    #[test]
+    fn a_project_keeps_its_own_limits_and_old_settings_have_none() {
+        let (_t, s) = store();
+        s.create("web", Settings::default()).unwrap();
+        let file = s.state_dir("web").join("settings.json");
+        // As written before there were limits.
+        std::fs::write(&file, r#"{"internet": true}"#).unwrap();
+        assert!(s.settings("web").internet);
+        assert!(s.settings("web").limits.is_empty());
+        let own = Limits {
+            memory_mb: Some(3072),
+            cpus: None,
+            pids: Some(256),
+        };
+        let set = Settings {
+            internet: true,
+            limits: own,
+        };
+        s.save_settings("web", set).unwrap();
+        assert_eq!(s.settings("web"), set);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("memory_mb") && !text.contains("cpus"),
+            "{text}"
+        );
+        s.save_settings("web", Settings::default()).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("limits"));
     }
 
     #[test]

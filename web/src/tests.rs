@@ -698,6 +698,12 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
     next_text(&mut a, |v| v["type"] == "hello").await;
 }
 
+async fn say(s: &mut Ws, text: &str) {
+    s.send(tungstenite::Message::Text(text.into()))
+        .await
+        .unwrap();
+}
+
 /// A conversation at work keeps its Pi; another conversation of the project gets one of its own.
 #[tokio::test]
 async fn a_second_conversation_works_beside_one_at_work() {
@@ -706,22 +712,22 @@ async fn a_second_conversation_works_beside_one_at_work() {
     let addr = serve(e.app.clone()).await;
     let mut a = ws(&addr, "/api/projects/site/agent", &e.key).await;
     next_text(&mut a, |v| v["type"] == "hello").await;
-    a.send(tungstenite::Message::Text(
-        r#"{"id":"a-1","type":"prompt","message":"long work"}"#.into(),
-    ))
-    .await
-    .unwrap();
+    say(
+        &mut a,
+        r#"{"id":"a-1","type":"prompt","message":"long work"}"#,
+    )
+    .await;
     next_text(&mut a, |v| v["type"] == "agent_start").await;
 
     // The first Pi works and is looked at: a new conversation starts a second Pi.
     let mut b = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
     next_text(&mut b, |v| v["type"] == "hello").await;
     assert_eq!(e.app.agents.all().len(), 2);
-    b.send(tungstenite::Message::Text(
-        r#"{"id":"b-1","type":"prompt","message":"other work"}"#.into(),
-    ))
-    .await
-    .unwrap();
+    say(
+        &mut b,
+        r#"{"id":"b-1","type":"prompt","message":"other work"}"#,
+    )
+    .await;
     assert_eq!(
         next_text(&mut b, |v| v["got"]["id"] == "b-1").await["got"]["message"],
         "other work"
@@ -732,31 +738,131 @@ async fn a_second_conversation_works_beside_one_at_work() {
     let model: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(model["busy"], json!(["site"]));
 
-    // The first one is stopped and left: its Pi stays as the spare one, and takes the next
-    // conversation asked for without a third Pi.
-    a.send(tungstenite::Message::Text(
-        r#"{"id":"a-2","type":"abort"}"#.into(),
-    ))
-    .await
-    .unwrap();
-    next_text(&mut a, |v| v["type"] == "agent_settled").await;
-    a.close(None).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A third conversation opens, but two are at work, the most at a time: its message is
+    // refused, with its id, and its Pi stays idle. A message to one that works is taken.
     let mut c = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
-    let took = next_text(&mut c, |v| v["got"]["type"] == "new_session").await;
-    assert_eq!(took["got"]["id"], "llmbox-switch");
-    assert_eq!(e.app.agents.all().len(), 2);
-
-    // Not a file of the sessions folder: refused, no Pi started.
-    let mut d = ws(
-        &addr,
-        "/api/projects/site/agent?chat=..%2Fkey.jsonl",
-        &e.key,
+    next_text(&mut c, |v| v["type"] == "hello").await;
+    assert_eq!(e.app.agents.all().len(), 3);
+    say(&mut c, r#"{"id":"c-1","type":"prompt","message":"third"}"#).await;
+    let no = next_text(&mut c, |v| v["id"] == "c-1").await;
+    assert_eq!(
+        (&no["type"], &no["success"]),
+        (&json!("response"), &json!(false))
+    );
+    assert!(
+        no["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("2 conversations of this project are already working"),
+        "{no}"
+    );
+    say(
+        &mut b,
+        r#"{"id":"b-2","type":"prompt","message":"more","streamingBehavior":"followUp"}"#,
     )
     .await;
-    let no = next_text(&mut d, |v| v["type"] == "llmbox_status").await;
-    assert_eq!(no["pi"], "refused");
+    next_text(&mut b, |v| v["got"]["id"] == "b-2").await;
+
+    // The first one is stopped: the third may work now.
+    say(&mut a, r#"{"id":"a-2","type":"abort"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    say(&mut c, r#"{"id":"c-2","type":"prompt","message":"third"}"#).await;
+    next_text(&mut c, |v| v["got"]["id"] == "c-2").await;
+    next_text(&mut c, |v| v["type"] == "agent_start").await;
+
+    // The page of the first goes to a new conversation on its socket: nobody else looks at
+    // its idle Pi, which takes it, without a fourth Pi.
+    say(&mut a, r#"{"id":"a-3","type":"llmbox_open","chat":"new"}"#).await;
+    let opened = next_text(&mut a, |v| v["type"] == "llmbox_opened").await;
+    assert_eq!(
+        (&opened["id"], &opened["chat"]),
+        (&json!("a-3"), &json!("new"))
+    );
+    let chats = next_text(&mut a, |v| v["type"] == "llmbox_chats").await;
+    assert_eq!(chats["max_working"], 2);
+    let took = next_text(&mut a, |v| v["got"]["type"] == "new_session").await;
+    assert_eq!(took["got"]["id"], "llmbox-switch");
+    assert_eq!(e.app.agents.all().len(), 3);
+
+    // Not a file of the sessions folder: refused, the socket stays on its agent.
+    say(
+        &mut a,
+        r#"{"id":"a-4","type":"llmbox_open","chat":"../key.jsonl"}"#,
+    )
+    .await;
+    let no = next_text(&mut a, |v| v["type"] == "llmbox_refused").await;
+    assert_eq!(no["id"], "a-4");
+    say(&mut a, r#"{"id":"a-5","type":"get_state"}"#).await;
+    next_text(&mut a, |v| v["got"]["id"] == "a-5").await;
+
+    // A fourth Pi (the pages of b and c work, a's is looked at), and no fifth: the page that
+    // asks at its start is on no agent, and is told so once.
+    let mut d = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
+    next_text(&mut d, |v| v["type"] == "hello").await;
+    assert_eq!(e.app.agents.all().len(), 4);
+    let mut f = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
+    let no = next_text(&mut f, |v| v["type"] == "llmbox_refused").await;
+    assert!(
+        no["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("4 conversations")
+    );
+    assert!(no.get("id").is_none());
+    say(&mut f, r#"{"id":"f-1","type":"get_state"}"#).await;
+    let no = next_text(&mut f, |v| v["id"] == "f-1").await;
+    assert_eq!(
+        (&no["type"], &no["success"]),
+        (&json!("response"), &json!(false))
+    );
+    assert_eq!(e.app.agents.all().len(), 4);
+
+    // Left by its page, an idle Pi stays as the spare one; a second spare one goes.
+    a.close(None).await.unwrap();
+    d.close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.app.agents.all().len(), 3);
+
+    // Agents nothing was asked of for a while are stopped, but never the ones at work.
+    e.app.agents.sweep(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(e.app.agents.all().len(), 2);
+    assert!(e.app.agents.all().iter().all(|(_, a)| a.busy()));
+
+    // Stopping the project stops every Pi of it.
+    let (s, _, _) = call(
+        &e.app,
+        Request::post("/api/projects/site/stop")
+            .header("authorization", format!("Bearer {}", e.key))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    for s in [&mut b, &mut c] {
+        let st = next_text(s, |v| v["type"] == "llmbox_status" && v["pi"] == "exited").await;
+        assert_eq!(st["detail"], "project stopped");
+    }
+    assert_eq!(e.app.agents.all().len(), 0);
+}
+
+/// An agent left unused beside another is stopped, and its page told why; a project's only one stays.
+#[tokio::test]
+async fn an_unused_agent_is_stopped_when_the_project_has_several() {
+    let e = env().await;
+    e.app.store.create("site", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    let mut a = ws(&addr, "/api/projects/site/agent", &e.key).await;
+    next_text(&mut a, |v| v["type"] == "hello").await;
+    e.app.agents.sweep(Duration::ZERO);
+    say(&mut a, r#"{"id":"a-1","type":"get_state"}"#).await;
+    next_text(&mut a, |v| v["got"]["id"] == "a-1").await;
+    let mut b = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
+    next_text(&mut b, |v| v["type"] == "hello").await;
+    e.app.agents.sweep(Duration::ZERO);
+    let gone = next_text(&mut a, |v| v["pi"] == "exited").await;
+    assert_eq!(gone["detail"], "stopped after a while without use");
+    assert_eq!(e.app.agents.all().len(), 1);
 }
 
 async fn assert_closed(s: &mut Ws) {

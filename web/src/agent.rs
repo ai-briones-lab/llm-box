@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pi processes in RPC mode (JSON lines on stdin/stdout). A project has one for each of its
-//! conversations at work, and one for the conversation a page looks at: each holds one
+//! conversations at work, and one for each conversation a page looks at: each holds one
 //! conversation, shared by every page that has it open (commands from any of them go to its
 //! stdin, every record it prints goes to all of them). They run in the project's one
-//! container and folder, and take turns on the box's model.
+//! container and folder, and take turns on the box's model. A page's socket is on one of them
+//! at a time, and goes to another conversation's with `llmbox_open`.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -12,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -102,6 +103,128 @@ pub fn switch_target(text: &str) -> Option<String> {
     (v["type"] == "switch_session").then(|| v["session"].as_str().unwrap_or("").to_string())
 }
 
+/// The page's own command to put its socket on another conversation of the project:
+/// `{"type":"llmbox_open","chat":"<file>"|"new","id":..}`. Its id (as JSON) and the conversation.
+pub fn open_request(text: &str) -> Option<(Value, String)> {
+    if !text.contains(OPEN) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    (v["type"] == OPEN).then(|| {
+        (
+            v["id"].clone(),
+            v["chat"].as_str().unwrap_or("").to_string(),
+        )
+    })
+}
+pub const OPEN: &str = "llmbox_open";
+
+/// A page's command that makes an idle agent work: its id (as JSON), if the command is one.
+pub fn starts_work(text: &str) -> Option<Value> {
+    if !text.contains(r#""prompt""#) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    (v["type"] == "prompt").then(|| v["id"].clone())
+}
+
+/// How long a message just sent counts as work before Pi says that it started.
+const CLAIM: Duration = Duration::from_secs(15);
+
+/// What a Pi is in the middle of, as the records the page draws it from: the message being
+/// written (its start and every piece since) and the commands that run. A page that opens the
+/// conversation gets them after the messages Pi holds (`llmbox_replay`), which have neither.
+#[derive(Default)]
+struct Underway {
+    message: Vec<String>,
+    bytes: usize,
+    /// (toolCallId, its start, its last update: each update holds the whole output so far)
+    tools: Vec<(String, String, Option<String>)>,
+}
+
+/// More of one message than this is not kept: the page then shows it from where it came in.
+const UNDERWAY_MAX: usize = 8 * 1024 * 1024;
+
+impl Underway {
+    /// Follows one of Pi's records: `raw` as Pi wrote it (its type first), `line` as the pages
+    /// get it (a piece of a message without the whole message, its keys in another order).
+    fn note(&mut self, raw: &str, line: &str) {
+        let Some(kind) = raw
+            .strip_prefix(r#"{"type":""#)
+            .and_then(|l| l.split('"').next())
+        else {
+            return;
+        };
+        match kind {
+            "message_start" => {
+                self.message.clear();
+                self.bytes = line.len();
+                self.message.push(line.to_string());
+            }
+            "message_update" if !self.message.is_empty() => {
+                self.bytes += line.len();
+                if self.bytes > UNDERWAY_MAX {
+                    self.message.clear();
+                } else {
+                    self.message.push(line.to_string());
+                }
+            }
+            "message_end" => self.message.clear(),
+            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
+                let Some(id) = raw
+                    .split_once(r#""toolCallId":""#)
+                    .and_then(|(_, l)| l.split('"').next())
+                else {
+                    return;
+                };
+                match kind {
+                    "tool_execution_start" => {
+                        self.tools.push((id.to_string(), line.to_string(), None))
+                    }
+                    "tool_execution_update" => {
+                        if let Some(t) = self.tools.iter_mut().find(|t| t.0 == id) {
+                            t.2 = Some(line.to_string());
+                        }
+                    }
+                    _ => self.tools.retain(|t| t.0 != id),
+                }
+            }
+            "agent_settled" => {
+                self.message.clear();
+                self.tools.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// The record that follows Pi's answer to the `get_messages` of id `for_id` (as JSON).
+    fn replay(&self, for_id: &str) -> String {
+        let events: Vec<&str> = self
+            .message
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.tools
+                    .iter()
+                    .flat_map(|t| std::iter::once(t.1.as_str()).chain(t.2.as_deref())),
+            )
+            .collect();
+        format!(
+            r#"{{"type":"llmbox_replay","for":{for_id},"events":[{}]}}"#,
+            events.join(",")
+        )
+    }
+}
+
+/// The id (as JSON) of the `get_messages` that this record of Pi's answers, if it does. Pi
+/// writes the id, the type and the command first; the messages make the line long.
+fn messages_answer(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix(r#"{"id":"#)?;
+    let (id, rest) = rest.split_once(r#","type":"response","command":""#)?;
+    rest.starts_with(r#"get_messages","success":true"#)
+        .then_some(id)
+}
+
 pub struct Agent {
     pub events: broadcast::Sender<String>,
     input: mpsc::Sender<String>,
@@ -131,9 +254,33 @@ pub struct Agent {
     requeued: Mutex<HashMap<String, String>>,
     requeue_answered: Notify,
     take_count: AtomicU64,
+    /// When a page last asked it something, opened it, or it finished a run.
+    last_used: Mutex<Instant>,
+    /// A message was just sent to it while idle: it counts as at work until Pi says so.
+    claimed: Mutex<Option<Instant>>,
 }
 
 impl Agent {
+    /// A page's link to it: every record from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.used();
+        self.events.subscribe()
+    }
+
+    fn used(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+
+    /// At work, or about to be: what the limit of conversations at work counts.
+    fn working(&self) -> bool {
+        self.busy()
+            || self
+                .claimed
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() < CLAIM)
+    }
+
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
     }
@@ -147,6 +294,7 @@ impl Agent {
     /// Checks a page's command and queues it for Pi. The error is for that page only.
     pub async fn send(&self, text: &str) -> Result<(), String> {
         let v = check(text, &self.sessions_dir)?;
+        self.used();
         let _turn = self.turn.lock().await;
         if v["type"] == TAKE_QUEUED {
             return self.take_queued(&v).await;
@@ -297,7 +445,7 @@ impl Agent {
 
     /// Nobody looks at it and it does nothing: it can take another conversation, or go.
     fn spare(&self) -> bool {
-        !self.busy() && self.events.receiver_count() == 0
+        !self.working() && self.events.receiver_count() == 0
     }
 
     /// Gives a spare Pi another conversation (`None`: a new one).
@@ -317,7 +465,9 @@ impl Agent {
         match watched(line) {
             Some(Watched::Running(on)) => {
                 self.running.store(on, Ordering::SeqCst);
-                app.agents.tell_chats(&self.project);
+                self.claimed.lock().unwrap().take();
+                self.used();
+                app.agents.tell_chats(app, &self.project);
                 if !on {
                     app.agents.tidy(&self.project);
                 }
@@ -340,7 +490,7 @@ impl Agent {
                     changed
                 };
                 if changed {
-                    app.agents.tell_chats(&self.project);
+                    app.agents.tell_chats(app, &self.project);
                 }
             }
             None => {}
@@ -394,6 +544,10 @@ fn requeue(kind: &str, text: &str, queue_only: bool, id: &str) -> Value {
         json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": kind})
     }
 }
+
+/// Why an agent left unused was stopped, as its pages are told (they start it again when the
+/// person comes back, without a word of error).
+pub const UNUSED: &str = "stopped after a while without use";
 
 /// The id of the server's own set_model commands; pages ignore responses to ids they did not send.
 pub const MODEL_CMD_ID: &str = "llmbox-model";
@@ -506,7 +660,15 @@ impl Agents {
 
     /// The agent that holds a conversation of the project (`new`: a new one), for a page that
     /// opens it: the one that has it, else a spare one, which takes it, else a new one.
-    pub fn open(&self, app: &Arc<App>, project: &str, chat: &str) -> Result<Arc<Agent>, String> {
+    /// `leaving`: the agent the page's socket is on and leaves for it; it is spare too when it
+    /// does nothing and no other page looks at it.
+    pub fn open(
+        &self,
+        app: &Arc<App>,
+        project: &str,
+        chat: &str,
+        leaving: Option<&Arc<Agent>>,
+    ) -> Result<Arc<Agent>, String> {
         let file = match chat {
             "new" => None,
             f if sessions::valid_file(f) => Some(f),
@@ -519,13 +681,18 @@ impl Agents {
                 return Ok(a.clone());
             }
         }
-        if let Some(a) = seats.iter().find(|a| a.spare()) {
+        let spare = |a: &&Arc<Agent>| {
+            let own = usize::from(leaving.is_some_and(|l| Arc::ptr_eq(l, a)));
+            !a.working() && a.events.receiver_count() == own
+        };
+        if let Some(a) = seats.iter().find(spare) {
             a.take(file);
+            a.used();
             return Ok(a.clone());
         }
         if seats.len() >= MAX_CHATS {
             return Err(format!(
-                "{MAX_CHATS} conversations of this project are open or at work: wait for one, or stop it"
+                "{MAX_CHATS} conversations of this project are open or at work, the most at a time: close one in another window, or wait until one has finished."
             ));
         }
         // A conversation that is not on the disk (never written to, or deleted) is a new one.
@@ -572,6 +739,8 @@ impl Agents {
             requeued: Mutex::new(HashMap::new()),
             requeue_answered: Notify::new(),
             take_count: AtomicU64::new(0),
+            last_used: Mutex::new(Instant::now()),
+            claimed: Mutex::new(None),
         });
         map.entry(project.to_string())
             .or_default()
@@ -594,8 +763,8 @@ impl Agents {
     }
 
     /// The conversations the project's agents hold, and whether each is at work: a record for
-    /// the pages.
-    pub fn chats(&self, project: &str) -> Value {
+    /// the pages. `max_working`: how many of a project may work at a time.
+    pub fn chats(&self, app: &App, project: &str) -> Value {
         let map = self.running.lock().unwrap();
         let chats: Vec<Value> = map
             .get(project)
@@ -603,12 +772,61 @@ impl Agents {
             .flatten()
             .filter_map(|a| Some(json!({"file": a.file()?, "working": a.busy()})))
             .collect();
-        json!({"type": "llmbox_chats", "chats": chats})
+        json!({"type": "llmbox_chats", "chats": chats, "max_working": app.working_chats})
+    }
+
+    /// Lets an idle agent start to work on a message, unless the project already has as many
+    /// conversations at work as it may. One that works takes every message (it waits its turn).
+    pub fn claim_work(&self, app: &App, project: &str, agent: &Arc<Agent>) -> Result<(), String> {
+        let map = self.running.lock().unwrap();
+        if agent.busy() {
+            return Ok(());
+        }
+        let others = map
+            .get(project)
+            .into_iter()
+            .flatten()
+            .filter(|a| !Arc::ptr_eq(a, agent) && a.working())
+            .count();
+        if others >= app.working_chats {
+            return Err(format!(
+                "{} already working, the most at a time: this message was not sent. Wait until one has finished, or stop one, then send it again.",
+                match others {
+                    1 => "One conversation of this project is".to_string(),
+                    n => format!("{n} conversations of this project are"),
+                }
+            ));
+        }
+        *agent.claimed.lock().unwrap() = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Stops the agents that nothing was asked of for `idle`, in the projects that have
+    /// several: first those nobody looks at, and never a project's last one. The page of one
+    /// that is looked at is told why, and starts it again when the person comes back to it.
+    pub fn sweep(&self, idle: Duration) {
+        let mut map = self.running.lock().unwrap();
+        for seats in map.values_mut() {
+            let mut old: Vec<Arc<Agent>> = seats
+                .iter()
+                .filter(|a| !a.working() && a.last_used.lock().unwrap().elapsed() >= idle)
+                .cloned()
+                .collect();
+            old.sort_by_key(|a| a.events.receiver_count());
+            for a in old {
+                if seats.len() < 2 {
+                    break;
+                }
+                seats.retain(|s| !Arc::ptr_eq(s, &a));
+                *a.stopped_for.lock().unwrap() = Some(UNUSED.to_string());
+                a.kill.notify_one();
+            }
+        }
     }
 
     /// Says to every page of the project which of its conversations are at work.
-    fn tell_chats(&self, project: &str) {
-        let line = self.chats(project).to_string();
+    fn tell_chats(&self, app: &App, project: &str) {
+        let line = self.chats(app, project).to_string();
         let map = self.running.lock().unwrap();
         for a in map.get(project).into_iter().flatten() {
             let _ = a.events.send(line.clone());
@@ -693,7 +911,7 @@ async fn run(
     let detail = agent.stopped_for.lock().unwrap().take().unwrap_or(detail);
     agent.set_status("exited", &detail);
     app.agents.forget(&project, &agent);
-    app.agents.tell_chats(&project);
+    app.agents.tell_chats(&app, &project);
 }
 
 async fn run_pi(
@@ -770,6 +988,7 @@ async fn run_pi(
         // Records end with LF only: a line reader that also splits on U+2028 would break JSON.
         let mut r = BufReader::new(stdout);
         let mut buf = Vec::new();
+        let mut underway = Underway::default();
         loop {
             buf.clear();
             match r.read_until(b'\n', &mut buf).await {
@@ -781,7 +1000,16 @@ async fn run_pi(
                     if !buf.is_empty() {
                         let line = String::from_utf8_lossy(&buf).into_owned();
                         watcher.watch(&line, &app2);
-                        let _ = watcher.events.send(slim(line));
+                        let kind: String = line.chars().take(40).collect();
+                        let tool = kind.starts_with(r#"{"type":"tool_execution_"#);
+                        let line = slim(line);
+                        underway.note(if tool { &line } else { &kind }, &line);
+                        let replay = messages_answer(&line).map(|id| underway.replay(id));
+                        let _ = watcher.events.send(line);
+                        // Right behind the messages Pi holds: what it is in the middle of.
+                        if let Some(replay) = replay {
+                            let _ = watcher.events.send(replay);
+                        }
                     }
                 }
             }
@@ -905,6 +1133,79 @@ mod tests {
         ] {
             assert_eq!(watched(not), None, "{not}");
         }
+    }
+
+    #[test]
+    fn what_pi_is_in_the_middle_of_follows_its_list_of_messages() {
+        let mut u = Underway::default();
+        for line in [
+            r#"{"type":"message_start","message":{"role":"assistant"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"old"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant"}}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{}}"#,
+            r#"{"type":"tool_execution_update","toolCallId":"t1","partialResult":"a"}"#,
+            r#"{"type":"tool_execution_update","toolCallId":"t1","partialResult":"ab"}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"t0","toolName":"read","args":{}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"t0","result":"x"}"#,
+            r#"{"type":"message_start","message":{"role":"assistant"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"He"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"llo"}}"#,
+            r#"{"id":"x","type":"response","command":"get_state","success":true}"#,
+        ] {
+            u.note(line, &slim(line.to_string()));
+        }
+        let id = messages_answer(
+            r#"{"id":"c1-7","type":"response","command":"get_messages","success":true,"data":{"messages":[]}}"#,
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&u.replay(id)).unwrap();
+        assert_eq!(
+            (&v["type"], &v["for"]),
+            (&json!("llmbox_replay"), &json!("c1-7"))
+        );
+        let events = v["events"].as_array().unwrap();
+        // The message being written, then the command that runs with its output so far.
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["type"], "message_start");
+        assert_eq!(events[2]["assistantMessageEvent"]["delta"], "llo");
+        assert_eq!(events[3]["type"], "tool_execution_start");
+        assert_eq!(events[4]["partialResult"], "ab");
+        // Finished or stopped: nothing is in the middle.
+        for line in [
+            r#"{"type":"message_end","message":{}}"#,
+            r#"{"type":"agent_settled","aborted":true}"#,
+        ] {
+            u.note(line, line);
+        }
+        let v: Value = serde_json::from_str(&u.replay("7")).unwrap();
+        assert_eq!(v, json!({"type": "llmbox_replay", "for": 7, "events": []}));
+        for not in [
+            r#"{"id":"c1","type":"response","command":"get_messages","success":false,"error":"x"}"#,
+            r#"{"id":"c1","type":"response","command":"get_state","success":true}"#,
+            r#"{"type":"message_update","text":"\"command\":\"get_messages\",\"success\":true"}"#,
+        ] {
+            assert_eq!(messages_answer(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn the_page_s_own_commands_are_told_apart() {
+        assert_eq!(
+            open_request(r#"{"type":"llmbox_open","chat":"2026_a.jsonl","id":"c-1"}"#),
+            Some((json!("c-1"), "2026_a.jsonl".to_string()))
+        );
+        assert_eq!(
+            open_request(r#"{"type":"prompt","message":"llmbox_open"}"#),
+            None
+        );
+        assert_eq!(
+            starts_work(r#"{"type":"prompt","message":"x","id":"c-2"}"#),
+            Some(json!("c-2"))
+        );
+        assert_eq!(
+            starts_work(r#"{"type":"steer","message":"\"prompt\""}"#),
+            None
+        );
     }
 
     #[test]

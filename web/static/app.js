@@ -50,6 +50,7 @@ const state = {
   queueFocus: null,  // where the keyboard was in that list, while it is rebuilt
   working: [],       // projects whose agent works, as the server last said (asked every 15 s)
   chats: [],         // the open project's conversations held by an agent: [{file, working}], as the server says at each change
+  maxWorking: 2,     // how many conversations of a project may work at a time, as the server says with them
 };
 
 // ---------- Light and dark ----------
@@ -276,14 +277,11 @@ function convItems(p) {
 function openConversation(name, file) {
   drawer(false);
   const want = { file };
-  if (state.current !== name) { chat.intent = want; selectProject(name); return; }
+  if (state.current !== name) { selectProject(name, want); return; }
   // The project is stopped or was disconnected: the conversation opens once its agent is back.
-  if (!chat.ws) { chat.intent = want; chat.wake(name); return; }
-  if (file ? file === state.sessionFile : chat.empty) { $('input').focus(); return; }
-  // This conversation's agent stays at its work, and one that another agent holds stays with it:
-  // the page goes to the agent of the other conversation. Else the agent here opens it.
-  if (state.busy || (file && state.chats.some((c) => c.file === file))) chat.move(want);
-  else chat.go(want);
+  if (!chat.ws) { chat.want = file || 'new'; chat.fresh = !file; chat.wake(name); return; }
+  if (file ? file === state.sessionFile : (chat.empty && !state.busy && !!state.sessionFile)) { $('input').focus(); return; }
+  chat.move(want);
 }
 
 function renderTitle() {
@@ -335,7 +333,9 @@ function renderWelcome() {
   messagesEl.replaceChildren(box);
 }
 
-async function selectProject(name) {
+// want: the conversation to open in it ({ file }, null in it for a new one); none: the one its
+// first agent holds, the most recent when none runs.
+async function selectProject(name, want) {
   drawer(false);
   if (state.current === name) return;
   state.current = name;
@@ -347,7 +347,7 @@ async function selectProject(name) {
   $('panel-btn').hidden = false;
   renderProjects();
   try { location.hash = encodeURIComponent(name); } catch (_) { /* ignore */ }
-  chat.connect(name);
+  chat.connect(name, want);
   loadSessions(name);
   try { state.viewBase = (await api(`/api/projects/${encodeURIComponent(name)}/view`)).base; }
   catch (e) { console.error(e); }
@@ -1193,20 +1193,24 @@ const chat = {
   live: null,         // { el, blocks: {index: {kind, el, text, args}} } for the streaming assistant message
   tools: {},          // toolCallId -> details element
   hold: false,        // the internet switch is restarting the agent
-  intent: null,       // the conversation to open once the agent answers: { file } (null: a new one)
-  want: null,         // the conversation whose agent the socket asks for: a file, 'new', or null (the project's first agent)
+  want: null,         // the conversation the page asked for and the agent has not named yet: a file, 'new', or null (the project's first agent)
   fresh: false,       // that conversation is a new one, not yet given the menu's thinking level
+  replayFor: null,    // id of the get_messages whose answer was drawn: what the agent is in the middle of follows it
+  noAgent: false,     // the socket is on no agent: the conversation asked for at the start was refused
+  asleep: false,      // the agent was stopped because nobody used it: it starts again when the person is back
+  prompts: {},        // id of a message sent -> its text, until the agent took it
   warned: new Set(),  // the projects where this page has said that conversations at work share the files
   empty: true,        // the open conversation has no message yet
   note: null,         // something the server says once (the container was made anew), not yet under a loaded conversation
   noted: new Set(),   // the notes already shown there
 
-  connect(project) {
+  connect(project, want) {
     this.close();
     this.project = project;
     this.retry = 0;
-    this.want = null;
-    this.fresh = false;
+    this.want = want ? (want.file || 'new') : null;
+    this.fresh = !!want && !want.file;
+    this.asleep = false;
     state.chats = [];
     this.note = null;
     messagesEl.replaceChildren();
@@ -1221,24 +1225,43 @@ const chat = {
     showUsage(null);
     setComposer(false);
   },
-  // Leaves this conversation's agent for the one of another conversation of the project (the
-  // server finds or starts it): what the agent here is doing goes on.
+  // Puts the page on another conversation of the project, or a new one: the server finds the
+  // agent that holds it, or gives it to one. What the agent here is doing goes on without the page.
   move(want) {
-    const project = this.project;
-    this.close();
-    this.project = project;
-    this.retry = 0;
-    this.want = want.file || 'new';
-    this.fresh = !want.file;
-    state.sessionFile = null;
-    messagesEl.replaceChildren();
-    renderProjects();
-    this.open();
+    this.send({ type: 'llmbox_open', chat: want.file || 'new' });
   },
-  // Asks Pi for another conversation of the project, or for a new one.
-  go(want) {
-    if (want.file) this.send({ type: 'switch_session', session: want.file });
-    else this.send({ type: 'new_session' });
+  // The server's answer: the socket is on that conversation's agent now.
+  onOpened(rec) {
+    this.pending = {};
+    this.taking = {};
+    this.prompts = {};
+    this.live = null;
+    this.tools = {};
+    this.replayFor = null;
+    this.noAgent = false;
+    this.want = rec.chat;
+    state.sessionFile = null;
+    setBusy(false);
+    setQueue([], []);
+    showUsage(null);
+    setComposer(true);
+    messagesEl.replaceChildren();
+    // A new conversation starts at the project's default (off): keep the menu's level.
+    if (rec.chat === 'new' && $('think-select').value !== 'off') this.send({ type: 'set_thinking_level', level: $('think-select').value });
+    this.send({ type: 'get_state' });
+    this.send({ type: 'get_messages' });
+    renderProjects();
+  },
+  // No agent for the conversation asked for (as many as a project may have are taken). After
+  // llmbox_open the page stays where it was; at the start it is on none, until one is chosen.
+  onRefused(rec) {
+    delete this.pending[rec.id];
+    sysLine(rec.detail);
+    if (rec.id) return;
+    this.noAgent = true;
+    this.want = null;
+    setComposer(false);
+    renderProjects();
   },
   open() {
     const project = this.project;
@@ -1249,10 +1272,12 @@ const chat = {
     const ws = new WebSocket(wsUrl(`/api/projects/${encodeURIComponent(project)}/agent` + (which ? `?chat=${encodeURIComponent(which)}` : '')));
     this.ws = ws;
     ws.onopen = () => {
+      this.noAgent = false;
       this.retry = 0;
       this.taking = {};
       setConn('');
       setComposer(true);
+      this.prompts = {};
       // A new conversation starts at the project's default (off): keep the menu's level.
       if (this.fresh) {
         this.fresh = false;
@@ -1272,6 +1297,8 @@ const chat = {
       setBusy(false);
       // The internet switch is restarting the agent: wake() reconnects once it is done.
       if (this.hold) { this.ws = null; setConn('Restarting the agent…'); return; }
+      // Stopped because nobody used it: it starts again at the person's next move on the page.
+      if (this.asleep) { this.ws = null; setConn('The agent of this conversation was stopped after a while without use.', true); return; }
       // Reconnecting would start a stopped project again: wait for its Start button.
       await loadProjects();
       if (this.ws !== ws || this.project !== project) return;
@@ -1288,6 +1315,7 @@ const chat = {
   // After the project started again: reconnect a page left waiting.
   wake(project) {
     this.hold = false;
+    this.asleep = false;
     if (this.project === project && !this.ws) { clearTimeout(this.timer); this.open(); }
   },
   send(cmd) {
@@ -1309,7 +1337,18 @@ const chat = {
       case 'llmbox_taken': return this.onTaken(rec);
       case 'llmbox_requeue_failed': sysLine(`A waiting message could not be put back (${rec.error}): ${rec.text}`, true); return;
       case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
-      case 'llmbox_chats': state.chats = rec.chats || []; renderProjects(); return;
+      case 'llmbox_chats':
+        state.chats = rec.chats || [];
+        if (rec.max_working) state.maxWorking = rec.max_working;
+        renderProjects();
+        return;
+      case 'llmbox_opened': return this.onOpened(rec);
+      case 'llmbox_refused': return this.onRefused(rec);
+      // What the agent was in the middle of when it listed its messages: the answer being
+      // written, the commands that run. Drawn like the records they are, under those messages.
+      case 'llmbox_replay':
+        if (rec.for && rec.for === this.replayFor) { this.replayFor = null; for (const ev of rec.events || []) this.dispatch(ev); }
+        return;
       case 'agent_start': setBusy(true); waiting.start(); return;
       case 'agent_settled':
         setBusy(false); this.live = null; this.send({ type: 'get_session_stats' });
@@ -1360,8 +1399,15 @@ const chat = {
     const mine = rec.id && rec.id in this.pending;
     const kind = rec.command || this.pending[rec.id];
     if (rec.id) delete this.pending[rec.id];
+    const sent = rec.id ? this.prompts[rec.id] : undefined;
+    if (rec.id) delete this.prompts[rec.id];
     if (!rec.success) {
-      if (mine || !rec.id) sysLine(`${kind || 'command'} failed: ${rec.error || 'unknown error'}`, true);
+      // Asked before the page knew that it is on no agent: the refusal said why.
+      if (this.noAgent && rec.command === 'llmbox') return;
+      // The server's own refusals say it all; a message that was not taken comes back to be sent again.
+      if (rec.command === 'llmbox') sysLine(rec.error, sent === undefined);
+      else if (mine || !rec.id) sysLine(`${kind || 'command'} failed: ${rec.error || 'unknown error'}`, true);
+      if (sent !== undefined) toComposer([sent]);
       return;
     }
     if (kind === 'clear_queue') {
@@ -1383,21 +1429,18 @@ const chat = {
     if (rec.id === usage.req) { usage.req = null; usage.messages = (rec.data || {}).messages || []; renderUsagePanel(); return; }
     const data = rec.data || {};
     if (kind === 'get_messages') {
-      // The conversation asked for in the sidebar, now that the agent says which one it has open.
-      const want = this.intent;
-      this.intent = null;
-      if (want && (want.file ? want.file !== state.sessionFile : (data.messages || []).length > 0)) {
-        if (state.busy || (want.file && state.chats.some((c) => c.file === want.file))) this.move(want);
-        else this.go(want);
-        return;
-      }
       this.renderHistory(data.messages || []);
+      this.replayFor = rec.id;
       this.send({ type: 'get_session_stats' });
     } else if (kind === 'get_session_stats') showUsage(data);
     else if (kind === 'get_state') {
       if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; }
       state.sessionFile = (data.sessionFile || '').split('/').pop();
       this.want = null;
+      // A reload, or the link opened elsewhere, comes back to this conversation.
+      if (this.project && state.sessionFile) {
+        try { history.replaceState(null, '', `#${encodeURIComponent(this.project)}/${state.sessionFile}`); } catch (_) { /* ignore */ }
+      }
       setBusy(!!data.isStreaming);
       // A page opened in the middle of an answer.
       if (data.isStreaming && !this.live) waiting.start(true);
@@ -1420,9 +1463,8 @@ const chat = {
   onStatus(rec) {
     const text = `Agent ${rec.pi}${rec.detail ? ': ' + rec.detail : ''}`;
     // Stopped or restarted on purpose (Stop, the Internet switch, another model): no error.
-    const meant = /^project stopped$|restarting/.test(rec.detail || '');
-    // No agent for this conversation (too many at work): the one asked for is given up.
-    if (rec.pi === 'refused') { this.want = null; sysLine(rec.detail, true); return; }
+    const meant = /^project stopped$|restarting|without use/.test(rec.detail || '');
+    if (rec.pi === 'exited' && /without use/.test(rec.detail || '')) this.asleep = true;
     sysLine(text, rec.pi === 'exited' && !meant);
     // Comes with every status while that agent lives: shown once here, and once more under the
     // conversation, whose loading clears these lines.
@@ -2062,10 +2104,18 @@ $('composer').addEventListener('submit', (ev) => {
   if (!text.trim()) return;
   const cmd = { type: 'prompt', message: text };
   if (state.busy) cmd.streamingBehavior = 'followUp';
+  // As many conversations of the project work as may at a time: said here, the text stays.
+  const others = state.chats.filter((c) => c.working && c.file !== state.sessionFile).length;
+  if (!state.busy && others >= state.maxWorking) {
+    sysLine(`${others === 1 ? 'One conversation of this project is' : `${others} conversations of this project are`} already working, the most at a time: this message was not sent. Wait until one has finished, or stop one, then send it again.`);
+    return;
+  }
   // A second conversation of the project starts to work: said once a project, where it happens.
   const shared = !state.busy && !chat.warned.has(state.current)
     && state.chats.some((c) => c.working && c.file !== state.sessionFile);
-  if (chat.send(cmd)) {
+  const sentId = chat.send(cmd);
+  if (sentId) {
+    chat.prompts[sentId] = text;
     $('input').value = ''; fitInput();
     if (shared) {
       chat.warned.add(state.current);
@@ -2476,14 +2526,21 @@ document.addEventListener('visibilitychange', () => live.restart());
 window.addEventListener('hashchange', () => { live.twice = false; live.draw([]); live.restart(); });
 
 // ---------- Start ----------
+// A person back on a page whose agent was stopped for lack of use: it starts again.
+const wakeAsleep = () => { if (chat.asleep && chat.project && !document.hidden) chat.wake(chat.project); };
+for (const ev of ['focus', 'pointerdown', 'keydown']) window.addEventListener(ev, wakeAsleep);
+document.addEventListener('visibilitychange', wakeAsleep);
+
 (async function start() {
   theme.show();
   setComposer(false);
   await loadPermissions();
   await Promise.all([loadProjects(), loadModels(), options.loadLimits()]);
+  // #project, or #project/conversation (its file) as the page writes it once one is open.
   let wanted = '';
-  try { wanted = decodeURIComponent(location.hash.slice(1)); } catch (_) { /* not a project's name */ }
-  if (wanted && projectOf(wanted)) selectProject(wanted);
+  const [hashProject, hashFile] = location.hash.slice(1).split('/');
+  try { wanted = decodeURIComponent(hashProject); } catch (_) { /* not a project's name */ }
+  if (wanted && projectOf(wanted)) selectProject(wanted, hashFile ? { file: hashFile } : null);
   setInterval(() => { loadProjects(); loadPermissions(); }, 15000);
   // From now on the drawer slides; before, it would slide away while the page loads.
   document.body.classList.add('ready');

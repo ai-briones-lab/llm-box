@@ -207,6 +207,56 @@ pub fn default_model<'a>(models: &'a [Model], wanted: Option<&str>) -> Option<&'
         .map(|m| m.id.as_str())
 }
 
+/// Writes a file of Pi's folder only when its content changes, and then all at once (a new file
+/// put in its place): the project's other Pi, which read these files while they run (and write
+/// settings.json under a lock of their own), never find one half written.
+fn put(path: &Path, content: &[u8]) -> io::Result<()> {
+    if std::fs::read(path).is_ok_and(|now| now == content) {
+        return Ok(());
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Pi's own lock on its settings.json, held while this server reads and writes the file: the
+/// folder `settings.json.lock`, as the package Pi uses (proper-lockfile) makes it. A Pi that
+/// finds it tries again for a moment; one older than ten seconds was left by a Pi that died.
+struct PiLock(std::path::PathBuf);
+
+impl PiLock {
+    fn take(file: &Path) -> Option<PiLock> {
+        let mut dir = file.as_os_str().to_owned();
+        dir.push(".lock");
+        let dir = std::path::PathBuf::from(dir);
+        for _ in 0..25 {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Some(PiLock(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&dir)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 10));
+                    if stale {
+                        let _ = std::fs::remove_dir(&dir);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for PiLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 /// Writes models.json each time. settings.json is written whole only the first time (Pi keeps the
 /// user's model and thinking choices there); after that only its compaction settings for the
 /// router's models are set, plus the thinking level when missing; the rest is kept.
@@ -217,14 +267,21 @@ pub fn write_agent_config(
     wanted: Option<&str>,
 ) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(
-        dir.join("models.json"),
-        serde_json::to_vec_pretty(&models_json(router_for_agent, models))?,
+    put(
+        &dir.join("models.json"),
+        &serde_json::to_vec_pretty(&models_json(router_for_agent, models))?,
     )?;
     let settings = dir.join("settings.json");
+    // Without the lock (a Pi holds it for long, or the folder refuses it) as before there were
+    // several Pi: a file read half written is left alone, see below.
+    let _lock = PiLock::take(&settings);
+    let mut before = None;
     let mut s = if settings.exists() {
         match serde_json::from_slice::<Value>(&std::fs::read(&settings)?) {
-            Ok(v) if v.is_object() => v,
+            Ok(v) if v.is_object() => {
+                before = Some(v.clone());
+                v
+            }
             // Hand-edited into something else: leave it to the user.
             _ => return Ok(()),
         }
@@ -251,8 +308,11 @@ pub fn write_agent_config(
         s["compaction"]["modelOverrides"][format!("{PROVIDER}/{}", m.id)] =
             json!({"reserveTokens": reserve, "keepRecentTokens": keep});
     }
-    std::fs::write(settings, serde_json::to_vec_pretty(&s)?)?;
-    Ok(())
+    // Pi writes the same settings in another order of keys: nothing to say, nothing written.
+    if before.as_ref() == Some(&s) {
+        return Ok(());
+    }
+    put(&settings, &serde_json::to_vec_pretty(&s)?)
 }
 
 #[cfg(test)]

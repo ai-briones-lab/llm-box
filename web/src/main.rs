@@ -64,6 +64,14 @@ pub struct Args {
     image: String,
     #[arg(long, default_value = "podman")]
     podman: String,
+    /// How many conversations of one project may work at the same time (they take turns on the
+    /// model, each one more makes the others slower).
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
+    working_chats: u64,
+    /// After this many minutes without use, an agent is stopped in a project that has several
+    /// (its conversation stays, and opens again when asked); 0: never.
+    #[arg(long, default_value_t = 30)]
+    idle_minutes: u64,
     /// The Pi command (split on spaces).
     #[arg(long, default_value = "pi")]
     pi: String,
@@ -122,6 +130,8 @@ pub struct App {
     pub pi: Vec<String>,
     pub default_model: Option<String>,
     pub agents: Agents,
+    /// How many conversations of one project may work at the same time.
+    pub working_chats: usize,
     pub model: Arc<boxmodel::BoxModel>,
     pub permissions: Arc<Permissions>,
     pub addresses_status: PathBuf,
@@ -143,6 +153,18 @@ async fn main() -> io::Result<()> {
         return Ok(());
     }
     let app = Arc::new(build_app(&args).await?);
+    if args.idle_minutes > 0 {
+        let (app, idle) = (
+            app.clone(),
+            std::time::Duration::from_secs(args.idle_minutes * 60),
+        );
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                app.agents.sweep(idle);
+            }
+        });
+    }
     let router = routes(app);
     let mut servers = Vec::new();
     for addr in &args.listen {
@@ -233,6 +255,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         pi: args.pi.split_whitespace().map(String::from).collect(),
         default_model: args.default_model.clone(),
         agents: Agents::default(),
+        working_chats: args.working_chats as usize,
         model,
         permissions,
         addresses_status: args.addresses_status.clone(),
@@ -1016,7 +1039,7 @@ async fn list_sessions(State(app): State<Arc<App>>, Path(name): Path<String>) ->
     match tokio::task::spawn_blocking(move || sessions::list(&dir, &cwd)).await {
         Ok(Ok(list)) => {
             // `working`: an agent of the project is at work in that conversation right now.
-            let chats = app.agents.chats(&name);
+            let chats = app.agents.chats(&app, &name);
             let working = |file: &serde_json::Value| {
                 chats["chats"]
                     .as_array()
@@ -1137,6 +1160,21 @@ struct ChatQuery {
     chat: Option<String>,
 }
 
+/// A page's link to the agents of a project: on one conversation's agent at a time.
+type Seat = Option<(Arc<agent::Agent>, tokio::sync::broadcast::Receiver<String>)>;
+
+async fn next_event(seat: &mut Seat) -> Result<String, tokio::sync::broadcast::error::RecvError> {
+    match seat {
+        Some((_, events)) => events.recv().await,
+        // No agent (the conversation asked for was refused): nothing comes until one is opened.
+        None => std::future::pending().await,
+    }
+}
+
+/// The agent socket. Pi's records and the server's own (`llmbox_...`) go to the page; the
+/// page's commands go to Pi, but `llmbox_open`, which puts the socket on another conversation
+/// of the project: answered with `llmbox_opened` and that agent's status, or `llmbox_refused`
+/// (the socket stays where it was).
 async fn agent_socket(
     State(app): State<Arc<App>>,
     Path(name): Path<String>,
@@ -1148,29 +1186,28 @@ async fn agent_socket(
     }
     ws.on_upgrade(move |socket| async move {
         let (mut tx, mut rx) = socket.split();
-        let agent = match q.chat.as_deref().filter(|c| !c.is_empty()) {
-            None => app.agents.get_or_start(&app, &name),
-            Some(chat) => match app.agents.open(&app, &name, chat) {
-                Ok(a) => a,
-                Err(e) => {
-                    let line = json!({"type": "llmbox_status", "pi": "refused", "detail": e});
-                    let _ = tx.send(Message::Text(line.to_string().into())).await;
-                    let _ = tx.close().await;
-                    return;
-                }
-            },
+        let first = match q.chat.as_deref().filter(|c| !c.is_empty()) {
+            None => Ok(app.agents.get_or_start(&app, &name)),
+            Some(chat) => app.agents.open(&app, &name, chat, None),
         };
-        let mut events = agent.events.subscribe();
-        for line in [agent.status(), app.agents.chats(&name).to_string()] {
-            if tx.send(Message::Text(line.into())).await.is_err() {
-                drop(events);
-                app.agents.tidy(&name);
-                return;
+        let mut seat: Seat = None;
+        let mut hello = Vec::new();
+        match first {
+            Ok(a) => {
+                let events = a.subscribe();
+                hello.push(a.status());
+                seat = Some((a, events));
             }
+            Err(e) => hello.push(json!({"type": "llmbox_refused", "detail": e}).to_string()),
         }
-        loop {
+        hello.push(app.agents.chats(&app, &name).to_string());
+        let mut open = true;
+        for line in hello {
+            open = open && tx.send(Message::Text(line.into())).await.is_ok();
+        }
+        while open {
             tokio::select! {
-                ev = events.recv() => match ev {
+                ev = next_event(&mut seat) => match ev {
                     Ok(line) => {
                         let exited = agent::is_exit_status(&line);
                         if tx.send(Message::Text(line.into())).await.is_err() || exited { break }
@@ -1183,14 +1220,48 @@ async fn agent_socket(
                 },
                 msg = rx.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
-                        let sent = match agent::switch_target(&t) {
-                            Some(f) if app.agents.held_elsewhere(&name, &f, &agent) =>
-                                Err("this conversation is open in another agent of the project: open it from the list".to_string()),
-                            _ => agent.send(&t).await,
-                        };
-                        if let Err(e) = sent {
-                            let err = json!({"type": "response", "command": "llmbox", "success": false, "error": e});
-                            if tx.send(Message::Text(err.to_string().into())).await.is_err() { break }
+                        let mut out = Vec::new();
+                        if let Some((id, chat)) = agent::open_request(&t) {
+                            match app.agents.open(&app, &name, &chat, seat.as_ref().map(|s| &s.0)) {
+                                Ok(a) => {
+                                    // A spare agent may be the one the page was on: same link.
+                                    if !seat.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &a)) {
+                                        let events = a.subscribe();
+                                        seat = Some((a.clone(), events));
+                                    }
+                                    out.push(json!({"type": "llmbox_opened", "id": id, "chat": chat}).to_string());
+                                    out.push(a.status());
+                                    out.push(app.agents.chats(&app, &name).to_string());
+                                    // The agent left behind may go, unless it works or is looked at.
+                                    app.agents.tidy(&name);
+                                }
+                                Err(e) => out.push(json!({"type": "llmbox_refused", "id": id, "detail": e}).to_string()),
+                            }
+                        } else {
+                            let sent = match &seat {
+                                None => Err("no conversation is open here: open one from the list".to_string()),
+                                Some((agent, _)) => match (agent::switch_target(&t), agent::starts_work(&t)) {
+                                    (Some(f), _) if app.agents.held_elsewhere(&name, &f, agent) =>
+                                        Err("this conversation is open in another agent of the project: open it from the list".to_string()),
+                                    (_, Some(_)) => match app.agents.claim_work(&app, &name, agent) {
+                                        Ok(()) => agent.send(&t).await,
+                                        Err(e) => Err(e),
+                                    },
+                                    _ => agent.send(&t).await,
+                                },
+                            };
+                            if let Err(e) = sent {
+                                // With the command's id when it has one: the page knows which of its messages was not taken.
+                                let id = serde_json::from_str::<serde_json::Value>(&t).map(|v| v["id"].clone()).unwrap_or_default();
+                                let mut err = json!({"type": "response", "command": "llmbox", "success": false, "error": e});
+                                if !id.is_null() {
+                                    err["id"] = id;
+                                }
+                                out.push(err.to_string());
+                            }
+                        }
+                        for line in out {
+                            open = open && tx.send(Message::Text(line.into())).await.is_ok();
                         }
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -1200,7 +1271,7 @@ async fn agent_socket(
         }
         let _ = tx.close().await;
         // The agent nobody looks at any more may go, unless it works.
-        drop(events);
+        drop(seat);
         app.agents.tidy(&name);
     })
 }

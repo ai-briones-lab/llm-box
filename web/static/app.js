@@ -9,10 +9,29 @@ const el = (tag, cls, text) => {
   if (text !== undefined && text !== null) e.textContent = text;
   return e;
 };
+// An icon of the page's own set: the <symbol>s at the top of index.html.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function icon(name, small) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', small ? 'i s' : 'i');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(SVG_NS, 'use');
+  use.setAttribute('href', '#i-' + name);
+  svg.append(use);
+  return svg;
+}
 const wsUrl = (path) => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
 const clientPrefix = 'c' + Math.random().toString(36).slice(2, 8);
 let reqCounter = 0;
 const nextId = () => `${clientPrefix}-${++reqCounter}`;
+
+// What this browser remembers of the page: light or dark, the side panel.
+const prefs = {
+  get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
+  set(k, v) {
+    try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, String(v)); } catch (_) { /* not kept */ }
+  },
+};
 
 const state = {
   projects: [],
@@ -24,7 +43,48 @@ const state = {
   boxModel: null,     // the model of the box, for every project
   sessionFile: null,  // file name of the conversation Pi has open
   models: {},        // id -> {id, loaded, context, compact_at} from the router
+  sessions: {},      // project name -> its conversations, the most recent first
+  unfolded: new Set(), // projects whose conversations show in the sidebar
+  queue: [],         // messages sent while the agent works, until Pi hands them over
+  working: [],       // projects whose agent works, as the server last said (asked every 15 s)
 };
+
+// ---------- Light and dark ----------
+// As the system, until the button in the top bar says otherwise; that choice stays in this browser.
+const darkSystem = window.matchMedia('(prefers-color-scheme: dark)');
+const theme = {
+  system: () => (darkSystem.matches ? 'dark' : 'light'),
+  now() { return document.documentElement.dataset.theme || this.system(); },
+  show() {
+    $('theme-ico').setAttribute('href', this.now() === 'dark' ? '#i-sun' : '#i-moon');
+    term.recolour();
+  },
+  toggle() {
+    const to = this.now() === 'dark' ? 'light' : 'dark';
+    // Back to the system's own look: nothing is kept, and the page follows the system again.
+    if (to === this.system()) { delete document.documentElement.dataset.theme; prefs.set('llmbox-theme', null); }
+    else { document.documentElement.dataset.theme = to; prefs.set('llmbox-theme', to); }
+    this.show();
+  },
+};
+{
+  const kept = prefs.get('llmbox-theme');
+  if (kept === 'light' || kept === 'dark') document.documentElement.dataset.theme = kept;
+}
+$('theme-btn').addEventListener('click', () => theme.toggle());
+darkSystem.addEventListener('change', () => theme.show());
+
+// Tab stays inside an open dialog or drawer.
+function trapTab(box, ev) {
+  if (ev.key !== 'Tab') return;
+  const items = [...box.querySelectorAll('button, input, select, textarea, a[href], [tabindex="0"]')]
+    .filter((e) => !e.disabled && e.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  const inside = box.contains(document.activeElement) && document.activeElement !== box;
+  if (ev.shiftKey && (!inside || document.activeElement === first)) { ev.preventDefault(); last.focus(); }
+  else if (!ev.shiftKey && (!inside || document.activeElement === last)) { ev.preventDefault(); first.focus(); }
+}
 
 // ---------- HTTP ----------
 async function api(path, opts = {}) {
@@ -46,13 +106,31 @@ async function api(path, opts = {}) {
   return type.includes('application/json') ? res.json() : res.text();
 }
 
-// ---------- Projects ----------
+// ---------- Projects and their conversations (the sidebar) ----------
 async function loadProjects() {
   try {
-    state.projects = await api('/api/projects');
-  } catch (e) { console.error(e); return; }
+    // The model's own answer also names the projects whose agent is working right now.
+    const [projects, box] = await Promise.all([api('/api/projects'), api('/api/model').catch(() => null)]);
+    state.projects = projects;
+    state.working = (box && box.busy) || [];
+    setBox(true);
+  } catch (e) { console.error(e); setBox(false); return; }
   // Deleted or renamed from another page.
   if (state.current && !state.projects.some((p) => p.name === state.current)) { leaveProject(); return; }
+  renderProjects();
+  for (const name of state.unfolded) loadSessions(name);
+}
+function setBox(ok) {
+  $('box-pip').className = ok ? 'pip on' : 'pip bad';
+  $('box-state').textContent = ok ? 'Connected to the box' : 'The box does not answer';
+}
+
+// Pi keeps each conversation of a project in a file; the server lists them.
+async function loadSessions(name) {
+  let items;
+  try { items = await api(`/api/projects/${encodeURIComponent(name)}/sessions`); }
+  catch (e) { console.error(e); return; }
+  state.sessions[name] = items;
   renderProjects();
 }
 
@@ -61,101 +139,400 @@ function leaveProject() {
   location.replace(location.pathname);
 }
 
+const projectOf = (name) => state.projects.find((p) => p.name === name) || null;
+const convTitle = (it) => it.name || it.first || '(no text)';
+// The conversation Pi has open, if it is one of the list (a new one is listed after its first message).
+function currentConv() {
+  return (state.sessions[state.current] || []).find((it) => it.file === state.sessionFile) || null;
+}
+
+// When a conversation last changed: the time today, the day this week, the date before.
+function shortDate(secs) {
+  const d = new Date(secs * 1000);
+  if (!secs || Number.isNaN(d.getTime())) return '';
+  const days = (Date.now() - d.getTime()) / 86400000;
+  if (new Date().toDateString() === d.toDateString()) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (days < 6) return d.toLocaleDateString([], { weekday: 'short' });
+  return d.toLocaleDateString([], days < 300 ? { day: 'numeric', month: 'short' } : { month: 'short', year: 'numeric' });
+}
+
+// The list is drawn again only when what it shows has changed: the page asks the server every
+// 15 seconds, and a list rebuilt under the pointer or the keyboard would lose its place.
+let drawnProjects = '';
 function renderProjects() {
+  renderTitle();
+  if (!state.current && !chat.project) renderWelcome();
+  const now = JSON.stringify([state.projects, state.current, state.sessionFile, state.busy, state.working, [...state.unfolded], state.sessions]);
+  if (now === drawnProjects) return;
+  drawnProjects = now;
   const list = $('project-list');
-  list.replaceChildren();
-  for (const p of state.projects) {
-    const li = el('li');
-    if (p.name === state.current) li.classList.add('selected');
-    const row = el('div', 'project-row');
-    row.append(el('span', 'dot' + (p.running ? ' on' : '')), el('span', 'project-name', p.name));
-    if (p.internet) row.append(el('span', 'badge net', 'internet'));
-    li.append(row);
-    if (p.name === state.current) {
-      const actions = el('div', 'project-actions');
-      const toggle = el('label', 'check');
-      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!p.internet;
-      cb.addEventListener('click', (ev) => ev.stopPropagation());
-      cb.addEventListener('change', async () => {
-        cb.disabled = true;
-        chat.hold = true;
-        try { await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'PATCH', json: { internet: cb.checked } }); }
-        catch (e) { alert('Could not change internet access: ' + e.message); }
-        chat.wake(p.name);
-        loadProjects();
-      });
-      toggle.append(cb, document.createTextNode(' Internet'));
-      const ss = el('button', 'small', p.running ? 'Stop' : 'Start');
-      ss.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        ss.disabled = true;
-        try {
-          await api(`/api/projects/${encodeURIComponent(p.name)}/${p.running ? 'stop' : 'start'}`, { method: 'POST' });
-          if (!p.running) chat.wake(p.name);
-        } catch (e) { alert(e.message); }
-        loadProjects();
-      });
-      const rn = el('button', 'small', 'Rename');
-      rn.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        const to = (prompt(`New name for ${p.name} (lowercase letters, digits and -):`, p.name) || '').trim();
-        if (!to || to === p.name) return;
-        try { await api(`/api/projects/${encodeURIComponent(p.name)}/rename`, { json: { name: to } }); }
-        catch (e) { alert('Could not rename: ' + e.message); return; }
-        state.current = null;
-        await loadProjects();
-        selectProject(to);
-      });
-      const del = el('button', 'small danger', 'Delete');
-      del.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        const typed = prompt(`Delete ${p.name} for good: its files, its conversations and its container. `
-          + 'This cannot be undone.\n\nType the name of the project to confirm:');
-        if (typed === null) return;
-        if (typed.trim() !== p.name) { alert('The name does not match: nothing was deleted.'); return; }
-        try { await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'DELETE' }); }
-        catch (e) { alert('Could not delete: ' + e.message); return; }
-        leaveProject();
-      });
-      actions.append(toggle, ss, rn, del);
-      li.append(actions);
-    }
-    li.addEventListener('click', () => selectProject(p.name));
-    list.append(li);
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  list.replaceChildren(...state.projects.map(projectItem));
+  $('no-projects').hidden = state.projects.length > 0;
+  if (focused) {
+    const again = [...list.querySelectorAll('[data-key]')].find((e) => e.dataset.key === focused);
+    if (again) again.focus();
   }
 }
 
-$('new-project').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const name = $('new-name').value.trim();
-  const err = $('new-error');
-  err.hidden = true;
-  try {
-    await api('/api/projects', { json: { name, internet: $('new-internet').checked } });
-    $('new-name').value = '';
-    await loadProjects();
-    selectProject(name);
-  } catch (e) { err.textContent = e.message; err.hidden = false; }
-});
+function workingMark() {
+  const mark = el('span', 'working');
+  mark.setAttribute('role', 'img');
+  mark.setAttribute('aria-label', 'The agent is working');
+  return mark;
+}
+
+function projectItem(p) {
+  const open = state.unfolded.has(p.name);
+  const li = el('li', 'proj');
+  li.dataset.open = String(open);
+  const row = el('div', 'proj-row');
+  const fold = el('button', 'proj-open');
+  fold.type = 'button';
+  fold.dataset.key = 'p:' + p.name;
+  fold.setAttribute('aria-expanded', String(open));
+  const chev = icon('chev', true);
+  chev.classList.add('chev');
+  fold.append(chev, el('span', 'name', p.name));
+  if (!p.running) fold.append(el('span', 'off', 'stopped'));
+  fold.addEventListener('click', () => {
+    if (open) state.unfolded.delete(p.name); else { state.unfolded.add(p.name); loadSessions(p.name); }
+    renderProjects();
+  });
+  row.append(fold);
+  // The open project shows it on its conversation, at once; the others here, as the server last said.
+  if (p.name !== state.current && state.working.includes(p.name)) row.append(workingMark());
+  if (p.internet) {
+    const net = el('span', 'net');
+    net.title = 'Internet on';
+    net.append(icon('globe', true), el('span', 'sr', 'Internet on'));
+    row.append(net);
+  }
+  const gear = el('button', 'ghost');
+  gear.type = 'button';
+  gear.dataset.key = 'o:' + p.name;
+  gear.title = 'Project options';
+  gear.setAttribute('aria-label', `Options of ${p.name}`);
+  gear.append(icon('gear', true));
+  gear.addEventListener('click', () => options.open(p.name));
+  row.append(gear);
+  li.append(row);
+  const convs = el('ul', 'convs');
+  if (open) convs.append(...convItems(p));
+  li.append(convs);
+  return li;
+}
+
+function convItems(p) {
+  const here = p.name === state.current;
+  const items = state.sessions[p.name];
+  const out = [];
+  // Pi holds one conversation of a project at a time: no other one while its agent works.
+  const locked = here && state.busy;
+  const row = (b, current) => {
+    b.type = 'button';
+    if (current) b.setAttribute('aria-current', 'true');
+    else if (locked) { b.disabled = true; b.title = 'Wait until the agent has finished, or stop it'; }
+    if (current && state.busy) b.append(workingMark());
+    const li = el('li');
+    li.append(b);
+    out.push(li);
+  };
+  if (!items) out.push(el('li', 'side-note', 'Loading…'));
+  for (const it of items || []) {
+    const current = here && it.file === state.sessionFile;
+    const b = el('button', 'conv');
+    b.dataset.key = `c:${p.name}:${it.file}`;
+    b.append(el('span', 't', convTitle(it)));
+    if (!(current && state.busy)) b.append(el('span', 'when', shortDate(it.modified)));
+    b.addEventListener('click', () => openConversation(p.name, it.file));
+    row(b, current);
+  }
+  // A conversation without a message yet is not in the server's list: it is this line.
+  const fresh = here && !!state.sessionFile && !currentConv();
+  const add = el('button', 'conv add');
+  add.dataset.key = 'n:' + p.name;
+  add.append(icon('plus', true), el('span', 't', 'New conversation'));
+  add.addEventListener('click', () => openConversation(p.name, null));
+  row(add, fresh);
+  return out;
+}
+
+// Opens a conversation of a project (file: its name in the server's list; null: a new one).
+function openConversation(name, file) {
+  drawer(false);
+  const want = { file };
+  if (state.current !== name) { chat.intent = want; selectProject(name); return; }
+  // The project is stopped or was disconnected: the conversation opens once its agent is back.
+  if (!chat.ws) { chat.intent = want; chat.wake(name); return; }
+  if (file ? file === state.sessionFile : chat.empty) { $('input').focus(); return; }
+  chat.go(want);
+}
+
+function renderTitle() {
+  const name = state.current;
+  $('current-project').textContent = name || '';
+  $('title-sep').hidden = !name;
+  const conv = currentConv();
+  // Without a project the top bar only names the page, and only where the sidebar is a drawer.
+  $('current-conv').textContent = !name ? 'llm-box' : conv ? convTitle(conv) : 'New conversation';
+  $('current-conv').classList.toggle('phone-only', !name);
+  const p = name && projectOf(name);
+  $('net-chip').hidden = !(p && p.internet);
+}
+$('net-chip').addEventListener('click', () => options.open(state.current));
+$('new-project').addEventListener('click', () => options.open(null));
+
+// The middle of the page when it has no conversation to show.
+function emptyState(title, text, ...buttons) {
+  const box = el('div', 'empty-state');
+  const mark = document.createElementNS(SVG_NS, 'svg');
+  mark.setAttribute('class', 'mark');
+  mark.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(SVG_NS, 'use');
+  use.setAttribute('href', '#i-logo');
+  mark.append(use);
+  box.append(mark, el('h2', null, title), el('p', null, text), ...buttons);
+  return box;
+}
+let drawnWelcome = null;
+function renderWelcome() {
+  const none = state.projects.length === 0;
+  if (drawnWelcome === none) return;
+  drawnWelcome = none;
+  const create = el('button', 'btn primary', none ? 'Create a project' : 'New project');
+  create.type = 'button';
+  create.addEventListener('click', () => options.open(null));
+  const box = none
+    ? emptyState('No project yet', 'A project is a folder on the box with an agent of its own, which reads and writes its files and runs commands there.', create)
+    : emptyState('Choose a project', 'Open a project in the list to see its conversations, or start a new one.', create);
+  if (!none) {
+    create.className = 'btn';
+    const show = el('button', 'btn primary phone-only', 'Show the projects');
+    show.type = 'button';
+    show.addEventListener('click', () => drawer(true));
+    create.before(show, ' ');
+  }
+  messagesEl.replaceChildren(box);
+}
 
 async function selectProject(name) {
-  if (state.current === name) { document.body.classList.remove('menu-open'); return; }
+  drawer(false);
+  if (state.current === name) return;
   state.current = name;
   state.viewBase = null;
   state.filesPath = '';
-  $('current-project').textContent = name;
-  document.body.classList.remove('menu-open');
+  state.sessionFile = null;
+  state.unfolded.add(name);
+  setQueue([]);
+  $('panel-btn').hidden = false;
   renderProjects();
   try { location.hash = encodeURIComponent(name); } catch (_) { /* ignore */ }
   chat.connect(name);
+  loadSessions(name);
   try { state.viewBase = (await api(`/api/projects/${encodeURIComponent(name)}/view`)).base; }
   catch (e) { console.error(e); }
-  loadFiles('');
+  closeFile();
   clearPreview();
   $('preview-path').value = '';
   term.reset();
-  if (activeTab === 'terminal') term.connect(name);
+  if (wideScreen.matches && prefs.get('llmbox-panel') === 'open') showPanel(true);
+  else if (panelShown()) showTab(activeTab);
 }
+
+// ---------- Project options (the gear), and the same dialog to create a project ----------
+// Rename, Start / Stop and Delete act at once; Save keeps what was changed in the dialog.
+const options = {
+  project: null,   // the project being changed; null while creating one
+  internet: false, // the switch, saved with Save or Create
+  opener: null,
+
+  open(name) {
+    const p = name ? projectOf(name) : null;
+    if (name && !p) return;
+    drawer(false);
+    this.opener = document.activeElement;
+    this.project = p ? p.name : null;
+    this.internet = !!(p && p.internet);
+    $('opt-form').classList.toggle('new', !p);
+    $('opt-name').value = p ? p.name : '';
+    $('opt-save').textContent = p ? 'Save' : 'Create';
+    this.askDelete(false);
+    this.error('');
+    this.fill();
+    $('options').hidden = false;
+    if (p) $('opt-form').focus(); else $('opt-name').focus();
+  },
+  close() {
+    if ($('options').hidden) return;
+    $('options').hidden = true;
+    if (this.opener && this.opener.isConnected) this.opener.focus();
+    else if (this.project) {
+      // The sidebar was drawn again meanwhile: back to the same project's gear.
+      const gear = [...document.querySelectorAll('#project-list [data-key]')].find((e) => e.dataset.key === 'o:' + this.project);
+      if (gear) gear.focus();
+    }
+  },
+  error(text) {
+    $('opt-error').textContent = text;
+    $('opt-error').hidden = !text;
+  },
+  fill() {
+    const p = this.project && projectOf(this.project);
+    const title = $('opt-title');
+    if (p) {
+      title.replaceChildren('Project options ', el('span', null, '· ' + p.name));
+      const pip = el('span', p.running ? 'pip on' : 'pip');
+      pip.setAttribute('aria-hidden', 'true');
+      $('opt-run-state').replaceChildren(pip, p.running ? 'Running.' : 'Stopped. It starts again when you open one of its conversations.');
+      $('opt-run').textContent = p.running ? 'Stop' : 'Start';
+    } else title.textContent = 'New project';
+    $('opt-net').setAttribute('aria-checked', String(this.internet));
+    let hint = this.internet
+      ? 'The agent of this project can download packages and read pages online.'
+      : 'The agent of this project cannot reach the Internet.';
+    if (p && this.internet !== !!p.internet) hint += ' Saving this restarts the agent in a new container: what it installed outside the project\'s folder is lost.';
+    $('opt-net-hint').textContent = hint;
+  },
+  askDelete(show) {
+    $('opt-delete-confirm').hidden = !show;
+    $('opt-delete').setAttribute('aria-expanded', String(show));
+    $('opt-delete-name').value = '';
+    $('opt-delete-go').disabled = true;
+    if (show) $('opt-delete-name').focus();
+  },
+  validName(name) {
+    if (/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) return true;
+    this.error('A name is made of lowercase letters, digits and -, starts with a letter or a digit, and has up to 40 characters.');
+    $('opt-name').focus();
+    return false;
+  },
+  // One request at a time: the buttons wait for its answer.
+  async run(button, what) {
+    this.error('');
+    button.disabled = true;
+    try { await what(); return true; }
+    catch (e) { this.error(e.message); return false; }
+    finally { button.disabled = false; }
+  },
+
+  async rename(button = $('opt-rename')) {
+    const from = this.project, to = $('opt-name').value.trim();
+    if (!from || to === from) return true;
+    if (!this.validName(to)) return false;
+    return this.run(button, async () => {
+      await api(`/api/projects/${encodeURIComponent(from)}/rename`, { json: { name: to } });
+      state.sessions[to] = state.sessions[from];
+      delete state.sessions[from];
+      if (state.unfolded.delete(from)) state.unfolded.add(to);
+      this.project = to;
+      const wasOpen = state.current === from;
+      if (wasOpen) state.current = null;
+      await loadProjects();
+      if (wasOpen) selectProject(to);
+      this.fill();
+    });
+  },
+  startStop() {
+    const p = projectOf(this.project);
+    if (!p) return;
+    this.run($('opt-run'), async () => {
+      await api(`/api/projects/${encodeURIComponent(p.name)}/${p.running ? 'stop' : 'start'}`, { method: 'POST' });
+      if (!p.running) chat.wake(p.name);
+      await loadProjects();
+      this.fill();
+    });
+  },
+  remove() {
+    const name = this.project;
+    this.run($('opt-delete-go'), async () => {
+      await api(`/api/projects/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      if (name === state.current) { leaveProject(); return; }
+      delete state.sessions[name];
+      state.unfolded.delete(name);
+      this.project = null;
+      $('options').hidden = true;
+      await loadProjects();
+      $('new-project').focus();
+    });
+  },
+  async save() {
+    const button = $('opt-save');
+    if (!this.project) {
+      const name = $('opt-name').value.trim();
+      if (!this.validName(name)) return;
+      const made = await this.run(button, () => api('/api/projects', { json: { name, internet: this.internet } }));
+      if (!made) return;
+      await loadProjects();
+      this.close();
+      selectProject(name);
+      return;
+    }
+    // A new name typed but not renamed yet is kept too.
+    if (!await this.rename(button)) return;
+    const p = projectOf(this.project);
+    if (p && this.internet !== !!p.internet) {
+      const here = p.name === state.current;
+      if (here) chat.hold = true;
+      const ok = await this.run(button, () => api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'PATCH', json: { internet: this.internet } }));
+      if (here) chat.wake(p.name);
+      await loadProjects();
+      if (!ok) { this.fill(); return; }
+    }
+    this.close();
+  },
+};
+$('opt-form').addEventListener('submit', (ev) => { ev.preventDefault(); options.save(); });
+$('opt-name').addEventListener('keydown', (ev) => {
+  // Enter in the name of an existing project renames it, as its button does.
+  if (ev.key === 'Enter' && options.project) { ev.preventDefault(); options.rename(); }
+});
+$('opt-rename').addEventListener('click', () => options.rename());
+$('opt-run').addEventListener('click', () => options.startStop());
+$('opt-net').addEventListener('click', () => { options.internet = !options.internet; options.fill(); });
+$('opt-delete').addEventListener('click', () => options.askDelete($('opt-delete-confirm').hidden));
+$('opt-delete-name').addEventListener('input', () => {
+  $('opt-delete-go').disabled = $('opt-delete-name').value.trim() !== options.project;
+});
+$('opt-delete-name').addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Enter') return;
+  ev.preventDefault();
+  if (!$('opt-delete-go').disabled) options.remove();
+});
+$('opt-delete-go').addEventListener('click', () => options.remove());
+$('opt-close').addEventListener('click', () => options.close());
+$('opt-cancel').addEventListener('click', () => options.close());
+$('options').addEventListener('mousedown', (ev) => { if (ev.target === $('options')) options.close(); });
+$('options').addEventListener('keydown', (ev) => trapTab($('opt-form'), ev));
+
+// ---------- The sidebar as a drawer (a phone) ----------
+function drawer(open) {
+  const body = document.body;
+  if (open === (body.dataset.drawer === 'open')) return;
+  $('menu-btn').setAttribute('aria-expanded', String(open));
+  if (open) {
+    body.dataset.drawer = 'open';
+    $('drawer-close').focus();
+  } else {
+    const inside = $('sidebar').contains(document.activeElement);
+    delete body.dataset.drawer;
+    if (inside) $('menu-btn').focus();
+  }
+}
+$('menu-btn').addEventListener('click', () => drawer(true));
+$('drawer-close').addEventListener('click', () => drawer(false));
+$('drawer-scrim').addEventListener('click', () => drawer(false));
+$('sidebar').addEventListener('keydown', (ev) => { if (document.body.dataset.drawer === 'open') trapTab($('sidebar'), ev); });
+
+// Esc closes what is open over the page, the topmost first.
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape') return;
+  if (!$('options').hidden) options.close();
+  else if (usage.open) closeUsagePanel();
+  else if (document.body.dataset.drawer === 'open') drawer(false);
+  // Not from the terminal: its programs use Esc.
+  else if (!wideScreen.matches && panelShown() && !(ev.target.closest && ev.target.closest('#terminal'))) showPanel(false);
+});
 
 // ---------- Models ----------
 // One model for the whole box (the router holds one at a time): the server keeps the choice
@@ -231,7 +608,6 @@ function thinkingChoice(level) {
 function setThinking(level) {
   const s = $('think-select');
   s.value = thinkingChoice(level);
-  s.classList.toggle('on', s.value !== 'off');
 }
 $('think-select').addEventListener('change', () => {
   chat.send({ type: 'set_thinking_level', level: $('think-select').value });
@@ -356,6 +732,7 @@ function prefixLines(text, p) {
 }
 function showToolInput(d, name, args) {
   const box = d.querySelector('.tool-input');
+  if (!box) return;
   const parts = toolInput(name, args);
   if (!parts) { box.hidden = true; return; }
   const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -366,12 +743,67 @@ function showToolInput(d, name, args) {
 
 // ---------- Chat ----------
 const messagesEl = $('messages');
-const nearBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
-const scrollDown = (force) => { if (force || nearBottom()) messagesEl.scrollTop = messagesEl.scrollHeight; };
+const scrollEl = $('scroll');
+const nearBottom = () => scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 80;
+const scrollDown = (force) => { if (force || nearBottom()) scrollEl.scrollTop = scrollEl.scrollHeight; };
+// The end of the conversation stays in view when the room for it changes: a phone's keyboard,
+// a message that waits above the composer.
+let atBottom = true;
+scrollEl.addEventListener('scroll', () => { atBottom = nearBottom(); });
+new ResizeObserver(() => { if (atBottom) scrollEl.scrollTop = scrollEl.scrollHeight; }).observe(scrollEl);
+const clearEmpty = () => { const e = messagesEl.querySelector('.empty-state'); if (e) e.remove(); };
+
+// A line of the conversation that opens: a tool call, the model's thinking, a summary.
+function stepBlock(cls, iconName, what) {
+  const d = el('details', 'step ' + cls);
+  const s = el('summary');
+  const chev = icon('chev', true);
+  chev.classList.add('chev');
+  s.append(icon(iconName, true), el('span', 'tool-name', what), el('span', 'tool-args'), el('span', 'tool-state'), chev);
+  d.append(s, el('div', 'body'));
+  return d;
+}
+
+// Pi's tools: the icon, and the word while a call runs and once it is done. Any other tool
+// shows under its own name.
+const TOOLS = {
+  read: ['file', 'Reading', 'Read'],
+  write: ['pen', 'Writing', 'Wrote'],
+  edit: ['pen', 'Editing', 'Edited'],
+  bash: ['term', 'Running', 'Ran'],
+  grep: ['search', 'Searching for', 'Searched for'],
+  find: ['search', 'Looking for', 'Looked for'],
+  ls: ['folder', 'Listing', 'Listed'],
+};
+function nameTool(d, name) {
+  if (name !== undefined) d.dataset.name = name || '';
+  const known = TOOLS[d.dataset.name];
+  const over = d.classList.contains('done') || d.classList.contains('error');
+  d.querySelector('summary use').setAttribute('href', '#i-' + (known ? known[0] : 'gear'));
+  d.querySelector('.tool-name').textContent = known ? known[over ? 2 : 1] : (d.dataset.name || 'tool');
+}
+const countLines = (text) => (text ? text.replace(/\n$/, '').split('\n').length : 0);
+// What a finished call says on its line: the lines read or written, the lines an edit took out and put in.
+function toolOutcome(state, tool, args, text) {
+  state.replaceChildren();
+  const a = args && typeof args === 'object' ? args : {};
+  if (tool === 'read' && text) state.textContent = plural(countLines(text), 'line');
+  else if (tool === 'write' && typeof a.content === 'string') state.textContent = plural(countLines(a.content), 'line');
+  else if (tool === 'edit') {
+    const edits = Array.isArray(a.edits) ? a.edits : [a];
+    let add = 0, del = 0;
+    for (const e of edits) {
+      if (e && typeof e.newText === 'string') add += countLines(e.newText);
+      if (e && typeof e.oldText === 'string') del += countLines(e.oldText);
+    }
+    if (add || del) state.append(el('span', 'a', '+' + add), ' ', el('span', 'd', '\u2212' + del));
+  }
+}
 
 function shortArgs(args) {
   if (!args || typeof args !== 'object') return '';
   const v = args.path ?? args.command ?? args.pattern ?? args.file_path;
+  if (v === undefined && !Object.keys(args).length) return '';
   const s = v !== undefined ? String(v) : JSON.stringify(args);
   return s.length > 90 ? s.slice(0, 90) + '…' : s;
 }
@@ -399,6 +831,8 @@ const chat = {
   live: null,         // { el, blocks: {index: {kind, el, text, args}} } for the streaming assistant message
   tools: {},          // toolCallId -> details element
   hold: false,        // the internet switch is restarting the agent
+  intent: null,       // the conversation to open once the agent answers: { file } (null: a new one)
+  empty: true,        // the open conversation has no message yet
 
   connect(project) {
     this.close();
@@ -412,13 +846,19 @@ const chat = {
     if (this.ws) { this.ws.onclose = null; this.ws.close(); this.ws = null; }
     this.project = null;
     setBusy(false);
+    setQueue([]);
     showUsage(null);
     setComposer(false);
+  },
+  // Asks Pi for another conversation of the project, or for a new one.
+  go(want) {
+    if (want.file) this.send({ type: 'switch_session', session: want.file });
+    else this.send({ type: 'new_session' });
   },
   open() {
     const project = this.project;
     if (!project) return;
-    setConn('connecting…');
+    setConn('Connecting…');
     const ws = new WebSocket(wsUrl(`/api/projects/${encodeURIComponent(project)}/agent`));
     this.ws = ws;
     ws.onopen = () => {
@@ -438,17 +878,17 @@ const chat = {
       setComposer(false);
       setBusy(false);
       // The internet switch is restarting the agent: wake() reconnects once it is done.
-      if (this.hold) { this.ws = null; setConn('restarting the agent…'); return; }
+      if (this.hold) { this.ws = null; setConn('Restarting the agent…'); return; }
       // Reconnecting would start a stopped project again: wait for its Start button.
       await loadProjects();
       if (this.ws !== ws || this.project !== project) return;
       if (state.projects.some((p) => p.name === project && !p.running)) {
         this.ws = null;
-        setConn('project stopped: press Start to talk to the agent');
+        setConn('This project is stopped.', true);
         return;
       }
       const delay = Math.min(15000, 500 * 2 ** this.retry++);
-      setConn(`disconnected, retrying in ${Math.round(delay / 1000)} s`);
+      setConn(`Disconnected, trying again in ${Math.round(delay / 1000)} s`);
       this.timer = setTimeout(() => { if (this.project === project) this.open(); }, delay);
     };
   },
@@ -475,13 +915,20 @@ const chat = {
       case 'llmbox_status': return this.onStatus(rec);
       case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
       case 'agent_start': setBusy(true); waiting.start(); return;
-      case 'agent_settled': setBusy(false); this.live = null; this.send({ type: 'get_session_stats' }); return;
+      case 'agent_settled':
+        setBusy(false); this.live = null; this.send({ type: 'get_session_stats' });
+        // A conversation is listed from its first message on, and moves up when it changes.
+        if (this.project) loadSessions(this.project);
+        return;
+      // Pi's whole queue each time it changes: what was sent while the agent works.
+      case 'queue_update': setQueue([...(rec.steering || []), ...(rec.followUp || [])]); return;
+      case 'session_info_changed': if (this.project) loadSessions(this.project); return;
       case 'message_start': return this.onMessageStart(rec.message);
-      case 'message_update': waiting.stop(); return this.onMessageUpdate(rec.assistantMessageEvent);
+      case 'message_update': waiting.answers(); return this.onMessageUpdate(rec.assistantMessageEvent);
       case 'message_end': return this.onMessageEnd(rec.message);
-      case 'tool_execution_start': waiting.stop(); return this.onToolStart(rec);
+      case 'tool_execution_start': waiting.answers(); return this.onToolStart(rec);
       case 'tool_execution_update': return this.onToolUpdate(rec);
-      case 'tool_execution_end': this.onToolEnd(rec); if (state.busy) waiting.start(); return;
+      case 'tool_execution_end': return this.onToolEnd(rec);
       case 'compaction_start': sysLine('Compacting the conversation…'); return;
       case 'compaction_end': return this.onCompactionEnd(rec);
       case 'auto_retry_start': sysLine('Model error, retrying…'); return;
@@ -509,15 +956,25 @@ const chat = {
     if (!mine) return;
     if (rec.id === usage.req) { usage.req = null; usage.messages = (rec.data || {}).messages || []; renderUsagePanel(); return; }
     const data = rec.data || {};
-    if (kind === 'get_messages') { this.renderHistory(data.messages || []); this.send({ type: 'get_session_stats' }); }
-    else if (kind === 'get_session_stats') showUsage(data);
+    if (kind === 'get_messages') {
+      // The conversation asked for in the sidebar, now that the agent says which one it has open.
+      const want = this.intent;
+      this.intent = null;
+      if (want && (want.file ? want.file !== state.sessionFile : (data.messages || []).length > 0)) {
+        if (!state.busy) { this.go(want); return; }
+        this.renderHistory(data.messages || []);
+        sysLine('The agent of this project is working in this conversation: another one opens once it has finished, or is stopped.');
+      } else this.renderHistory(data.messages || []);
+      this.send({ type: 'get_session_stats' });
+    } else if (kind === 'get_session_stats') showUsage(data);
     else if (kind === 'get_state') {
       if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; }
+      state.sessionFile = (data.sessionFile || '').split('/').pop();
       setBusy(!!data.isStreaming);
-      // A page opened in the middle of an answer: only a model that is loading is sure to be waited for.
+      // A page opened in the middle of an answer.
       if (data.isStreaming && !this.live) waiting.start(true);
       setThinking(data.thinkingLevel);
-      state.sessionFile = (data.sessionFile || '').split('/').pop();
+      renderProjects();
     } else if (kind === 'set_thinking_level') {
       this.send({ type: 'get_state' });
     } else if (kind === 'new_session' || kind === 'switch_session') {
@@ -543,7 +1000,11 @@ const chat = {
     messagesEl.replaceChildren();
     this.live = null;
     this.tools = {};
-    if (!messages.length) messagesEl.append(el('p', 'empty', 'New conversation. The agent works in this project\'s folder.'));
+    this.empty = !messages.length;
+    if (this.empty) {
+      messagesEl.append(emptyState('New conversation',
+        `The agent works in the folder of ${this.project}: it reads and writes the files there and runs commands. Say what you want done.`));
+    }
     for (const m of messages) {
       if (m.role === 'user') this.addUser(messageText(m.content));
       else if (m.role === 'assistant') this.addAssistant(m);
@@ -554,35 +1015,49 @@ const chat = {
   },
 
   addUser(text) {
-    const empty = messagesEl.querySelector('.empty');
-    if (empty) empty.remove();
-    messagesEl.append(el('div', 'msg user', text));
+    clearEmpty();
+    this.empty = false;
+    const box = el('div', 'user');
+    box.append(el('p', null, text));
+    messagesEl.append(box);
+  },
+  // The model's reasoning, folded: "Thinking…" while it is written.
+  thinkBlock(text, live) {
+    const d = stepBlock('thought', 'think', live ? 'Thinking…' : 'Thought');
+    d.querySelector('.body').append(el('pre', 'prose', text));
+    return d;
   },
   addAssistant(m) {
-    const box = el('div', 'msg assistant');
+    const box = el('div', 'agent');
     for (const block of m.content || []) {
       if (block.type === 'text' && block.text) { const t = el('div', 'text'); renderMarkdown(t, block.text); box.append(t); }
-      else if (block.type === 'thinking' && block.thinking) box.append(el('div', 'thinking', block.thinking));
+      else if (block.type === 'thinking' && block.thinking) box.append(this.thinkBlock(block.thinking, false));
       else if (block.type === 'toolCall') box.append(this.toolBlock(block.id, block.name, block.arguments));
     }
     if (m.stopReason === 'error' && m.errorMessage) box.append(el('div', 'sys bad', m.errorMessage));
     if (m.stopReason === 'aborted') box.append(el('div', 'sys', 'Stopped.'));
     if (m.stopReason === 'length') box.append(el('div', 'sys', 'Cut off: the answer reached the longest length this model may write.'));
+    // What the model read and wrote: under an answer; inside the line of a call when the model
+    // only called a tool, so that a run of calls stays a run of single lines.
     const u = usageLine(m);
-    if (u) box.append(el('div', 'usage-line', u));
+    const steps = box.querySelectorAll('details.tool');
+    if (u && steps.length && !box.querySelector('.text')) {
+      const body = steps[steps.length - 1].querySelector('.body');
+      for (const old of body.querySelectorAll('.usage-line')) old.remove();
+      body.append(el('div', 'usage-line', u));
+    } else if (u) box.append(el('div', 'usage-line', u));
     messagesEl.append(box);
     return box;
   },
 
   toolBlock(id, name, args) {
     if (id && this.tools[id]) return this.tools[id];
-    const d = el('details', 'tool');
-    const s = el('summary');
-    s.append(el('span', 'tool-name', name || 'tool'), document.createTextNode(' '), el('span', 'tool-args', shortArgs(args)), el('span', 'tool-state', '…'));
+    const d = stepBlock('tool', 'gear', '');
+    nameTool(d, name);
+    d.querySelector('.tool-args').textContent = shortArgs(args);
     const input = el('pre', 'tool-input');
     input.hidden = true;
-    d.append(s, input, el('pre', 'tool-output', ''));
-    d.dataset.name = name || '';
+    d.querySelector('.body').append(input, el('pre', 'tool-output', ''));
     if (args) { d.dataset.args = JSON.stringify(args); showToolInput(d, name || '', args); }
     if (id) this.tools[id] = d;
     return d;
@@ -590,18 +1065,25 @@ const chat = {
   finishTool(id, name, result, isError, args) {
     let d = id && this.tools[id];
     if (!d) { d = this.toolBlock(id, name, args); messagesEl.append(d); }
-    d.querySelector('.tool-output').textContent = resultText(result);
+    const text = resultText(result);
+    d.querySelector('.tool-output').textContent = text;
     d.classList.add(isError ? 'error' : 'done');
-    d.querySelector('.tool-state').textContent = isError ? ' failed' : ' ✓';
     let a = args;
     if (!a && d.dataset.args) { try { a = JSON.parse(d.dataset.args); } catch (_) { a = null; } }
     const tool = name || d.dataset.name;
+    nameTool(d, tool);
+    if (isError) d.querySelector('.tool-state').textContent = 'failed';
+    else toolOutcome(d.querySelector('.tool-state'), tool, a, text);
     if (!isError && a && (tool === 'write' || tool === 'edit') && typeof a.path === 'string' && /\.html?$/i.test(a.path)) {
       const rel = relativePath(a.path);
       if (!d.nextElementSibling || !d.nextElementSibling.classList.contains('open-preview')) {
-        const b = el('button', 'small open-preview', `Open ${rel} in preview`);
+        const b = el('button', 'btn small');
+        b.type = 'button';
+        b.append(icon('eye', true), `Open ${rel} in preview`);
         b.addEventListener('click', () => openPreview(rel));
-        d.after(b);
+        const line = el('div', 'open-preview');
+        line.append(b);
+        d.after(line);
       }
     }
   },
@@ -610,9 +1092,8 @@ const chat = {
     if (!m) return;
     if (m.role === 'user') { this.addUser(messageText(m.content)); scrollDown(true); return; }
     if (m.role === 'assistant') {
-      const empty = messagesEl.querySelector('.empty');
-      if (empty) empty.remove();
-      const box = el('div', 'msg assistant');
+      clearEmpty();
+      const box = el('div', 'agent');
       messagesEl.append(box);
       this.live = { el: box, blocks: {} };
       scrollDown();
@@ -627,7 +1108,7 @@ const chat = {
       if (!b) {
         b = { kind, text: '' };
         if (kind === 'text') b.el = el('div', 'text');
-        else if (kind === 'thinking') b.el = el('div', 'thinking');
+        else if (kind === 'thinking') b.el = this.thinkBlock('', true);
         else b.el = this.toolBlock(null, '', null);
         blocks[i] = b;
         this.live.el.append(b.el);
@@ -643,14 +1124,18 @@ const chat = {
       }
       case 'text_end': { const b = get('text'); b.text = ev.content ?? b.text; renderMarkdown(b.el, b.text); break; }
       case 'thinking_start': get('thinking'); break;
-      case 'thinking_delta': { const b = get('thinking'); b.text += ev.delta || ''; b.el.textContent = b.text; break; }
-      case 'thinking_end': { const b = get('thinking'); b.text = ev.content ?? b.text; b.el.textContent = b.text; break; }
+      case 'thinking_delta': { const b = get('thinking'); b.text += ev.delta || ''; b.el.querySelector('.prose').textContent = b.text; break; }
+      case 'thinking_end': {
+        const b = get('thinking'); b.text = ev.content ?? b.text;
+        b.el.querySelector('.prose').textContent = b.text;
+        b.el.querySelector('.tool-name').textContent = 'Thought';
+        break;
+      }
       case 'toolcall_start': {
         const b = get('tool');
-        b.el.dataset.name = ev.toolName || '';
-        b.el.querySelector('.tool-name').textContent = ev.toolName || 'tool';
+        nameTool(b.el, ev.toolName);
         if (ev.id) { b.id = ev.id; this.tools[ev.id] = b.el; }
-        b.el.querySelector('.tool-state').textContent = ' writing…';
+        b.el.querySelector('.tool-state').textContent = 'writing…';
         break;
       }
       case 'toolcall_delta': {
@@ -662,17 +1147,16 @@ const chat = {
           const name = b.el.dataset.name;
           b.el.querySelector('.tool-args').textContent = args ? shortArgs(args) : '';
           if (args) showToolInput(b.el, name, args);
-          b.el.querySelector('.tool-state').textContent = ` writing… ${fmtK(b.text.length)} characters`;
+          b.el.querySelector('.tool-state').textContent = b.text.length < 100 ? 'writing…' : `writing… ${fmtK(b.text.length)} characters`;
         });
         break;
       }
       case 'toolcall_end': {
         const b = get('tool'); const tc = ev.toolCall || {};
         if (b.raf) { cancelAnimationFrame(b.raf); b.raf = 0; }
-        b.el.dataset.name = tc.name || b.el.dataset.name;
-        b.el.querySelector('.tool-name').textContent = tc.name || 'tool';
+        nameTool(b.el, tc.name || b.el.dataset.name);
         b.el.querySelector('.tool-args').textContent = shortArgs(tc.arguments);
-        b.el.querySelector('.tool-state').textContent = '…';
+        b.el.querySelector('.tool-state').textContent = '';
         if (tc.arguments) { b.el.dataset.args = JSON.stringify(tc.arguments); showToolInput(b.el, tc.name || '', tc.arguments); }
         if (tc.id) this.tools[tc.id] = b.el;
         break;
@@ -704,7 +1188,7 @@ const chat = {
     let d = this.tools[rec.toolCallId];
     if (!d) { d = this.toolBlock(rec.toolCallId, rec.toolName, rec.args); messagesEl.append(d); }
     if (rec.args) d.dataset.args = JSON.stringify(rec.args);
-    d.querySelector('.tool-state').textContent = ' running';
+    d.querySelector('.tool-state').textContent = 'running…';
     scrollDown();
   },
   onToolUpdate(rec) {
@@ -714,7 +1198,7 @@ const chat = {
   onToolEnd(rec) {
     this.finishTool(rec.toolCallId, rec.toolName, rec.result, rec.isError, rec.args);
     scrollDown();
-    if (activeTab === 'files') loadFiles(state.filesPath);
+    if (activeTab === 'files' && panelShown()) loadFiles(state.filesPath);
   },
   onCompactionEnd(rec) {
     const r = rec.result;
@@ -728,8 +1212,9 @@ const chat = {
     this.send({ type: 'get_session_stats' });
   },
   summaryBlock(text) {
-    const d = el('details', 'tool summary');
-    d.append(el('summary', null, 'Summary of the earlier messages (what the model now sees of them)'), el('pre', null, text || ''));
+    const d = stepBlock('summary', 'note', 'Summary of the earlier messages');
+    d.querySelector('.tool-state').textContent = 'what the model now sees of them';
+    d.querySelector('.body').append(el('pre', null, text || ''));
     return d;
   },
 };
@@ -740,48 +1225,64 @@ function sysLine(text, bad) {
 }
 function setBusy(b) {
   state.busy = b;
-  $('busy').hidden = !b;
-  $('stop-btn').disabled = !b;
+  $('stop-btn').hidden = !b;
   if (!b) waiting.stop();
   if (usage.open) renderUsagePanel();
+  renderProjects();
 }
 
-// The line under the last message until the model's first word: a model that is loading, or one
-// that reads a long conversation without a graphics card, can be silent for minutes.
+// The line under the last message while the agent works. Until the model's first word it says
+// what is being waited for: a model that is loading, or one that reads a long conversation
+// without a graphics card, can be silent for minutes.
 const waiting = {
   node: null,
   timer: null,
-  start(onlyLoading = false) {
+  answering: false,  // the model has written something in this run
+  // sure: the page cannot tell that the model is still reading (it was opened during a run).
+  start(sure = false) {
     if (this.node) return;
     const label = el('span'), seconds = el('span');
     seconds.setAttribute('aria-hidden', 'true');
-    const node = el('div', 'sys waiting');
+    const mark = el('span', 'working');
+    mark.setAttribute('aria-hidden', 'true');
+    const node = el('div', 'status');
     node.setAttribute('role', 'status');
-    node.hidden = true;
-    node.append(el('span', 'spinner'), label, seconds);
+    node.append(mark, label, seconds);
     this.node = node;
+    this.answering = false;
     const began = Date.now();
-    let loading = false;
+    let loading = null;
+    const show = () => {
+      const text = this.answering ? 'Working…'
+        : loading ? `Loading the model ${loading}…`
+          : sure ? 'Working…' : 'The model is reading the conversation…';
+      if (label.textContent !== text) label.textContent = text;
+    };
+    this.show = show;
     const look = async () => {
       let m = null;
       try { m = (await api('/api/models')).find((x) => x.id === (state.boxModel || state.currentModel)); } catch (_) { /* asked again */ }
-      if (this.node !== node) return;
+      if (this.node !== node || this.answering) return;
       const was = loading;
-      loading = !!m && !m.loaded && m.status !== 'failed';
+      loading = m && !m.loaded && m.status !== 'failed' ? m.id : null;
       if (was && !loading) loadModels();
-      const text = loading ? `Loading the model ${m.id}…`
-        : 'The model is reading the conversation…';
-      if (label.textContent !== text) label.textContent = text;
-      node.hidden = onlyLoading && !loading;
-      this.place();
+      show();
     };
     let ticks = 0;
     this.timer = setInterval(() => {
       const s = Math.round((Date.now() - began) / 1000);
       seconds.textContent = s >= 3 ? `${s} s` : '';
-      if (++ticks % 2 === 0) look();
+      if (!this.answering && ++ticks % 2 === 0) look();
     }, 1000);
+    show();
     look();
+    this.place();
+  },
+  // The model writes or a command runs: nothing is waited for any more.
+  answers() {
+    if (!this.node || this.answering) return;
+    this.answering = true;
+    this.show();
   },
   stop() {
     clearInterval(this.timer);
@@ -795,7 +1296,40 @@ const waiting = {
     scrollDown();
   },
 };
-function setConn(text) { $('conn').textContent = text; }
+
+// What was sent while the agent works, above the composer until Pi hands it to the model (when
+// the agent has finished). Pi has no way to take one message back, so the lines only show.
+function setQueue(items) {
+  state.queue = items.map((q) => (typeof q === 'string' ? q : messageText(q && (q.content ?? q.text)))).filter(Boolean);
+  const list = $('queued');
+  list.replaceChildren(...state.queue.map((text) => {
+    const li = el('li', 'queued');
+    const lbl = el('span', 'lbl');
+    lbl.append(icon('clock', true), el('span', null, 'Waiting'));
+    const txt = el('span', 'txt', text);
+    txt.title = 'Sent when the agent has finished';
+    li.append(lbl, txt);
+    return li;
+  }));
+  list.hidden = !state.queue.length;
+}
+
+// Under the composer: the state of the link to the project's agent, when there is something to say.
+function setConn(text, stopped = false) {
+  $('conn').textContent = text;
+  $('conn-start').hidden = !stopped;
+}
+$('conn-start').addEventListener('click', async () => {
+  const name = state.current;
+  if (!name) return;
+  $('conn-start').disabled = true;
+  try {
+    await api(`/api/projects/${encodeURIComponent(name)}/start`, { method: 'POST' });
+    chat.wake(name);
+  } catch (e) { sysLine(e.message, true); }
+  $('conn-start').disabled = false;
+  loadProjects();
+});
 
 const plural = (n, word) => `${n || 0} ${word}${n === 1 ? '' : 's'}`;
 const fmtInt = (n) => Math.round(n || 0).toLocaleString('en-US').replace(/,/g, ' ');
@@ -820,7 +1354,7 @@ function usageLine(m) {
 }
 
 // ---------- Context usage ----------
-// The meter in the status line, and the panel it opens: what fills the model's context (the
+// The ring in the composer, and the panel it opens: what fills the model's context (the
 // text it reads again at each step), and where Pi will summarise the older messages.
 const usage = {
   stats: null,     // Pi's get_session_stats
@@ -892,11 +1426,13 @@ function showUsage(d) {
   const c = d && d.contextUsage;
   if (!c || !c.contextWindow) { box.hidden = true; closeUsagePanel(); return; }
   const pct = c.percent == null ? null : Math.min(100, Math.round(c.percent));
-  $('usage-bar').style.width = `${pct || 0}%`;
+  // The ring's circle is 47.1 long (radius 7.5).
+  $('usage-ring').setAttribute('stroke-dasharray', `${(0.471 * (pct || 0)).toFixed(1)} 47.1`);
   box.classList.toggle('high', pct != null && pct >= 80);
-  $('usage-text').textContent = pct == null
-    ? `context ? of ${fmtK(c.contextWindow)}`
-    : `context ${fmtK(c.tokens || 0)} of ${fmtK(c.contextWindow)} (${pct}%)`;
+  $('usage-text').textContent = pct == null ? '?' : `${pct}%`;
+  box.title = pct == null
+    ? `What fills the model's context (${fmtK(c.contextWindow)} tokens)`
+    : `What fills the model's context: ${fmtK(c.tokens || 0)} of ${fmtK(c.contextWindow)} tokens`;
   box.hidden = false;
   if (usage.open) usage.req = chat.send({ type: 'get_messages' });
 }
@@ -961,85 +1497,34 @@ function closeUsagePanel() {
   $('usage').setAttribute('aria-expanded', 'false');
 }
 $('usage').addEventListener('click', () => (usage.open ? closeUsagePanel() : openUsagePanel()));
-document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Escape') return;
-  if (usage.open) closeUsagePanel();
-  if (histPanel.open) closeHistory();
-});
 document.addEventListener('click', (ev) => {
   if (usage.open && !ev.target.closest('#usage-panel, #usage')) closeUsagePanel();
-  if (histPanel.open && !ev.target.closest('#history-panel, #history-btn')) closeHistory();
 });
 $('up-compact-btn').addEventListener('click', () => {
   $('up-compact-btn').disabled = true;
   chat.send({ type: 'compact' });
 });
-// ---------- Earlier conversations ----------
-// Pi keeps each conversation in a file; the server lists them, and Pi reopens the one chosen.
-const histPanel = { open: false };
 
-function shortDate(iso, secs) {
-  const d = iso ? new Date(iso) : new Date(secs * 1000);
-  if (Number.isNaN(d.getTime())) return '';
-  const today = new Date().toDateString() === d.toDateString();
-  return today
-    ? `today ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-    : d.toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-}
-
-async function loadHistory() {
-  const list = $('history-list');
-  list.replaceChildren(el('li', 'hist-note', 'Loading…'));
-  let items;
-  try { items = await api(`/api/projects/${encodeURIComponent(state.current)}/sessions`); }
-  catch (e) { list.replaceChildren(el('li', 'hist-note bad', `Could not list them: ${e.message}`)); return; }
-  list.replaceChildren();
-  if (!items.length) { list.append(el('li', 'hist-note', 'No conversation yet.')); return; }
-  for (const it of items) {
-    const li = el('li');
-    const b = el('button', 'hist-item');
-    b.type = 'button';
-    const current = it.file === state.sessionFile;
-    b.append(el('span', 'hist-title', it.name || it.first || '(no text)'),
-      el('span', 'hist-meta', `${shortDate(it.started, it.modified)} · ${plural(it.messages, 'message')}${current ? ' · open now' : ''}`));
-    if (current) b.classList.add('current');
-    b.disabled = current || state.busy;
-    if (state.busy && !current) b.title = 'Wait until the agent has finished';
-    b.addEventListener('click', () => {
-      closeHistory();
-      sysLine('Opening an earlier conversation…');
-      chat.send({ type: 'switch_session', session: it.file });
-    });
-    li.append(b);
-    list.append(li);
-  }
-}
-function openHistory() {
-  if (!state.current) return;
-  histPanel.open = true;
-  $('history-panel').hidden = false;
-  $('history-btn').setAttribute('aria-expanded', 'true');
-  loadHistory();
-}
-function closeHistory() {
-  histPanel.open = false;
-  $('history-panel').hidden = true;
-  $('history-btn').setAttribute('aria-expanded', 'false');
-}
-$('history-btn').addEventListener('click', () => (histPanel.open ? closeHistory() : openHistory()));
-$('history-new').addEventListener('click', () => {
-  closeHistory();
-  chat.send({ type: 'new_session' });
-});
-
+// ---------- Composer ----------
 function setComposer(on) {
   $('input').disabled = !on;
   $('send-btn').disabled = !on;
-  $('new-conv-btn').disabled = !on;
-  $('history-btn').disabled = !on;
   $('think-select').disabled = !on;
-  if (!on) closeHistory();
+  placeholder();
 }
+// What the empty box says: why nothing can be written, when it cannot.
+function placeholder() {
+  $('input').placeholder = !$('input').disabled ? 'Message the agent'
+    : !state.current ? 'Open a project to write to its agent'
+      : 'The agent of this project is not connected';
+}
+// The box grows with what is typed, up to the height its style allows.
+function fitInput() {
+  const t = $('input');
+  t.style.height = 'auto';
+  t.style.height = t.scrollHeight + 'px';
+}
+$('input').addEventListener('input', fitInput);
 
 $('composer').addEventListener('submit', (ev) => {
   ev.preventDefault();
@@ -1047,54 +1532,42 @@ $('composer').addEventListener('submit', (ev) => {
   if (!text.trim()) return;
   const cmd = { type: 'prompt', message: text };
   if (state.busy) cmd.streamingBehavior = 'followUp';
-  if (chat.send(cmd)) $('input').value = '';
+  if (chat.send(cmd)) { $('input').value = ''; fitInput(); }
 });
 $('input').addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); $('composer').requestSubmit(); }
 });
 $('stop-btn').addEventListener('click', () => chat.send({ type: 'abort' }));
-$('new-conv-btn').addEventListener('click', () => {
-  if (confirm('Start a new conversation? The current one stays in the agent\'s sessions.')) chat.send({ type: 'new_session' });
-});
 
-// ---------- Tabs ----------
+// ---------- Side panel: files, preview, terminal ----------
+// It opens when asked for (its button, a file to preview). On wide screens it is a column the
+// person can resize, and the page remembers that it was open; on narrower ones it opens over the
+// conversation, and fills a phone's screen.
 let activeTab = 'files';
 for (const t of document.querySelectorAll('.tab')) {
   t.addEventListener('click', () => showTab(t.dataset.tab));
 }
 function showTab(name) {
   activeTab = name;
-  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.tab === name);
-  for (const b of document.querySelectorAll('.tab-body')) b.classList.toggle('active', b.id === 'tab-' + name);
+  for (const t of document.querySelectorAll('.tab')) t.setAttribute('aria-selected', String(t.dataset.tab === name));
+  for (const b of document.querySelectorAll('.tab-body')) b.hidden = b.id !== 'tab-' + name;
   if (name === 'terminal' && state.current) { term.connect(state.current); setTimeout(() => term.fit(), 50); }
   if (name === 'files' && state.current) loadFiles(state.filesPath);
 }
-$('menu-btn').addEventListener('click', () => document.body.classList.toggle('menu-open'));
 
-// ---------- Side panel: hide, show, resize ----------
-// On wide screens the panel is a column the person can hide or resize (kept in this browser);
-// on narrow ones it opens over the conversation.
-const wideScreen = window.matchMedia('(min-width: 1001px)');
-const prefs = {
-  get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
-  set(k, v) {
-    try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, String(v)); } catch (_) { /* not kept */ }
-  },
-};
-const layoutEl = document.querySelector('.layout');
+const wideScreen = window.matchMedia('(min-width: 1181px)');
+const layoutEl = document.querySelector('.app');
+const panelShown = () => document.body.dataset.panel === 'open';
 function showPanel(show) {
-  if (wideScreen.matches) {
-    document.body.classList.toggle('panel-hidden', !show);
-    prefs.set('llmbox-panel-hidden', show ? null : '1');
-  } else {
-    document.body.classList.toggle('panel-open', show);
-  }
+  const inside = $('panel').contains(document.activeElement);
+  document.body.dataset.panel = show ? 'open' : 'closed';
+  $('panel-btn').setAttribute('aria-expanded', String(show));
+  if (wideScreen.matches) prefs.set('llmbox-panel', show ? 'open' : null);
+  if (show) showTab(activeTab);
+  else if (inside) $('panel-btn').focus();
 }
-const panelShown = () => (wideScreen.matches
-  ? !document.body.classList.contains('panel-hidden')
-  : document.body.classList.contains('panel-open'));
 $('panel-btn').addEventListener('click', () => showPanel(!panelShown()));
-if (prefs.get('llmbox-panel-hidden')) document.body.classList.add('panel-hidden');
+$('panel-close').addEventListener('click', () => showPanel(false));
 
 // The width is a share of the page, so it follows when the window changes size.
 function setPanelShare(pct) {
@@ -1104,8 +1577,8 @@ function setPanelShare(pct) {
 function clampPanelShare(px) {
   const total = layoutEl.clientWidth;
   const sidebar = $('sidebar').offsetWidth;
-  const max = Math.min(0.7 * total, total - sidebar - 320);  // the chat keeps 320 px
-  return (100 * Math.max(260, Math.min(max, px))) / total;
+  const max = Math.min(0.7 * total, total - sidebar - 360);  // the conversation keeps 360 px
+  return (100 * Math.max(320, Math.min(max, px))) / total;
 }
 const savedShare = Number(prefs.get('llmbox-panel-width'));
 if (savedShare > 0 && savedShare < 90) setPanelShare(savedShare);
@@ -1148,26 +1621,30 @@ function viewUrl(path) {
 async function loadFiles(path) {
   if (!state.current) return;
   const project = state.current;
+  const list = $('file-list');
   let data;
   try { data = await api(`/api/projects/${encodeURIComponent(project)}/files?path=${encodeURIComponent(path)}`); }
-  catch (e) { $('file-list').replaceChildren(el('li', null, 'Cannot list: ' + e.message)); return; }
+  catch (e) { list.replaceChildren(el('li', 'note', 'Cannot list: ' + e.message)); return; }
   if (project !== state.current) return;
   state.filesPath = data.path ?? path;
   $('files-path').textContent = '/' + state.filesPath;
-  const list = $('file-list');
+  $('files-up').disabled = !state.filesPath;
   list.replaceChildren();
   const entries = (data.entries || []).slice().sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name));
-  if (!entries.length) list.append(el('li', 'fsize', 'Empty folder'));
+  if (!entries.length) list.append(el('li', 'note', 'Empty folder'));
   for (const e of entries) {
-    const li = el('li', e.dir ? 'dir' : 'file');
-    li.append(el('span', 'fname', e.dir ? e.name + '/' : e.name));
-    if (!e.dir) li.append(el('span', 'fsize', humanSize(e.size)));
-    li.addEventListener('click', () => {
+    const b = el('button');
+    b.type = 'button';
+    b.append(icon(e.dir ? 'folder' : 'file', true), el('span', 'n', e.name));
+    if (!e.dir) b.append(el('span', 'm', humanSize(e.size)));
+    b.addEventListener('click', () => {
       const p = joinPath(state.filesPath, e.name);
-      if (e.dir) { $('file-view').hidden = true; loadFiles(p); }
+      if (e.dir) { closeFile(); loadFiles(p); }
       else if (/\.html?$/i.test(e.name)) openPreview(p);
       else showFile(p, e.size);
     });
+    const li = el('li');
+    li.append(b);
     list.append(li);
   }
 }
@@ -1177,10 +1654,13 @@ function humanSize(n) {
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
   return (n / 1048576).toFixed(1) + ' MB';
 }
+// A file's text, under the list.
 async function showFile(path, size) {
-  const view = $('file-view');
-  view.hidden = false;
-  if (size > 2 * 1048576) { view.textContent = `${path}: ${humanSize(size)}, too large to show here.`; return; }
+  const view = $('file-text');
+  $('file-name').textContent = path;
+  $('file-view').hidden = false;
+  view.textContent = '';
+  if (size > 2 * 1048576) { view.textContent = `${humanSize(size)}: too large to show here.`; return; }
   const url = viewUrl(path);
   if (!url) { view.textContent = 'No view address for this project.'; return; }
   try {
@@ -1188,13 +1668,18 @@ async function showFile(path, size) {
     if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
     const buf = new Uint8Array(await res.arrayBuffer());
     const sample = buf.subarray(0, 4096);
-    if (sample.includes(0)) { view.textContent = `${path}: binary file (${humanSize(buf.length)}).`; return; }
+    if (sample.includes(0)) { view.textContent = `Binary file (${humanSize(buf.length)}).`; return; }
     view.textContent = new TextDecoder().decode(buf);
   } catch (e) { view.textContent = 'Cannot read: ' + e.message; }
 }
+function closeFile() {
+  $('file-view').hidden = true;
+  $('file-text').textContent = '';
+}
+$('file-close').addEventListener('click', closeFile);
 $('files-up').addEventListener('click', () => {
   const p = state.filesPath.split('/').slice(0, -1).join('/');
-  $('file-view').hidden = true;
+  closeFile();
   loadFiles(p);
 });
 $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
@@ -1235,6 +1720,7 @@ const term = {
   ensure() {
     if (this.xt) return;
     this.xt = new Terminal({
+      theme: this.colours(),
       cursorBlink: true,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace',
       fontSize: 13,
@@ -1252,12 +1738,18 @@ const term = {
     this.xt.onResize(({ cols, rows }) => this.sendResize(cols, rows));
     new ResizeObserver(() => this.fit()).observe($('terminal'));
   },
+  // Dark in both looks, in the colours of the page.
+  colours() {
+    const css = getComputedStyle(document.documentElement);
+    return { background: css.getPropertyValue('--term-bg').trim(), foreground: css.getPropertyValue('--term-text').trim() };
+  },
+  recolour() { if (this.xt) this.xt.options.theme = this.colours(); },
   sendBytes(b) { if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(b); },
   sendResize(cols, rows) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
   },
   fit() {
-    if (!this.xt || activeTab !== 'terminal') return;
+    if (!this.xt || activeTab !== 'terminal' || !panelShown()) return;
     const box = $('terminal');
     if (!box.offsetWidth || !box.offsetHeight) return;
     try { this.fitAddon.fit(); } catch (_) { /* hidden */ }
@@ -1282,7 +1774,7 @@ const term = {
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
-      this.xt.write('\r\n\x1b[2m[terminal closed — click the Terminal tab to reconnect]\x1b[0m\r\n');
+      this.xt.write('\r\n\x1b[2m[terminal closed: press the Terminal tab to open it again]\x1b[0m\r\n');
     };
   },
   disconnect() {
@@ -1298,8 +1790,13 @@ window.addEventListener('resize', () => term.fit());
 
 // ---------- Start ----------
 (async function start() {
+  theme.show();
+  setComposer(false);
   await Promise.all([loadProjects(), loadModels()]);
-  const wanted = decodeURIComponent(location.hash.slice(1));
-  if (wanted && state.projects.some((p) => p.name === wanted)) selectProject(wanted);
+  let wanted = '';
+  try { wanted = decodeURIComponent(location.hash.slice(1)); } catch (_) { /* not a project's name */ }
+  if (wanted && projectOf(wanted)) selectProject(wanted);
   setInterval(loadProjects, 15000);
+  // From now on the drawer slides; before, it would slide away while the page loads.
+  document.body.classList.add('ready');
 })();

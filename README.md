@@ -157,17 +157,18 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   `Ctrl-b d`; the agent keeps working, `llm-box agent` brings you back.
 - Agent in a light web page, optional, Debian 13 (NOT TESTED on a real machine yet):
   `llm-box web` (or `sudo ./web.sh`) adds llm-box-web: pick or create a project, chat
-  with Pi (answers shown as Markdown; open a tool call's arrow to watch the file it writes or
+  with Pi (answers shown as Markdown; open a tool call's line to watch the file it writes or
   the lines it changes, as the model types them), see the project's files, open the HTML pages the agent writes in a preview
-  frame, and use a terminal, all in one page. Under the selected project, "Rename" moves its
+  frame, and use a terminal, all in one page (light or dark, as your system or as you choose). The gear next
+  to a project opens its options: "Rename" moves its
   files and conversations to a new name (not while the agent works) and "Delete" removes
   the project for good, files and conversations included, once its name is typed. Each project runs in its own Podman
-  container (rootless, user `llmbox`), with Internet or without (a switch per project);
+  container (rootless, user `llmbox`), with Internet or without (a switch in the project's options);
   even with Internet, a firewall table keeps the containers off your local network. (only
   them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched). The
   model menu chooses one model for every project (the box holds one at a time); it waits
   until no agent is working, then loads it and switches every project to it. The
-  "Thinking" button next to the model turns the model's reasoning on or off for the
+  "Thinking" menu next to the model turns the model's reasoning on or off for the
   conversation (off by default: faster answers; it works over `reasoning = off` in
   `models.ini`, and does nothing on models whose chat template has no thinking switch). Page: from
   any computer or phone on your local network, open <http://ADDRESS_OF_THE_BOX> (`llm-box web`

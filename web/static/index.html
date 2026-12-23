@@ -8,97 +8,224 @@
 <link rel="stylesheet" href="/static/xterm.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
-<header class="topbar">
-  <button id="menu-btn" class="icon-btn" aria-label="Projects" title="Projects">&#9776;</button>
-  <span class="brand">llm-box</span>
-  <span id="current-project" class="current-project">No project</span>
-  <span class="spacer"></span>
-  <select id="model-select" title="The model of the box, for every project (it holds one at a time)" aria-label="Model"></select>
-  <select id="think-select" class="think-select" disabled aria-label="Thinking" title="Thinking: the model reasons before answering, up to about 2k / 8k / 16k tokens (slower, often better on hard tasks)">
-    <option value="off">Thinking off</option>
-    <option value="low">Thinking low</option>
-    <option value="medium">Thinking medium</option>
-    <option value="high">Thinking high</option>
-  </select>
-  <button id="panel-btn" class="icon-btn" aria-label="Show or hide files, preview, terminal" title="Show or hide files, preview, terminal">&#9707;</button>
-</header>
+<body data-panel="closed">
 
-<div class="layout">
-  <aside id="sidebar" class="sidebar">
-    <h2>Projects</h2>
-    <ul id="project-list" class="project-list"></ul>
-    <form id="new-project" class="new-project">
-      <input id="new-name" placeholder="new-project" pattern="[a-z0-9][a-z0-9\-]{0,39}" title="lowercase letters, digits and -, up to 40" required>
-      <label class="check"><input id="new-internet" type="checkbox"> Internet</label>
-      <button type="submit">Create</button>
-      <p id="new-error" class="error" hidden></p>
-    </form>
+<!-- Icons: drawn once here, used by reference (app.js: icon()). -->
+<svg class="sprite" aria-hidden="true">
+  <defs>
+    <symbol id="i-logo" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5" fill="currentColor" stroke="none"/><path d="M8.5 9.5l3 2.5-3 2.5M13 15h3" stroke="var(--side)" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.2"/><circle cx="12" cy="12" r="2.2"/><path stroke-width="3" stroke-linecap="butt" d="M12 2.6v3.2M12 18.2v3.2M2.6 12h3.2M18.2 12h3.2M5.35 5.35l2.27 2.27M16.38 16.38l2.27 2.27M5.35 18.65l2.27-2.27M16.38 7.62l2.27-2.27"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3L7 7M17 17l1.7 1.7M5.3 18.7L7 17M17 7l1.7-1.7"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 12 12"><rect width="12" height="12" rx="2.5"/></symbol>
+    <symbol id="i-think" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.2 1 2V16h5.2v-.2c0-.8.4-1.5 1-2A6 6 0 0 0 12 3z"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9.5 3v3M14.5 3v3M9.5 18v3M14.5 18v3M3 9.5h3M3 14.5h3M18 9.5h3M18 14.5h3"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+    <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v3.5H16"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.2"/></symbol>
+  </defs>
+</svg>
+
+<div class="app">
+  <!-- Projects, and under each its conversations. A drawer on a phone. -->
+  <aside class="sidebar" id="sidebar" aria-label="Projects and conversations">
+    <div class="side-head">
+      <div class="brand">
+        <svg class="mark" aria-hidden="true"><use href="#i-logo"/></svg>
+        <span>llm-box</span>
+        <button type="button" class="ghost close-drawer" id="drawer-close" aria-label="Close the menu"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+      <!-- A Chat | Code switch belongs here once the server has a chat mode. -->
+      <button type="button" class="new-btn" id="new-project"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg>New project</button>
+    </div>
+    <nav class="side-scroll" aria-label="Projects">
+      <div class="side-label">Projects</div>
+      <ul class="tree" id="project-list"></ul>
+      <p class="side-note" id="no-projects" hidden>No project yet.</p>
+    </nav>
+    <div class="side-foot">
+      <span class="pip" id="box-pip" aria-hidden="true"></span><span id="box-state">Connecting to the box…</span>
+    </div>
   </aside>
+  <button type="button" class="drawer-scrim" id="drawer-scrim" aria-label="Close the menu" tabindex="-1"></button>
 
-  <main class="chat">
-    <div id="messages" class="messages">
-      <p class="empty">Choose or create a project on the left.</p>
+  <!-- The conversation -->
+  <main class="main">
+    <header class="topbar">
+      <button type="button" class="ghost menu" id="menu-btn" aria-label="Projects and conversations" aria-expanded="false" aria-controls="sidebar"><svg class="i" aria-hidden="true"><use href="#i-menu"/></svg></button>
+      <div class="title">
+        <span class="p" id="current-project"></span><span class="sep" id="title-sep" aria-hidden="true" hidden>/</span><span class="c" id="current-conv"></span>
+      </div>
+      <button type="button" class="net-chip" id="net-chip" hidden title="This project can reach the Internet. Change it in the project options."><svg class="i s" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Internet on</span><span class="sr">, open the project options</span></button>
+      <button type="button" class="ghost" id="theme-btn" aria-label="Switch between light and dark" title="Light / dark"><svg class="i" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
+      <button type="button" class="ghost" id="panel-btn" hidden aria-label="Show or hide files, preview, terminal" title="Files, preview, terminal" aria-expanded="false" aria-controls="panel"><svg class="i" aria-hidden="true"><use href="#i-panel"/></svg></button>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <div class="col thread" id="messages"></div>
     </div>
-    <div class="status-line">
-      <button id="history-btn" type="button" class="link-btn" disabled aria-expanded="false" aria-controls="history-panel">Conversations</button>
-      <div id="history-panel" class="history-panel" hidden role="dialog" aria-label="Conversations">
-        <div class="up-head"><strong>Conversations of this project</strong></div>
-        <ul id="history-list" class="history-list"></ul>
-        <div class="up-actions"><button id="history-new" type="button" class="small">New conversation</button></div>
-      </div>
-      <span id="busy" class="busy" hidden><span class="spinner"></span> working…</span>
-      <button id="usage" type="button" class="usage" hidden aria-expanded="false" aria-controls="usage-panel" title="What fills the model's context"><span class="meter"><span id="usage-bar"></span></span><span id="usage-text"></span></button>
-      <span id="conn" class="conn"></span>
-      <div id="usage-panel" class="usage-panel" hidden role="dialog" aria-label="Context">
-        <div class="up-head"><strong id="up-used"></strong><span id="up-total"></span></div>
-        <div id="up-bar" class="up-bar"></div>
-        <p id="up-compact" class="up-note"></p>
-        <table class="up-rows"><tbody id="up-rows"></tbody></table>
-        <p id="up-session" class="up-note"></p>
-        <div class="up-actions"><button id="up-compact-btn" type="button" class="small">Summarise now</button></div>
+
+    <!-- The composer: one rounded box, with the model and Thinking inside it -->
+    <div class="dock">
+      <div class="col">
+        <ul class="queued-list" id="queued" aria-label="Messages waiting for the agent" hidden></ul>
+        <p id="model-note" class="strip" role="status" hidden></p>
+        <form class="composer" id="composer">
+          <label class="sr" for="input">Message</label>
+          <textarea id="input" rows="2" placeholder="Open a project to write to its agent" disabled></textarea>
+          <div class="tools">
+            <label class="chip" title="The model of the box, for every project (it holds one at a time)">
+              <svg class="i s" aria-hidden="true"><use href="#i-chip"/></svg><span class="sr">Model</span>
+              <select id="model-select" aria-label="Model"></select>
+              <svg class="i s dd" aria-hidden="true"><use href="#i-down"/></svg>
+            </label>
+            <label class="chip" id="think-chip" title="Thinking: the model reasons before answering, up to about 2k / 8k / 16k tokens (slower, often better on hard tasks)">
+              <svg class="i s" aria-hidden="true"><use href="#i-think"/></svg><span class="chip-lbl">Thinking</span>
+              <select id="think-select" aria-label="Thinking" disabled>
+                <option value="off">off</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+              <svg class="i s dd" aria-hidden="true"><use href="#i-down"/></svg>
+            </label>
+            <span class="grow"></span>
+            <button type="button" class="usage" id="usage" hidden aria-expanded="false" aria-controls="usage-panel" title="What fills the model's context">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="7.5" fill="none" stroke-width="3"/><circle class="ring" id="usage-ring" cx="10" cy="10" r="7.5" fill="none" stroke-width="3" stroke-dasharray="0 47.1"/></svg>
+              <span id="usage-text"></span><span class="sr">of the context used</span>
+            </button>
+            <button type="button" class="round stop" id="stop-btn" hidden aria-label="Stop the agent" title="Stop"><svg aria-hidden="true"><use href="#i-stop"/></svg></button>
+            <button type="submit" class="round send" id="send-btn" disabled aria-label="Send" title="Send (Enter)"><svg class="i" aria-hidden="true"><use href="#i-up"/></svg></button>
+          </div>
+          <div class="pop" id="usage-panel" role="dialog" aria-label="Context" hidden>
+            <div class="up-head"><strong id="up-used"></strong><span id="up-total"></span></div>
+            <div id="up-bar" class="up-bar"></div>
+            <p id="up-compact" class="up-note"></p>
+            <table class="up-rows"><tbody id="up-rows"></tbody></table>
+            <p id="up-session" class="up-note"></p>
+            <div class="up-actions"><button id="up-compact-btn" type="button" class="btn small">Summarise now</button></div>
+          </div>
+        </form>
+        <p class="under">
+          <span id="conn" class="conn" role="status"></span>
+          <button type="button" class="btn small" id="conn-start" hidden>Start the project</button>
+          <span id="under-hint" class="hint-line">Enter to send, Shift+Enter for a new line. While the agent works, a message waits its turn.</span>
+        </p>
       </div>
     </div>
-    <p id="model-note" class="model-note" role="status" hidden></p>
-    <form id="composer" class="composer">
-      <textarea id="input" rows="2" placeholder="Message the agent (Enter to send, Shift+Enter for a new line)" disabled></textarea>
-      <div class="composer-buttons">
-        <button id="send-btn" type="submit" disabled>Send</button>
-        <button id="stop-btn" type="button" class="danger" disabled>Stop</button>
-        <button id="new-conv-btn" type="button" disabled title="Start a new conversation">New</button>
-      </div>
-    </form>
   </main>
 
-  <section id="panel" class="panel">
-    <div id="panel-resize" class="panel-resize" role="separator" aria-orientation="vertical" aria-label="Resize the panel" title="Drag to resize, double-click for the default width"></div>
-    <nav class="tabs">
-      <button data-tab="files" class="tab active">Files</button>
-      <button data-tab="preview" class="tab">Preview</button>
-      <button data-tab="terminal" class="tab">Terminal</button>
-    </nav>
-    <div id="tab-files" class="tab-body active">
-      <div class="files-bar">
-        <button id="files-up" class="small">Up</button>
-        <span id="files-path" class="files-path">/</span>
-        <button id="files-refresh" class="small">Refresh</button>
+  <!-- Files, preview, terminal: opens when needed; a full-screen sheet on a phone -->
+  <section class="panel" id="panel" aria-label="Files, preview, terminal">
+    <div id="panel-resize" class="grip" role="separator" aria-orientation="vertical" aria-label="Resize the panel" title="Drag to resize, double-click for the default width"></div>
+    <div class="panel-head" role="tablist">
+      <button type="button" class="tab" role="tab" data-tab="files" aria-selected="true" aria-controls="tab-files"><svg class="i s" aria-hidden="true"><use href="#i-folder"/></svg>Files</button>
+      <button type="button" class="tab" role="tab" data-tab="preview" aria-selected="false" aria-controls="tab-preview"><svg class="i s" aria-hidden="true"><use href="#i-eye"/></svg>Preview</button>
+      <button type="button" class="tab" role="tab" data-tab="terminal" aria-selected="false" aria-controls="tab-terminal"><svg class="i s" aria-hidden="true"><use href="#i-term"/></svg>Terminal</button>
+      <span class="grow"></span>
+      <button type="button" class="ghost" id="panel-close" aria-label="Close the panel"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+
+    <div id="tab-files" class="tab-body" role="tabpanel">
+      <div class="bar">
+        <button type="button" id="files-up" class="btn small">Up</button>
+        <span id="files-path" class="path">/</span>
+        <button type="button" id="files-refresh" class="ghost" aria-label="Refresh" title="Refresh"><svg class="i s" aria-hidden="true"><use href="#i-refresh"/></svg></button>
       </div>
-      <ul id="file-list" class="file-list"></ul>
-      <pre id="file-view" class="file-view" hidden></pre>
+      <ul id="file-list" class="files"></ul>
+      <div id="file-view" class="file-view" hidden>
+        <div class="bar">
+          <span id="file-name" class="path"></span>
+          <button type="button" id="file-close" class="ghost" aria-label="Close the file" title="Close the file"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
+        </div>
+        <pre id="file-text" tabindex="0"></pre>
+      </div>
     </div>
-    <div id="tab-preview" class="tab-body">
-      <form id="preview-bar" class="preview-bar">
-        <input id="preview-path" placeholder="index.html" aria-label="Path in the project">
-        <button type="submit" class="small">Open</button>
-        <button id="preview-reload" type="button" class="small">Reload</button>
+
+    <div id="tab-preview" class="tab-body" role="tabpanel" hidden>
+      <form id="preview-bar" class="bar">
+        <input id="preview-path" class="field" placeholder="index.html" aria-label="Path in the project" spellcheck="false">
+        <button type="submit" class="btn small">Open</button>
+        <button id="preview-reload" type="button" class="ghost" aria-label="Reload" title="Reload"><svg class="i s" aria-hidden="true"><use href="#i-refresh"/></svg></button>
       </form>
-      <p id="preview-empty" class="preview-empty">Nothing to show yet: type a file of the project (index.html) and press Open, or press an “Open … in preview” button in the conversation.</p>
-      <iframe id="preview-frame" class="preview-frame" sandbox="allow-scripts allow-forms allow-modals allow-popups" title="Preview" hidden></iframe>
+      <p id="preview-empty" class="panel-note">Nothing to show yet: type a file of the project (index.html) and press Open, or press an “Open … in preview” button in the conversation.</p>
+      <iframe id="preview-frame" class="pv" sandbox="allow-scripts allow-forms allow-modals allow-popups" title="Preview" hidden></iframe>
     </div>
-    <div id="tab-terminal" class="tab-body">
-      <div id="terminal" class="terminal"></div>
+
+    <div id="tab-terminal" class="tab-body" role="tabpanel" hidden>
+      <div class="term"><div id="terminal"></div></div>
     </div>
   </section>
+</div>
+
+<!-- Project options, and the same dialog to create a project -->
+<div class="scrim" id="options" hidden>
+  <form class="dialog" id="opt-form" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="opt-title" novalidate>
+    <div class="dlg-head">
+      <h2 id="opt-title"></h2>
+      <button type="button" class="ghost" id="opt-close" aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="dlg-body">
+      <section class="set">
+        <h3><label for="opt-name">Name</label></h3>
+        <div class="row">
+          <input id="opt-name" class="field grow" placeholder="new-project" maxlength="40" autocapitalize="none" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn only-existing" id="opt-rename">Rename</button>
+        </div>
+        <p class="hint">Lowercase letters, digits and -, up to 40.</p>
+      </section>
+
+      <section class="set only-existing">
+        <div class="line">
+          <div class="txt"><h3>Container</h3><p class="hint" id="opt-run-state"></p></div>
+          <button type="button" class="btn" id="opt-run"></button>
+        </div>
+      </section>
+
+      <section class="set">
+        <div class="line">
+          <div class="txt">
+            <h3 id="opt-net-label">Internet</h3>
+            <p class="hint" id="opt-net-hint"></p>
+          </div>
+          <button type="button" class="switch" id="opt-net" role="switch" aria-checked="false" aria-labelledby="opt-net-label" aria-describedby="opt-net-hint"><span class="track" aria-hidden="true"></span></button>
+        </div>
+      </section>
+
+      <section class="set danger only-existing">
+        <div class="line">
+          <div class="txt"><h3>Delete the project</h3><p class="hint">Its files, its conversations and its container, for good.</p></div>
+          <button type="button" class="btn danger" id="opt-delete" aria-expanded="false" aria-controls="opt-delete-confirm">Delete…</button>
+        </div>
+        <div id="opt-delete-confirm" hidden>
+          <p class="hint"><label for="opt-delete-name">This cannot be undone. Type the name of the project to confirm:</label></p>
+          <div class="row">
+            <input id="opt-delete-name" class="field grow" autocapitalize="none" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn danger" id="opt-delete-go" disabled>Delete for good</button>
+          </div>
+        </div>
+      </section>
+    </div>
+    <div class="dlg-foot">
+      <p id="opt-error" class="error" role="alert" hidden></p>
+      <button type="button" class="btn" id="opt-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="opt-save">Save</button>
+    </div>
+  </form>
 </div>
 
 <script src="/static/xterm.js"></script>

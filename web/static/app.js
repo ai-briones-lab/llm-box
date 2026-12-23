@@ -47,6 +47,7 @@ const state = {
   sessions: {},      // project name -> its conversations, the most recent first
   unfolded: new Set(), // projects whose conversations show in the sidebar
   queue: [],         // messages sent while the agent works, until Pi hands them over
+  queueFocus: null,  // where the keyboard was in that list, while it is rebuilt
   working: [],       // projects whose agent works, as the server last said (asked every 15 s)
 };
 
@@ -337,7 +338,7 @@ async function selectProject(name) {
   state.filesPath = '';
   state.sessionFile = null;
   state.unfolded.add(name);
-  setQueue([]);
+  setQueue([], []);
   $('panel-btn').hidden = false;
   renderProjects();
   try { location.hash = encodeURIComponent(name); } catch (_) { /* ignore */ }
@@ -1130,6 +1131,7 @@ const chat = {
   retry: 0,
   timer: null,
   pending: {},        // request id -> command type
+  taking: {},         // id of a take_queued -> the waiting message it was sent for
   live: null,         // { el, blocks: {index: {kind, el, text, args}} } for the streaming assistant message
   tools: {},          // toolCallId -> details element
   hold: false,        // the internet switch is restarting the agent
@@ -1151,7 +1153,7 @@ const chat = {
     if (this.ws) { this.ws.onclose = null; this.ws.close(); this.ws = null; }
     this.project = null;
     setBusy(false);
-    setQueue([]);
+    setQueue([], []);
     showUsage(null);
     setComposer(false);
   },
@@ -1168,6 +1170,7 @@ const chat = {
     this.ws = ws;
     ws.onopen = () => {
       this.retry = 0;
+      this.taking = {};
       setConn('');
       setComposer(true);
       this.send({ type: 'get_state' });
@@ -1218,6 +1221,8 @@ const chat = {
     switch (rec.type) {
       case 'response': return this.onResponse(rec);
       case 'llmbox_status': return this.onStatus(rec);
+      case 'llmbox_taken': return this.onTaken(rec);
+      case 'llmbox_requeue_failed': sysLine(`A waiting message could not be put back (${rec.error}): ${rec.text}`, true); return;
       case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
       case 'agent_start': setBusy(true); waiting.start(); return;
       case 'agent_settled':
@@ -1226,7 +1231,7 @@ const chat = {
         if (this.project) loadSessions(this.project);
         return;
       // Pi's whole queue each time it changes: what was sent while the agent works.
-      case 'queue_update': setQueue([...(rec.steering || []), ...(rec.followUp || [])]); return;
+      case 'queue_update': setQueue(rec.steering, rec.followUp); return;
       case 'session_info_changed': if (this.project) loadSessions(this.project); return;
       case 'message_start': return this.onMessageStart(rec.message);
       case 'message_update': waiting.answers(); return this.onMessageUpdate(rec.assistantMessageEvent);
@@ -1241,6 +1246,30 @@ const chat = {
     }
   },
 
+  // One waiting message is taken out of the queue (to edit it, or to cancel it) by the server:
+  // Pi can only clear its whole queue, so the server clears it and queues the others again, in
+  // their order, from what Pi says was really still waiting (see take_queued in agent.rs).
+  // `take` is {kind, pos, text, edit}; without it, all are cancelled and come back here.
+  takeQueued(take) {
+    if (!take) { this.send({ type: 'clear_queue' }); return; }
+    const id = this.send({ type: 'take_queued', kind: take.kind, pos: take.pos, text: take.text });
+    if (id) this.taking[id] = take;
+  },
+  // How it went, said to every page; the one that asked acts on it.
+  onTaken(rec) {
+    if (state.queueFocus) state.queueFocus.need = Math.min(state.queueFocus.row + 1, rec.left || 0);
+    const take = this.taking[rec.id];
+    delete this.taking[rec.id];
+    delete this.pending[rec.id];
+    if (take) {
+      if (rec.error) sysLine(`The waiting message was not taken out: ${rec.error}`, true);
+      // The agent took it between this page's list and the click: it is in the conversation.
+      else if (!rec.taken) sysLine('That message was no longer waiting: the agent already has it.');
+      else if (take.edit) toComposer([take.text]);
+    }
+    placeQueueFocus();
+  },
+
   onResponse(rec) {
     const mine = rec.id && rec.id in this.pending;
     const kind = rec.command || this.pending[rec.id];
@@ -1250,14 +1279,9 @@ const chat = {
       return;
     }
     if (kind === 'clear_queue') {
-      const back = [...(rec.data?.steering || []), ...(rec.data?.followUp || [])].filter((t) => typeof t === 'string' && t);
-      setQueue([]);
-      // Only the page that cancelled gets the text back to edit.
-      if (mine && back.length) {
-        const t = $('input');
-        t.value = [...back, t.value].filter(Boolean).join('\n');
-        fitInput(); t.focus();
-      }
+      // Pi says the same to every page with an empty queue_update. Only the page that cancelled
+      // all gets the texts back to edit (a clearing by the server, for one message, is nobody's).
+      if (mine) toComposer([...queueTexts(rec.data?.steering), ...queueTexts(rec.data?.followUp)].map((q) => q.text));
       return;
     }
     // Another page changed the conversation: Pi is shared, follow it.
@@ -1627,30 +1651,95 @@ const waiting = {
 };
 
 // What was sent while the agent works, above the composer until Pi hands it to the model (when
-// the agent has finished). Pi takes them back all at once, not one by one: Cancel does that, and puts
-// their text back in the composer.
-function setQueue(items) {
-  state.queue = items.map((q) => (typeof q === 'string' ? q : messageText(q && (q.content ?? q.text)))).filter(Boolean);
+// the agent has finished). Each can be edited (it returns to the composer) or cancelled; the
+// others keep waiting in their order. Pi's queue is two lists, by kind: the messages that go in
+// at the agent's next step (steer) come before those that wait for its end (followUp).
+function queueTexts(items, kind) {
+  return (Array.isArray(items) ? items : [])
+    .map((q) => (typeof q === 'string' ? q : messageText(q && (q.content ?? q.text))))
+    .filter((t) => typeof t === 'string' && t)
+    .map((text, pos) => ({ text, kind, pos }));
+}
+function setQueue(steering, followUp) {
   const list = $('queued');
-  list.replaceChildren(...state.queue.map((text) => {
+  // The list is built anew each time, and through an empty one when a message is taken out:
+  // remember where the keyboard was in it.
+  if (list.contains(document.activeElement)) {
+    state.queueFocus = { act: document.activeElement.dataset.act, row: [...list.children].indexOf(document.activeElement.closest('li')) };
+  }
+  state.queue = [...queueTexts(steering, 'steer'), ...queueTexts(followUp, 'followUp')];
+  const many = state.queue.length > 1;
+  const button = (act, name, label, title) => {
+    const b = el('button', 'ghost queued-act');
+    b.type = 'button';
+    b.dataset.act = act;
+    b.title = title;
+    b.setAttribute('aria-label', label);
+    b.append(icon(name, true));
+    return b;
+  };
+  list.replaceChildren(...state.queue.map((q) => {
     const li = el('li', 'queued');
     const lbl = el('span', 'lbl');
     lbl.append(icon('clock', true), el('span', null, 'Waiting'));
-    const txt = el('span', 'txt', text);
-    txt.title = 'Sent when the agent has finished';
-    li.append(lbl, txt);
+    const txt = el('span', 'txt', q.text);
+    txt.title = q.kind === 'steer' ? 'Sent at the agent\'s next step' : 'Sent when the agent has finished';
+    const short = q.text.length > 60 ? q.text.slice(0, 60) + '…' : q.text;
+    const edit = button('edit', 'pen', `Edit waiting message: ${short}`, 'Take this message back into the box below to change it');
+    const drop = button('drop', 'x', `Cancel waiting message: ${short}`, 'Cancel this message');
+    edit.addEventListener('click', () => chat.takeQueued({ kind: q.kind, pos: q.pos, text: q.text, edit: true }));
+    drop.addEventListener('click', () => chat.takeQueued({ kind: q.kind, pos: q.pos, text: q.text, edit: false }));
+    li.append(lbl, txt, edit, drop);
     return li;
   }));
-  if (state.queue.length) {
-    const many = state.queue.length > 1;
-    const b = el('button', 'ghost queued-cancel');
+  if (many) {
+    const li = el('li', 'queued queued-all');
+    const b = el('button', 'ghost queued-cancel', 'Cancel all');
     b.type = 'button';
-    b.title = many ? 'Take all waiting messages back into the box below' : 'Take this message back into the box below';
-    b.append(icon('x', true), el('span', null, many ? 'Cancel all' : 'Cancel'));
-    b.addEventListener('click', () => chat.send({ type: 'clear_queue' }));
-    list.lastElementChild.append(b);
+    b.dataset.act = 'all';
+    b.title = 'Take all waiting messages back into the box below';
+    b.addEventListener('click', () => chat.takeQueued(null));
+    li.append(b);
+    list.append(li);
   }
   list.hidden = !state.queue.length;
+  placeQueueFocus();
+}
+// Puts the keyboard back in the list after it was rebuilt: on the line that took the place of the
+// one it was on, else on the last line, else in the composer. When one message is taken out, the
+// list passes through an empty one and the others return one by one: `need` (known once the
+// server has said how many return) is the number of lines to wait for, and a timer ends the wait.
+let queueFocusTimer = 0;
+function placeQueueFocus(now) {
+  const f = state.queueFocus;
+  if (!f) return;
+  if (!now) {
+    const taking = Object.keys(chat.taking).length > 0;
+    const enough = state.queue.length > f.row || (f.need != null && !taking && state.queue.length >= f.need);
+    if (!enough) {
+      clearTimeout(queueFocusTimer);
+      queueFocusTimer = setTimeout(() => placeQueueFocus(true), 1500);
+      return;
+    }
+  }
+  clearTimeout(queueFocusTimer);
+  state.queueFocus = null;
+  // Only when the rebuilding left the keyboard nowhere: not when the person went elsewhere.
+  if (document.activeElement && document.activeElement !== document.body) return;
+  const rows = [...$('queued').children];
+  const row = rows[Math.min(f.row, rows.length - 1)];
+  const b = row && (row.querySelector(`[data-act="${f.act}"]`) || row.querySelector('button'));
+  if (b) b.focus(); else if (!$('input').disabled) $('input').focus();
+}
+// Text that comes back from the queue, in front of what is being written.
+function toComposer(texts) {
+  if (!texts.length) return;
+  const t = $('input');
+  t.value = [...texts, t.value].filter(Boolean).join('\n');
+  fitInput();
+  state.queueFocus = null;
+  t.focus();
+  t.setSelectionRange(t.value.length, t.value.length);
 }
 
 // Under the composer: the state of the link to the project's agent, when there is something to say.

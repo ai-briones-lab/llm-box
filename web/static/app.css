@@ -305,7 +305,11 @@ details.step .tool-input .sep { color: var(--muted); }
 .queued { display: flex; align-items: center; gap: 10px; padding: 7px 14px; }
 .queued + .queued { border-top: 1px solid var(--border); }
 .queued .lbl { color: var(--muted); font-size: 12.5px; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; flex: none; }
-.queued-cancel { flex: none; font-size: 12.5px; padding: 3px 8px; min-height: 0; display: inline-flex; align-items: center; gap: 4px; }
+.queued-act { flex: none; min-width: 30px; min-height: 30px; padding: 5px; margin: -3px 0; display: inline-grid; place-items: center; }
+.queued .txt + .queued-act { margin-left: 2px; }
+.queued-act + .queued-act { margin-left: -6px; }
+.queued-all { justify-content: flex-end; padding-top: 4px; padding-bottom: 4px; }
+.queued-cancel { flex: none; font-size: 12.5px; padding: 3px 8px; min-height: 0; }
 .queued .txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .strip { padding: 7px 14px; font-size: 13px; color: var(--muted); }
 .queued-list:not([hidden]) + .strip { border-radius: 0; }
@@ -532,6 +536,11 @@ a.btn { color: var(--text); text-decoration: none; }
   .queued-list, .strip { margin: 0 10px; }
   .queued { padding: 7px 12px; gap: 6px; }
   .queued .lbl span { display: none; }
+  .queued-act { min-width: 40px; min-height: 40px; margin: -5px 0; }
+  .queued .txt + .queued-act { margin-left: 0; }
+  .queued-act + .queued-act { margin-left: -4px; }
+  .queued .queued-act:last-child { margin-right: -8px; }
+  .queued-cancel { min-height: 36px; padding: 3px 10px; margin-right: -6px; }
   .composer { padding: 10px 10px 8px 14px; border-radius: 18px; }
   .composer > .tools { gap: 0; }
   /* Little room: the model without its icon, Thinking as its icon alone. */

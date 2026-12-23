@@ -672,6 +672,24 @@ impl Runtime {
         }
     }
 
+    /// A command that reads or writes a folder the containers wrote in, for the same reason
+    /// run by `podman unshare`: there it is root over the user's own id and its subordinate
+    /// ids, and nothing more.
+    pub fn as_owner(&self, program: &str, args: &[String]) -> Command {
+        match self {
+            Runtime::Local { .. } => {
+                let mut c = Command::new(program);
+                c.args(args);
+                c
+            }
+            Runtime::Podman(p) => {
+                let mut c = Command::new(&p.program);
+                c.arg("unshare").arg(program).args(args);
+                c
+            }
+        }
+    }
+
     pub fn agent_dir(&self, store: &Store, project: &str) -> String {
         match self {
             Runtime::Local { .. } => store.agent_dir(project).display().to_string(),

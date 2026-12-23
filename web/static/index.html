@@ -188,6 +188,12 @@
       <button type="button" class="ghost" id="opt-close" aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="dlg-body">
+      <section class="set" id="opt-restored" hidden>
+        <h3 id="opt-restored-title"></h3>
+        <p class="hint" id="opt-restored-text"></p>
+        <ul class="restore-notes" id="opt-restored-notes"></ul>
+      </section>
+
       <section class="set" id="opt-name-set">
         <h3><label for="opt-name">Name</label></h3>
         <div class="row">
@@ -204,7 +210,7 @@
         </div>
       </section>
 
-      <section class="set">
+      <section class="set no-restore">
         <div class="line">
           <div class="txt">
             <h3 id="opt-net-label">Internet</h3>
@@ -214,7 +220,7 @@
         </div>
       </section>
 
-      <section class="set" data-perm="limits">
+      <section class="set no-restore" data-perm="limits">
         <h3 id="opt-lim-label">Limits</h3>
         <p class="hint" id="opt-lim-hint"></p>
         <div id="opt-lim-fields">
@@ -242,6 +248,14 @@
         </div>
       </section>
 
+      <section class="set only-existing">
+        <div class="line">
+          <div class="txt"><h3>Backup</h3><p class="hint">The project's files, conversations and settings in one file, to keep on your own computer. The tools installed in its container are not part of it.</p></div>
+          <a class="btn" id="opt-backup" download>Download a backup</a>
+        </div>
+        <p class="hint note" id="opt-backup-busy" hidden>The agent is working: a file it is writing right now may be incomplete in the backup.</p>
+      </section>
+
       <section class="set danger only-existing" data-perm="delete">
         <div class="line">
           <div class="txt"><h3>Delete the project</h3><p class="hint">Its files, its conversations and its container, for good.</p></div>
@@ -253,6 +267,21 @@
             <input id="opt-delete-name" class="field grow" autocapitalize="none" autocomplete="off" spellcheck="false">
             <button type="button" class="btn danger" id="opt-delete-go" disabled>Delete for good</button>
           </div>
+        </div>
+      </section>
+
+      <section class="set only-new" data-perm="restore">
+        <h3 id="opt-restore-label">Or restore a project from a backup</h3>
+        <p class="hint" id="opt-restore-hint"></p>
+        <div class="row">
+          <input type="file" id="opt-restore-file" class="sr" tabindex="-1" accept=".gz,.tgz,application/gzip,application/x-gzip" aria-labelledby="opt-restore-label">
+          <button type="button" class="btn" id="opt-restore-pick">Choose a backup file…</button>
+          <span class="file-chosen grow" id="opt-restore-name"></span>
+          <button type="button" class="btn small" id="opt-restore-clear" hidden>Remove</button>
+        </div>
+        <div class="row" id="opt-restore-busy" hidden>
+          <progress id="opt-restore-progress" max="1" value="0" aria-labelledby="opt-restore-state"></progress>
+          <span class="hint" id="opt-restore-state" role="status"></span>
         </div>
       </section>
     </div>

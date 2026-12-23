@@ -374,6 +374,7 @@ const options = {
     $('opt-form').classList.toggle('new', !p);
     $('opt-name').value = p ? p.name : '';
     $('opt-save').textContent = p ? 'Save' : 'Create';
+    this.resetRestore();
     this.askDelete(false);
     this.error('');
     this.fillLimits();
@@ -383,10 +384,13 @@ const options = {
     this.fill();
     $('options').hidden = false;
     if (!this.info) this.loadLimits();
+    if (!p && can('restore') && !this.restoreInfo) api('/api/restore').then((i) => { this.restoreInfo = i; this.fillBackup(); }).catch(() => {});
     if (p) $('opt-form').focus(); else $('opt-name').focus();
   },
   close() {
     if ($('options').hidden) return;
+    // An upload on its way is given up first; the dialog stays, to say so.
+    if (this.upload) { this.upload.abort(); return; }
     $('options').hidden = true;
     if (this.opener && this.opener.isConnected) this.opener.focus();
     else if (this.project) {
@@ -421,6 +425,100 @@ const options = {
     $('opt-net-hint').textContent = hint;
     this.limitsNote();
     this.fillAddresses();
+    this.fillBackup();
+  },
+
+  // ----- Backup of a project, and a new project from a backup -----
+  restoreInfo: null, // /api/restore: the largest backup the box takes
+  file: null,        // the backup chosen in "New project"
+  upload: null,      // its upload, while it lasts
+  restored: null,    // the name of the project just restored, while the dialog says what came back
+  resetRestore() {
+    this.file = this.restored = null;
+    $('opt-restore-file').value = '';
+    $('opt-form').classList.remove('restored');
+    $('opt-restored').hidden = true;
+    $('opt-restore-busy').hidden = true;
+    $('opt-cancel').textContent = 'Cancel';
+    $('opt-name').disabled = $('opt-save').disabled = false;
+  },
+  fillBackup() {
+    const p = this.project && projectOf(this.project), f = this.file, i = this.restoreInfo;
+    if (p) {
+      $('opt-backup').href = `/api/projects/${encodeURIComponent(p.name)}/backup`;
+      $('opt-backup-busy').hidden = !state.working.includes(p.name);
+    }
+    if (this.restored) $('opt-title').textContent = 'Project restored';
+    $('opt-form').classList.toggle('from-backup', !!f);
+    $('opt-restore-pick').hidden = !!f;
+    $('opt-restore-clear').hidden = !f || !!this.upload;
+    $('opt-restore-name').textContent = f ? `${f.name} (${humanSize(f.size)})` : '';
+    $('opt-restore-hint').textContent = (f
+      ? 'It becomes a new project, with the settings it had. Leave the name empty to give it the name it had.'
+      : 'A file made with “Download a backup” in a project\'s options. It becomes a new project: no project that exists is changed.')
+      + (i ? ` A backup may be up to ${humanSize(i.max_mb * 1048576)}.` : '');
+    if (!this.project && !this.restored) $('opt-save').textContent = f ? 'Restore' : 'Create';
+  },
+  chooseBackup(f) {
+    this.file = f || null;
+    this.error('');
+    // The name the file carries (NAME-2026-12-23.tar.gz), when none was typed.
+    const m = f && /^([a-z0-9][a-z0-9-]{0,39}?)(-\d{4}-\d\d-\d\d)?( ?\(\d+\))?\.(tar\.gz|tgz)$/.exec(f.name);
+    if (m && !$('opt-name').value.trim()) $('opt-name').value = m[1];
+    this.fillBackup();
+  },
+  restore() {
+    const name = $('opt-name').value.trim(), f = this.file, i = this.restoreInfo;
+    if (name && !this.validName(name)) return;
+    if (name && projectOf(name)) { this.error(`A project ${name} exists already: give the restored project another name.`); $('opt-name').focus(); return; }
+    if (i && f.size > i.max_mb * 1048576) { this.error(`This file is larger than the ${humanSize(i.max_mb * 1048576)} this box takes for a backup.`); return; }
+    this.error('');
+    const xhr = this.upload = new XMLHttpRequest(), bar = $('opt-restore-progress'), said = $('opt-restore-state');
+    const busy = (on) => {
+      if (!on) this.upload = null;
+      $('opt-restore-busy').hidden = !on;
+      $('opt-save').disabled = $('opt-name').disabled = on;
+      this.fillBackup();
+    };
+    const end = (text) => { busy(false); this.error(text); };
+    xhr.open('POST', '/api/restore' + (name ? '?name=' + encodeURIComponent(name) : ''));
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      bar.value = ev.loaded / ev.total;
+      said.textContent = ev.loaded < ev.total ? `Sending and unpacking: ${humanSize(ev.loaded)} of ${humanSize(ev.total)}` : 'Finishing…';
+    };
+    xhr.onerror = () => end('The backup did not reach the box (the connection was cut). Nothing was restored.');
+    xhr.onabort = () => end('The upload was given up. Nothing was restored.');
+    xhr.onload = async () => {
+      if (xhr.status === 401) { location.href = '/login'; return; }
+      if (xhr.status === 403) loadPermissions();
+      if (xhr.status !== 201) { end(xhr.responseText || xhr.status + ' ' + xhr.statusText); return; }
+      const r = JSON.parse(xhr.responseText);
+      await loadProjects();
+      busy(false);
+      this.showRestored(r);
+    };
+    bar.value = 0;
+    said.textContent = 'Sending…';
+    busy(true);
+    xhr.send(f);
+  },
+  showRestored(r) {
+    const n = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+    this.file = null;
+    this.restored = r.project.name;
+    $('opt-form').classList.add('restored');
+    $('opt-restored').hidden = false;
+    $('opt-restored-title').textContent = `Restored as ${r.project.name}`;
+    $('opt-restored-text').textContent = `${n(r.files, 'file', 'files')} (${humanSize(r.bytes)}) and ${n(r.conversations, 'conversation', 'conversations')} are back. `
+      + (r.project.internet ? 'As when the backup was made, its agent can reach the Internet. ' : '')
+      + (r.project.addresses.length ? `As then, it can reach ${n(r.project.addresses.length, 'local address', 'local addresses')} (${r.project.addresses.join(', ')}). ` : '')
+      + 'The tools that were installed in the project\'s container are not part of a backup: ask the agent to install them again when it needs them.';
+    $('opt-restored-notes').replaceChildren(...r.notes.map((t) => el('li', null, t)));
+    $('opt-save').textContent = 'Open the project';
+    $('opt-cancel').textContent = 'Close';
+    this.fillBackup();
+    $('opt-save').focus();
   },
 
   // ----- Local addresses: what the project may reach on the person's own network -----
@@ -639,6 +737,8 @@ const options = {
   },
   async save() {
     const button = $('opt-save');
+    if (this.restored) { const name = this.restored; this.close(); selectProject(name); return; }
+    if (!this.project && this.file) { this.restore(); return; }
     const lim = this.readLimits();
     if (!this.project) {
       const name = $('opt-name').value.trim();
@@ -688,6 +788,9 @@ $('opt-addr-new').addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter') { ev.preventDefault(); options.addAddress(); }
 });
 $('opt-addr-new').addEventListener('input', () => options.addressError(''));
+$('opt-restore-pick').addEventListener('click', () => $('opt-restore-file').click());
+$('opt-restore-file').addEventListener('change', (ev) => options.chooseBackup(ev.target.files[0]));
+$('opt-restore-clear').addEventListener('click', () => { $('opt-restore-file').value = ''; options.chooseBackup(null); $('opt-restore-pick').focus(); });
 $('opt-delete').addEventListener('click', () => options.askDelete($('opt-delete-confirm').hidden));
 $('opt-delete-name').addEventListener('input', () => {
   $('opt-delete-go').disabled = $('opt-delete-name').value.trim() !== options.project;
@@ -700,7 +803,7 @@ $('opt-delete-name').addEventListener('keydown', (ev) => {
 $('opt-delete-go').addEventListener('click', () => options.remove());
 $('opt-close').addEventListener('click', () => options.close());
 $('opt-cancel').addEventListener('click', () => options.close());
-$('options').addEventListener('mousedown', (ev) => { if (ev.target === $('options')) options.close(); });
+$('options').addEventListener('mousedown', (ev) => { if (ev.target === $('options') && !options.upload) options.close(); });
 $('options').addEventListener('keydown', (ev) => trapTab($('opt-form'), ev));
 
 // ---------- The sidebar as a drawer (a phone) ----------
@@ -1889,7 +1992,8 @@ function humanSize(n) {
   if (n == null) return '';
   if (n < 1024) return n + ' B';
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1048576).toFixed(1) + ' MB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(1) + ' GB';
 }
 // A file's text, under the list.
 async function showFile(path, size) {

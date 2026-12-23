@@ -234,11 +234,13 @@ llm-box permissions delete on     # allowed again
 | `model` | change the model (one for the whole box) |
 | `terminal` | use the terminal of a project |
 | `addresses` | change the local addresses a project may reach; off, no project reaches any |
+| `restore` | restore a backup as a new project (it needs `create` too) |
 
 A change applies at once, with nothing to restart: what is off goes from the page (an open page
 follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
 program that talks to the server is refused too (HTTP 403; `GET /api/permissions` says what is
-allowed). Starting and stopping a project and talking to its agent are always allowed. The agent
+allowed). Starting and stopping a project, talking to its agent and downloading a backup of it
+are always allowed. The agent
 itself is not concerned: `terminal` off takes the terminal away from the people, the agent still
 runs commands in its project.
 
@@ -251,6 +253,50 @@ understood, nothing is opened by mistake: a name with anything but `on` or `off`
 off; a line that names no permission (a typing mistake in a name) or a file that cannot be read
 turns everything in the list off. `llm-box permissions` shows such lines, and the server writes
 them in its log (`journalctl -u llm-box-web`).
+
+## Backup and restore of a project
+
+**A backup** is one file, downloaded from the page: the gear next to the project, "Backup",
+"Download a backup". `NAME-2026-12-23.tar.gz` holds the project's files (`files/`), its
+conversations with the agent (`conversations/`) and its settings (in `llm-box-backup.json`).
+The tools the agent installed in the project's container are not part of it: after a restore,
+ask the agent to install them again. A `.tar.gz` because it keeps links, permissions and any
+file name as they are and is written while it is sent, so the box needs no free space for it;
+macOS, Linux and a current Windows 11 open it with a double click (older Windows: 7-Zip, or `tar -xf`).
+A backup can be taken while the agent works; a file it is writing at that moment may be
+incomplete in it, and the page says so. Whoever can open the page can download a backup (it
+shows the same files anyway): there is no permission for it.
+
+**A restore** makes a new project from such a file: "New project", "Or restore a project from
+a backup", choose the file, give it a name (or leave the name empty for the one it had),
+"Restore". It never writes into a project that exists: a name that is taken is refused. The
+page then says what came back and what did not. `llm-box permissions restore off` takes it
+from the page.
+
+A backup file can come from anywhere, so the box does not trust it:
+
+- It is read while it arrives and nothing of it is kept beside the new project. At most 10 GB
+  for the file, 20 GB unpacked, 500 000 files and folders, and 1 GB of the disk stays free;
+  beyond any of these the restore stops and what was unpacked is removed.
+- Refused as a whole: a file that is not a backup of llm-box, a path that would leave the
+  project's folder (absolute, or with `..`), an entry beneath a link, the same file twice.
+- Left out, and said on the page: links that point outside the project (so a Python
+  environment whose `python` is a link to `/usr/bin/python3` has to be made again), hard links
+  (a backup made here holds each name as a file of its own), device files and pipes.
+- Changed, and said: the setuid, setgid and sticky bits are cleared. The owners of the files
+  are kept as the container knew them; an owner this box has no id for becomes the container's
+  main user.
+- The settings in the file are checked as a change on the page would be, under the same
+  permissions: Internet access, limits and local addresses come back only if the box lets the
+  page set them now and the values are valid here. The others stay as in a new project, and the
+  page says which.
+- Of the conversations only plain files named as Pi names them are taken.
+
+The limits are options of the page's server (`llm-box-web --restore-max-mb`,
+`--restore-max-unpacked-mb`, `--restore-max-entries`, `--restore-keep-free-mb`); `web.sh` does
+not set them. For scripts: `GET /api/projects/NAME/backup` is the file, `POST
+/api/restore?name=NEW` with the file as the body makes the project, `GET /api/restore` says
+the limits.
 
 ## Local addresses a project may reach
 

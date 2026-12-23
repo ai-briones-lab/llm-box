@@ -5,6 +5,7 @@
 mod addresses;
 mod agent;
 mod auth;
+mod backup;
 mod boxmodel;
 mod limits;
 mod live;
@@ -14,6 +15,7 @@ mod projects;
 mod relay;
 mod runtime;
 mod sessions;
+mod tar;
 mod terminal;
 
 use std::{io, path::PathBuf, sync::Arc};
@@ -79,6 +81,18 @@ pub struct Args {
     /// Where root's helper says what it did with the projects' local addresses.
     #[arg(long, default_value = "/run/llm-box-web-addresses")]
     addresses_status: PathBuf,
+    /// The largest backup the page may upload to restore a project, in MiB.
+    #[arg(long, default_value_t = 10240)]
+    restore_max_mb: u64,
+    /// The most a restored backup may unpack to, in MiB.
+    #[arg(long, default_value_t = 20480)]
+    restore_max_unpacked_mb: u64,
+    /// The most files, folders and links a restored backup may hold.
+    #[arg(long, default_value_t = 500_000)]
+    restore_max_entries: u64,
+    /// What a restore leaves free on the disk of the projects, in MiB.
+    #[arg(long, default_value_t = 1024)]
+    restore_keep_free_mb: u64,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -113,6 +127,9 @@ pub struct App {
     pub addresses_status: PathBuf,
     /// The last readings of what is in use, for the page's side panel.
     pub live: live::Live,
+    /// What a restore of a backup takes, and one restore at a time.
+    pub restore: backup::Caps,
+    pub restore_gate: tokio::sync::Mutex<()>,
 }
 
 #[tokio::main]
@@ -199,6 +216,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
     };
     runtime.remove_containers_with_other_limits(&store).await;
     runtime.secure_running_containers(&store).await;
+    backup::remove_leftovers(&store, &runtime).await;
     if let Err(e) = addresses::write_union(&store) {
         eprintln!("llm-box-web: the projects' local addresses were not written: {e}");
     }
@@ -219,6 +237,13 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         permissions,
         addresses_status: args.addresses_status.clone(),
         live: live::Live::default(),
+        restore: backup::Caps {
+            upload_mb: args.restore_max_mb,
+            unpacked_mb: args.restore_max_unpacked_mb,
+            entries: args.restore_max_entries,
+            keep_free_mb: args.restore_keep_free_mb,
+        },
+        restore_gate: tokio::sync::Mutex::new(()),
     })
 }
 
@@ -238,6 +263,8 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/agent", get(agent_socket))
         .route("/api/projects/{name}/terminal", get(terminal_socket))
         .route("/api/projects/{name}/use", get(project_use))
+        .route("/api/projects/{name}/backup", get(backup_project))
+        .route("/api/restore", get(restore_info).post(restore_project))
         .route("/api/use", get(box_use))
         .route("/api/limits", get(limits_info))
         .route("/api/models", get(list_models))
@@ -564,6 +591,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
 /// What is absent stays as it is. `limits` replaces the project's own limits as a whole:
 /// a value left out of it follows the machine again, `{}` gives all three back to the machine.
 /// `addresses` replaces the local addresses the project may reach, each `"ADDRESS:PORT"`.
+/// The settings in a backup are read as one of these too (see `backup`).
 #[derive(Deserialize)]
 struct ProjectUpdate {
     internet: Option<bool>,
@@ -761,6 +789,30 @@ async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -
         eprintln!("[{name}] deleted, but the projects' local addresses were not written: {e}");
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The project as one `.tar.gz`: its files, its conversations and its settings (see `backup`).
+/// No permission of its own: whoever uses the page reads the project's files anyway.
+async fn backup_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    backup::download(app, name).await
+}
+
+async fn restore_info(State(app): State<Arc<App>>) -> Response {
+    Json(backup::info(&app)).into_response()
+}
+
+#[derive(Deserialize)]
+struct RestoreQuery {
+    name: Option<String>,
+}
+
+async fn restore_project(
+    State(app): State<Arc<App>>,
+    Query(q): Query<RestoreQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    backup::restore(app, q.name, headers, body).await
 }
 
 async fn list_models(State(app): State<Arc<App>>) -> Response {

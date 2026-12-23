@@ -1081,7 +1081,7 @@ async fn the_page_learns_what_is_allowed() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let all = |on: bool| {
         json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
-               "model": on, "terminal": on, "addresses": on})
+               "model": on, "terminal": on, "addresses": on, "restore": on})
     };
     assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
     permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");
@@ -1424,3 +1424,5 @@ async fn the_terminal_is_refused_and_an_open_one_closes() {
         .status();
     assert_eq!(said, Ok(true), "the open terminal is told and closed");
 }
+
+mod backup;

@@ -47,6 +47,7 @@ permissions! {
     Model "model" "change the model",
     Terminal "terminal" "use the terminal",
     Addresses "addresses" "change the local addresses a project may reach",
+    Restore "restore" "restore a backup",
 }
 
 /// What the file says, as read at one moment.

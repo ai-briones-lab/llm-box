@@ -177,10 +177,9 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   its limits in one go. Where a limit cannot be applied (the machine does not let Podman limit it, or
   Podman refused and the project runs without limits), the dialog says so. For scripts: `limits`
   with `memory_mb`, `cpus`, `pids` in `PATCH /api/projects/NAME` and in `POST /api/projects`;
-  `GET /api/limits` gives the range and the defaults. A container is made anew when its Internet switch or its limits
-  change, and once after the update that brought the limits: what was installed in it outside the
-  project folder is lost then, the project's files and conversations stay (after that update, the
-  page says so under the conversation). At the foot of the side panel, "Live use" shows what is
+  `GET /api/limits` gives the range and the defaults. What you or the agent install in a project
+  (`apt install`, `pip install`, anything outside its folder) stays: see
+  [below](#tools-installed-in-a-project). At the foot of the side panel, "Live use" shows what is
   in use now: the memory and the processor of the open project's container (of its limit, where
   the kernel holds one), the memory of the box, and the memory and load of the graphics card where
   `nvidia-smi` finds one. The page asks every few seconds, and only while the panel is open and the
@@ -234,6 +233,7 @@ llm-box permissions delete on     # allowed again
 | `model` | change the model (one for the whole box) |
 | `terminal` | use the terminal of a project |
 | `addresses` | change the local addresses a project may reach; off, no project reaches any |
+| `reset` | reset a project's system: what was installed in it goes, its files and conversations stay |
 
 A change applies at once, with nothing to restart: what is off goes from the page (an open page
 follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
@@ -252,6 +252,40 @@ off; a line that names no permission (a typing mistake in a name) or a file that
 turns everything in the list off. `llm-box permissions` shows such lines, and the server writes
 them in its log (`journalctl -u llm-box-web`).
 
+## Tools installed in a project
+
+A project's container is its own small system: the agent, or you in the terminal, can install
+what the work needs (`apt install`, `pip install`, a program under `/usr/local`). It stays there
+when the project stops and starts. Some changes need a new container: the Internet switch, the
+limits, the first local address of a project without Internet, a new name, and an update of
+llm-box that built a new image for the projects. Before the old container goes, the server saves
+its system as the project's own image (`podman commit`, as `localhost/llm-box-project:NAME`), and
+makes the new container from it: what was installed is still there. The project restarts for
+it, so an agent at work is interrupted, as before.
+
+- If the system cannot be saved (the disk is full, Podman fails), the change is refused and the
+  page says why: the project keeps its container and its settings. Nothing is thrown away to get
+  a setting through.
+- What is not kept: `/tmp`, `/var/tmp` and `/run` (as after a restart of any machine). A project
+  in which nothing else was changed gets no image: its new container is made from the box's.
+- The project's options show what its own system takes on disk ("Installed tools"), and "Reset
+  the system…" takes the project back to the box's system: everything installed in it goes, its
+  files and conversations stay. `llm-box permissions reset off` takes that button away. Deleting
+  a project removes its image; a rename takes it along. For scripts:
+  `GET /api/projects/NAME/system` (`own`, `bytes`, `older`) and `POST /api/projects/NAME/reset`.
+- After an update, a project with its own system keeps that system (its Debian packages are
+  those of the day it started; the options say when the box has a newer one, and a reset brings
+  it). Pi is not part of it: every container runs the Pi of the box's current image, which it
+  sees read-only under `/opt/llm-box`, so no project is left with an old agent. Projects
+  without a system of their own simply get the new image. For this, the page's server makes
+  the containers anew when it starts after such an update (and once after the update that
+  brought this), each saved first: the page answers some seconds later than usual.
+- On disk, each save adds only what changed since the last one, on top of the image the system
+  started from; the image of the save before is removed. Once an image has 50 layers the system
+  is written as a single layer (that one save takes a minute or so). A project's image keeps the box's
+  earlier image on disk for as long as the project's system started from it: a reset frees it.
+  `sudo -u llmbox podman images` (in `/var/lib/llm-box-web`) lists them.
+
 ## Local addresses a project may reach
 
 A project's container is kept off your local network. When its agent has to reach one thing there
@@ -265,8 +299,8 @@ replaces the list; the project's entry in `GET /api/projects` shows it.
 
 - A change applies when it is saved, and nothing restarts. One exception: a project without
   Internet has no network at all as long as it has no address, so its container is made anew when
-  it gets its first address or loses its last one (what was installed in it outside the project
-  folder is lost, as when the Internet switch changes; the dialog says so before you save).
+  it gets its first address or loses its last one (what was installed in it is kept, as when the
+  Internet switch changes; the dialog says so before you save).
 - A project without Internet that has addresses reaches those addresses and nothing else: no
   Internet, no name lookup.
 - `llm-box permissions addresses off` takes the section from the page and closes every address

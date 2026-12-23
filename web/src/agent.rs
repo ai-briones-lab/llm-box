@@ -298,7 +298,7 @@ async fn run_pi(
         chosen.as_deref(),
     )?;
     let agent_dir = app.runtime.agent_dir(&app.store, project);
-    let mut argv = app.pi.clone();
+    let mut argv = app.runtime.pi_command(&app.pi);
     argv.extend(
         ["--mode", "rpc", "--continue", "--session-dir"]
             .map(String::from)

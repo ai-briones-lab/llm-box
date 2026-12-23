@@ -16,8 +16,8 @@
 use std::{io, path::PathBuf, sync::Mutex};
 
 /// The table of permissions: `Variant "name in the file" "what it lets the page do"`. A new
-/// permission is one line here, one in `permission_table` of bin/llm-box (tests/llm-box.sh
-/// compares the two lists), and its check where the server does the thing.
+/// permission is one line here, one in `permission_table` of bin/llm-box and its name in
+/// web-addresses.sh (tests compare the lists), and its check where the server does the thing.
 macro_rules! permissions {
     ($($variant:ident $name:literal $what:literal,)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,7 @@ permissions! {
     Model "model" "change the model",
     Terminal "terminal" "use the terminal",
     Addresses "addresses" "change the local addresses a project may reach",
+    Reset "reset" "reset a project's system",
 }
 
 /// What the file says, as read at one moment.

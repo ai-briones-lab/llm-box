@@ -468,7 +468,8 @@ body.resizing iframe, body.resizing .term { pointer-events: none; }
 #opt-addr-new { font-family: var(--mono); font-size: 13px; }
 .set p.error { margin: 6px 0 0; }
 .set.danger h3 { color: var(--danger); }
-.set #opt-delete-confirm { margin-top: 10px; }
+.set #opt-delete-confirm, .set #opt-reset-confirm { margin-top: 10px; }
+.set .line + .hint { margin-top: 6px; }
 .dialog.new .only-existing { display: none; }
 .switch { display: inline-flex; align-items: center; gap: 7px; padding: 0 9px; height: 32px; border-radius: 999px; background: none; border: 0; flex: none; }
 .switch:hover:not(:disabled) { background: var(--hover); }

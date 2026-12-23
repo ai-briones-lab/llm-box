@@ -353,6 +353,15 @@ async function selectProject(name) {
   else if (panelShown()) showTab(activeTab);
 }
 
+// What a container made anew keeps, said wherever saving the options makes one.
+const KEPT = 'What was installed in it is kept, and so are its files and conversations.';
+// 1234567890 -> "1.2 GB": what something takes on disk, in the units people read there.
+function diskSize(bytes) {
+  if (bytes >= 1e9) return (bytes / 1e9).toFixed(1) + ' GB';
+  if (bytes >= 1e6) return Math.round(bytes / 1e6) + ' MB';
+  return 'less than 1 MB';
+}
+
 // ---------- Project options (the gear), and the same dialog to create a project ----------
 // Rename, Start / Stop and Delete act at once; Save keeps what was changed in the dialog.
 const options = {
@@ -363,6 +372,7 @@ const options = {
   limBase: null,   // the limits the fields were filled with, and how they were written
   limShown: null,
   addresses: [],   // the local addresses in the dialog, saved with Save
+  system: null,    // what the project has installed in its own system, once the server has measured it
 
   open(name) {
     const p = name ? projectOf(name) : null;
@@ -375,6 +385,7 @@ const options = {
     $('opt-name').value = p ? p.name : '';
     $('opt-save').textContent = p ? 'Save' : 'Create';
     this.askDelete(false);
+    this.loadSystem();
     this.error('');
     this.fillLimits();
     this.addresses = p && p.addresses ? [...p.addresses] : [];
@@ -417,7 +428,7 @@ const options = {
       ? 'The agent of this project can download packages and read pages online.'
       : 'The agent of this project cannot reach the Internet.';
     if (!can('internet')) hint += ' This box does not let the page change it.';
-    if (p && this.internet !== !!p.internet) hint += ' Saving this restarts the agent in a new container: what it installed outside the project\'s folder is lost.';
+    if (p && this.internet !== !!p.internet) hint += ' Saving this restarts the project. ' + KEPT;
     $('opt-net-hint').textContent = hint;
     this.limitsNote();
     this.fillAddresses();
@@ -493,7 +504,7 @@ const options = {
       // Without Internet, a project has a network only while it has addresses to reach.
       const remade = !this.internet && !p.internet && !(p.addresses || []).length !== !this.addresses.length;
       text = remade
-        ? 'Saving this makes the project\'s system anew, ' + (this.addresses.length ? 'with a network that reaches only these addresses' : 'without any network') + ': tools installed in it are lost. Its files and conversations stay.'
+        ? 'Saving this restarts the project, ' + (this.addresses.length ? 'with a network that reaches only these addresses' : 'without any network') + '. ' + KEPT
         : 'Saving applies this at once: nothing is restarted.';
     } else if (p && p.addresses_refused) {
       text = 'The firewall of the box lets none of these through now: ' + p.addresses_refused + '.';
@@ -563,7 +574,7 @@ const options = {
     if (!this.limBase) { note.hidden = true; return; }
     const lim = this.readLimits();
     let text = '', bad = false;
-    if (p && lim.changed) text = 'Saving this makes the project\'s system anew: tools installed in it are lost. Its files and conversations stay.';
+    if (p && lim.changed) text = 'Saving this restarts the project. ' + KEPT;
     else if (p && p.limits_refused) { text = 'These limits could not be applied on this machine: this project runs without limits.'; bad = true; }
     note.textContent = text;
     note.hidden = !text;
@@ -574,6 +585,45 @@ const options = {
     for (const [key, id] of this.limitFields) $(id).value = this.limitText(key, this.info.defaults[key]);
     this.error('');
     this.limitsNote();
+  },
+  // ----- Its own system: what was installed in the project, kept through every restart -----
+  async loadSystem() {
+    const name = this.project;
+    this.system = null;
+    this.askReset(false);
+    this.fillSystem();
+    if (!name) return;
+    try {
+      const sys = await api(`/api/projects/${encodeURIComponent(name)}/system`);
+      if (this.project !== name) return;
+      this.system = sys;
+    } catch (e) { console.error(e); }
+    this.fillSystem();
+  },
+  fillSystem() {
+    const sys = this.system;
+    $('opt-sys-set').hidden = !(sys && sys.own);
+    if (!sys || !sys.own) return;
+    $('opt-sys-hint').textContent = 'Its own system: ' + diskSize(sys.bytes) + ' on disk. It is kept when the project restarts.';
+    $('opt-sys-older').hidden = !sys.older;
+  },
+  askReset(show) {
+    $('opt-reset-confirm').hidden = !show;
+    $('opt-reset').setAttribute('aria-expanded', String(show));
+    if (show) $('opt-reset-no').focus();
+  },
+  reset() {
+    const name = this.project;
+    this.run($('opt-reset-go'), async () => {
+      const here = name === state.current;
+      if (here) chat.hold = true;
+      try { await api(`/api/projects/${encodeURIComponent(name)}/reset`, { method: 'POST' }); }
+      finally { if (here) chat.wake(name); }
+      await loadProjects();
+      this.fill();
+      await this.loadSystem();
+      $('opt-form').focus();
+    });
   },
   askDelete(show) {
     $('opt-delete-confirm').hidden = !show;
@@ -688,6 +738,9 @@ $('opt-addr-new').addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter') { ev.preventDefault(); options.addAddress(); }
 });
 $('opt-addr-new').addEventListener('input', () => options.addressError(''));
+$('opt-reset').addEventListener('click', () => options.askReset($('opt-reset-confirm').hidden));
+$('opt-reset-no').addEventListener('click', () => { options.askReset(false); $('opt-reset').focus(); });
+$('opt-reset-go').addEventListener('click', () => options.reset());
 $('opt-delete').addEventListener('click', () => options.askDelete($('opt-delete-confirm').hidden));
 $('opt-delete-name').addEventListener('input', () => {
   $('opt-delete-go').disabled = $('opt-delete-name').value.trim() !== options.project;

@@ -1081,7 +1081,7 @@ async fn the_page_learns_what_is_allowed() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let all = |on: bool| {
         json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
-               "model": on, "terminal": on, "addresses": on})
+               "model": on, "terminal": on, "addresses": on, "reset": on})
     };
     assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
     permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");
@@ -1423,4 +1423,158 @@ async fn the_terminal_is_refused_and_an_open_one_closes() {
         .args(["-L", "llmbox-permterm", "kill-server"])
         .status();
     assert_eq!(said, Ok(true), "the open terminal is told and closed");
+}
+
+/// The server with the `podman` runtime and the stand-in Podman of `runtime::tests`, for the
+/// project `demo`: the folder with its files, and the calls that changed something.
+async fn env_podman() -> (Env, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = runtime::tests::fake_podman_script(dir.path());
+    let (router_url, router) = fake_router().await;
+    let args = Args::parse_from([
+        "llm-box-web",
+        "--podman",
+        fake.to_str().unwrap(),
+        "--projects",
+        dir.path().join("projects").to_str().unwrap(),
+        "--state",
+        dir.path().join("state").to_str().unwrap(),
+        "--router",
+        &router_url,
+        "--permissions",
+        dir.path().join("permissions").to_str().unwrap(),
+        "--addresses-status",
+        dir.path().join("addresses-status").to_str().unwrap(),
+    ]);
+    let app = Arc::new(build_app(&args).await.unwrap());
+    let key = std::fs::read_to_string(dir.path().join("state/key")).unwrap();
+    let path = dir.path().to_path_buf();
+    let e = Env {
+        _dir: dir,
+        router,
+        app,
+        key: key.trim().to_string(),
+    };
+    (e, path)
+}
+
+#[tokio::test]
+async fn what_is_installed_in_a_project_outlives_a_change_of_its_settings() {
+    let (e, dir) = env_podman().await;
+    let changes = || runtime::tests::changes(&dir.join("log"));
+    let post = |uri: &str, body: Value| send_json("POST", uri, &e.key, body);
+    let patch = |body: Value| send_json("PATCH", "/api/projects/demo", &e.key, body);
+    let system = || async {
+        let (s, _, body) = call(&e.app, get("/api/projects/demo/system", Some(&e.key))).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let (s, _, body) = call(&e.app, post("/api/projects", json!({"name": "demo"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, _, body) = call(&e.app, post("/api/projects/demo/start", json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(changes().len(), 1, "{:?}", changes());
+    assert_eq!(
+        system().await,
+        json!({"own": false, "bytes": 0, "older": false})
+    );
+
+    // Something is installed, then the limits change: saved, and it runs again from that.
+    std::fs::write(dir.join("diff"), "C /usr/bin\nA /usr/bin/gcc\n").unwrap();
+    assert_eq!(
+        system().await,
+        json!({"own": true, "bytes": 3000, "older": false})
+    );
+    let (s, _, body) = call(&e.app, patch(json!({"limits": {"cpus": 1}}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let now = changes();
+    assert_eq!(now[1..3], ["commit llm-box-project:demo", "rm"]);
+    assert!(
+        now[3].starts_with("run ") && now[3].ends_with(" llm-box-project:demo"),
+        "{now:?}"
+    );
+    assert!(dir.join("running").exists());
+
+    // It cannot be saved: the change is refused in words, nothing is lost, and the project
+    // has the settings and the container it had, running.
+    std::fs::write(dir.join("commit-fails"), "").unwrap();
+    for change in [
+        json!({"limits": {"cpus": 2}}),
+        json!({"internet": true}),
+        json!({"addresses": ["192.168.1.40:631"]}),
+    ] {
+        let (s, _, body) = call(&e.app, patch(change)).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(
+            body.starts_with("What is installed in this project could not be saved (")
+                && body.contains("no space left on device")
+                && body.contains("so nothing was changed"),
+            "{body}"
+        );
+        let kept = e.app.store.settings("demo");
+        assert_eq!(kept.limits.cpus, Some(1));
+        assert!(!kept.internet && kept.addresses.is_empty());
+        let now = changes();
+        assert_eq!(
+            now[now.len() - 2..],
+            ["commit llm-box-project:demo", "start"]
+        );
+        assert!(dir.join("label").exists() && dir.join("running").exists());
+    }
+    let (s, _, body) = call(
+        &e.app,
+        post("/api/projects/demo/rename", json!({"name": "next"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("could not be saved"), "{body}");
+    assert_eq!(e.app.store.list().unwrap(), ["demo"]);
+    let (s, _, body) = call(&e.app, post("/api/projects/demo/start", json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // Reset is its own permission; it loses what is installed on purpose, saved or not.
+    permit(&e, "reset = off\n");
+    assert_refused(&e, "reset", post("/api/projects/demo/reset", json!({}))).await;
+    assert!(dir.join("image").exists());
+    permit(&e, "reset = on\n");
+    let before = changes().len();
+    let (s, _, body) = call(&e.app, post("/api/projects/demo/reset", json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let now = changes();
+    assert_eq!(now[before..before + 2], ["rm", "rmi llm-box-project:demo"]);
+    assert!(
+        now[before + 2].starts_with("run ") && !now[before + 2].contains("llm-box-project"),
+        "it was running: it runs again, on the box's system: {now:?}"
+    );
+    let (s, _, _) = call(&e.app, post("/api/projects/none/reset", json!({}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&e.app, get("/api/projects/none/system", Some(&e.key))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Renamed: its system is saved and takes the new name. Deleted: its image goes too.
+    std::fs::remove_file(dir.join("commit-fails")).unwrap();
+    let before = changes().len();
+    let (s, _, body) = call(
+        &e.app,
+        post("/api/projects/demo/rename", json!({"name": "next"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        changes()[before..],
+        [
+            "commit llm-box-project:demo",
+            "rm",
+            "tag llm-box-project:demo llm-box-project:next",
+            "rmi llm-box-project:demo"
+        ]
+    );
+    let delete = Request::delete("/api/projects/next")
+        .header("authorization", format!("Bearer {}", e.key))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, body) = call(&e.app, delete).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(changes().last().unwrap(), "rmi llm-box-project:next");
+    assert!(e.app.store.list().unwrap().is_empty());
 }

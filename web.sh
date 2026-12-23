@@ -492,7 +492,7 @@ cmd_install() {
   [ -z "$old" ] || cat <<EOF
   New: each project's container is limited in memory, cores and processes. The containers made
   before were removed and are made anew at their project's next start: $old.
-  What was installed in them outside the project folder is lost; files and conversations are kept.
+  What was installed in them is kept, and so are files and conversations.
 EOF
   cat <<EOF
   Not encrypted: fine on your own network, not on one you do not trust.
@@ -577,6 +577,8 @@ cmd_remove() {
   systemctl stop llm-box-web-addresses.service 2>/dev/null || true
   if id $USER_NAME >/dev/null 2>&1; then
     as_user podman rm -a -f >/dev/null 2>&1 || true
+    # The projects' own images: what was installed in their containers.
+    as_user sh -c 'podman images -q localhost/llm-box-project | sort -u | xargs -r podman rmi -f' >/dev/null 2>&1 || true
   fi
   rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT $DELEGATE_FILE
   rm -f $ADDR_BIN $ADDR_UNIT $ADDR_PATH_UNIT $ADDR_STATUS $ADDR_STATUS.lock
@@ -585,7 +587,8 @@ cmd_remove() {
   systemctl daemon-reload
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page removed' >/dev/null || true
   cat <<EOF
-Removed the service, the desktop app, the firewall table and the containers. Kept: the projects ($PROJECTS),
+Removed the service, the desktop app, the firewall table and the containers, with what was
+installed in them. Kept: the projects ($PROJECTS),
 the key, settings and conversations ($STATE), what the page's users may do ($PERM_FILE) and the
 user $USER_NAME. To delete them too:
   sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -r $PROJECTS $PERM_FILE

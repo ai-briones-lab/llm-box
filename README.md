@@ -164,7 +164,15 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   the project for good, files and conversations included, once its name is typed. Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch per project);
   even with Internet, a firewall table keeps the containers off your local network. (only
-  them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched). The
+  them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched).
+  Each container may use only a part of the machine, so that a project cannot take what the model
+  needs: a quarter of the memory (at least 2 GB), half the cores and 512 processes, sized by the
+  server; a project that fills its memory has its processes stopped by the kernel. A project can hold
+  values of its own (`limits` with `memory_mb`, `cpus`, `pids` in `PATCH /api/projects/NAME`; the page
+  has no control for them yet). A container is made anew when its Internet switch or its limits
+  change, and once after the update that brought the limits: what was installed in it outside the
+  project folder is lost then, the project's files and conversations stay (after that update, the
+  page says so under the conversation). The
   model menu chooses one model for every project (the box holds one at a time); it waits
   until no agent is working, then loads it and switches every project to it. The
   "Thinking" button next to the model turns the model's reasoning on or off for the

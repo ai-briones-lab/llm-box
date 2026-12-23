@@ -21,7 +21,10 @@
 # 80 sent to it when nothing else uses port 80; one account (a name and a password) shared by
 # everyone. The connection is not encrypted: fine on your own network, not on one you do not
 # trust. The same firewall table keeps the user llmbox, and so every container, off the local
-# network: a project with Internet reaches the outside only.
+# network: a project with Internet reaches the outside only. Each container is limited in memory,
+# cores and processes (sized by the server from the machine), so that a project cannot take what
+# the model service needs; where the system does not let a user's services set such limits, a
+# systemd drop-in for user@.service is added (Debian 13 needs none).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -35,6 +38,7 @@ BIN=/usr/local/bin/llm-box-web
 UNIT=/etc/systemd/system/llm-box-web.service
 FW_UNIT=/etc/systemd/system/llm-box-web-firewall.service
 FW_FILE=/etc/llm-box/web-firewall.nft
+DELEGATE_FILE=/etc/systemd/system/user@.service.d/llm-box-delegate.conf
 # What the installed server was built from, readable by bin/llm-box (same fingerprint there).
 BUILT=/usr/local/share/llm-box-web/built-from
 # The desktop app (app/): same name as ID in app/src/main.rs, so the desktop knows its window.
@@ -113,6 +117,32 @@ exec_start() {
   echo "$line"
 }
 
+# delegate_conf -> the drop-in for user@.service that lets the services of a user (here: Podman's
+# containers) limit processes, memory and cores. The line is the one systemd 257 ships itself.
+delegate_conf() {
+  cat <<EOF
+# Written by llm-box (web.sh), removed by 'web.sh remove'. Rootless Podman limits the memory,
+# the cores and the processes of each project's container: for that, systemd must hand these
+# cgroup controllers to the user's own systemd.
+[Service]
+Delegate=pids memory cpu
+EOF
+}
+
+# controllers_missing FILE -> which of memory, cpu and pids a cgroup.controllers file lacks.
+controllers_missing() {
+  local have c out=''
+  have=" $(tr '\n' ' ' 2>/dev/null < "$1" || true) "
+  for c in memory cpu pids; do [[ $have == *" $c "* ]] || out+="${out:+ }$c"; done
+  echo "$out"
+}
+
+# without_limits -> the projects among the lines "CONTAINER [LIMITS]" whose container was
+# created before there were limits.
+without_limits() {
+  awk 'NF == 1 && sub(/^llmbox-/, "", $1) { print $1 }' | paste -sd' ' -
+}
+
 as_user() { # as_user COMMAND... : runs as llmbox with its rootless Podman environment
   local uid; uid=$(id -u $USER_NAME)
   (cd "$STATE" && runuser -u $USER_NAME -- env HOME=$STATE XDG_RUNTIME_DIR=/run/user/$uid \
@@ -131,6 +161,7 @@ install_user() {
   local uid i; uid=$(id -u $USER_NAME)
   for i in $(seq 30); do [ -S /run/user/$uid/bus ] && break; sleep 1; done
   [ -d /run/user/$uid ] || fail "/run/user/$uid did not appear (systemd-logind)"
+  install_delegation "$uid"
   if [ ! -d $PROJECTS ]; then
     install -d -m 755 "$(dirname $PROJECTS)"
     install -d -o $USER_NAME -g $USER_NAME -m 750 $PROJECTS
@@ -138,6 +169,28 @@ install_user() {
     echo "Note: $PROJECTS exists and belongs to $(stat -c %U $PROJECTS); giving it to $USER_NAME."
     chown -R $USER_NAME:$USER_NAME $PROJECTS
   fi
+}
+
+# install_delegation UID. The containers' limits need the cgroup controllers memory, cpu and pids
+# in the user's own systemd. Debian 13 (systemd 257) hands them over by itself: then nothing is
+# written. Where one is missing, the drop-in is written and the user's systemd started again (its
+# containers stop; the page starts them when needed). Still missing after that: said here, and
+# the server leaves that limit out.
+install_delegation() {
+  local uid=$1 cg missing
+  cg=${CGROUP_ROOT:-/sys/fs/cgroup}/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers
+  missing=$(controllers_missing "$cg")
+  [ -n "$missing" ] || return 0
+  if ! delegate_conf | cmp -s - "$DELEGATE_FILE"; then
+    install -d -m 755 "$(dirname "$DELEGATE_FILE")"
+    delegate_conf > "$DELEGATE_FILE"
+    systemctl daemon-reload
+    systemctl restart "user@$uid.service"
+    for _ in $(seq 30); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+    missing=$(controllers_missing "$cg")
+  fi
+  [ -z "$missing" ] ||
+    echo "Note: this system does not let $USER_NAME limit: $missing. The projects' containers run without that limit."
 }
 
 # The sources of the page or of the app, so llm-box can tell when the folder holds a newer version.
@@ -292,6 +345,9 @@ cmd_install() {
   build_image
   say 'Firewall and service'
   install_firewall
+  # Asked before the service starts: the server then removes the containers without limits.
+  local old
+  old=$(as_user podman ps -a --filter label=llm-box=agent --format '{{.Names}} {{index .Labels "llm-box.limits"}}' 2>/dev/null | without_limits) || true
   install_service
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page' >/dev/null || true
   if [ ! -s $STATE/account ]; then
@@ -321,6 +377,11 @@ cmd_install() {
   else
     echo '  No name and password yet, nobody can sign in: sudo llm-box password'
   fi
+  [ -z "$old" ] || cat <<EOF
+  New: each project's container is limited in memory, cores and processes. The containers made
+  before were removed and are made anew at their project's next start: $old.
+  What was installed in them outside the project folder is lost; files and conversations are kept.
+EOF
   cat <<EOF
   Not encrypted: fine on your own network, not on one you do not trust.
 What comes next: llm-box
@@ -404,7 +465,8 @@ cmd_remove() {
   if id $USER_NAME >/dev/null 2>&1; then
     as_user podman rm -a -f >/dev/null 2>&1 || true
   fi
-  rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT
+  rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT $DELEGATE_FILE
+  rmdir "$(dirname $DELEGATE_FILE)" 2>/dev/null || true
   remove_app
   systemctl daemon-reload
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page removed' >/dev/null || true

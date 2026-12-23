@@ -94,6 +94,39 @@ check 'serves on the loopback and the VPN' 2 "$(grep -o -- '--listen [0-9.:]*' <
 check 'uses the container image' 1 "$(grep -c -- '--image localhost/llm-box-agent' <<<"$line")"
 check 'no default model without the agent settings' 0 "$(grep -c -- '--default-model' <<<"$line")"
 
+# The limits of the containers: what the system must hand to the user's own systemd.
+check 'the drop-in hands over processes, memory and cores' '[Service]|Delegate=pids memory cpu' "$(delegate_conf | grep -v '^#' | paste -sd'|')"
+check 'it is a drop-in of every user manager' '/etc/systemd/system/user@.service.d/llm-box-delegate.conf' "$DELEGATE_FILE"
+echo 'cpuset cpu io memory pids' > "$t/cg-all"; echo 'memory pids' > "$t/cg-no-cpu"; echo 'cpuset io' > "$t/cg-none"
+check 'Debian 13 hands them over by itself' '' "$(controllers_missing "$t/cg-all")"
+check 'cpu missing' 'cpu' "$(controllers_missing "$t/cg-no-cpu")"
+check 'all missing (cpuset is not cpu)' 'memory cpu pids' "$(controllers_missing "$t/cg-none")"
+check 'no user manager: all missing' 'memory cpu pids' "$(controllers_missing "$t/none")"
+
+# install_delegation with stand-ins for the system: the user manager has BEFORE, and AFTER once
+# it is started again.
+deleg() ( # deleg BEFORE AFTER -> installs twice; prints what the person is told
+  CGROUP_ROOT=$t/cg DELEGATE_FILE=$t/etc/user@.service.d/llm-box-delegate.conf after=$2
+  cgdir=$CGROUP_ROOT/user.slice/user-990.slice/user@990.service
+  rm -rf "${t:?}/etc"; mkdir -p "$cgdir"; echo "$1" > "$cgdir/cgroup.controllers"; : > "$t/dcalls"
+  systemctl() { echo "systemctl $*" >> "$t/dcalls"; [ "$1" != restart ] || echo "$after" > "$cgdir/cgroup.controllers"; }
+  seq() { echo 1; }; sleep() { :; }
+  install_delegation 990; install_delegation 990
+)
+check 'where the system hands the controllers over, nothing is said' '' "$(deleg 'cpu memory pids' 'cpu memory pids')"
+check 'and nothing written or started again' '' "$(ls "$t/etc" 2>/dev/null; cat "$t/dcalls")"
+check 'cpu missing: the user manager gets it, nothing to say' '' "$(deleg 'memory pids' 'cpuset cpu io memory pids')"
+check 'the drop-in was written and the user manager started again, once for two installs' \
+  'systemctl daemon-reload|systemctl restart user@990.service' "$(paste -sd'|' "$t/dcalls")"
+check 'the file written is the drop-in' "$(delegate_conf)" "$(cat "$t/etc/user@.service.d/llm-box-delegate.conf")"
+check 'still missing after that: said at each install, which goes on' 2 "$(deleg 'memory pids' 'memory pids' | grep -c 'does not let llmbox limit: cpu\.')"
+check 'but the user manager is started again only once' 1 "$(grep -c restart "$t/dcalls")"
+check 'remove takes the drop-in away' 1 "$(declare -f cmd_remove | grep -c 'rm -f .*\$DELEGATE_FILE')"
+
+check 'containers from before the limits are named for the person' 'site my-app' \
+  "$(printf 'llmbox-site \nllmbox-new memory=4096m,cpus=8,pids=512\nllmbox-my-app\nother\n' | without_limits)"
+check 'none: nothing to say' '' "$(printf 'llmbox-new memory=4096m\n' | without_limits)"
+
 entry=$(app_entry)
 check 'the app in the menu starts the program installed' "Exec=$APP_BIN" "$(grep '^Exec=' <<<"$entry")"
 check 'the desktop knows the app by the name the program gives itself' 1 "$(grep -c "^const ID: &str = \"$APP_ID\";" "$here/../app/src/main.rs")"

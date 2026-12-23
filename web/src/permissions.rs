@@ -48,6 +48,7 @@ permissions! {
     Terminal "terminal" "use the terminal",
     Addresses "addresses" "change the local addresses a project may reach",
     Reset "reset" "reset a project's system",
+    Restore "restore" "restore a backup",
 }
 
 /// What the file says, as read at one moment.

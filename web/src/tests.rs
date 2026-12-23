@@ -1081,7 +1081,7 @@ async fn the_page_learns_what_is_allowed() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let all = |on: bool| {
         json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
-               "model": on, "terminal": on, "addresses": on, "reset": on})
+               "model": on, "terminal": on, "addresses": on, "reset": on, "restore": on})
     };
     assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
     permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");
@@ -1578,3 +1578,5 @@ async fn what_is_installed_in_a_project_outlives_a_change_of_its_settings() {
     assert_eq!(changes().last().unwrap(), "rmi llm-box-project:next");
     assert!(e.app.store.list().unwrap().is_empty());
 }
+
+mod backup;

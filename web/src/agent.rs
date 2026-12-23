@@ -7,14 +7,15 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{Notify, broadcast, mpsc},
+    sync::{Notify, broadcast, mpsc, oneshot},
 };
 
 use crate::{App, llama, sessions};
@@ -37,11 +38,29 @@ pub const ALLOWED: &[&str] = &[
     "switch_session",
 ];
 
+/// The page's own command for one waiting message (edit it, cancel it): `kind` ("steer" or
+/// "followUp"), `pos` in the list of that kind and `text`, as the page showed it. Pi has no
+/// command for it: the server does it with what Pi has, see `Agent::take_queued`.
+pub const TAKE_QUEUED: &str = "take_queued";
+/// The ids of the server's own commands for it; `MODEL_CMD_ID` has the same start.
+const TAKE_ID: &str = "llmbox-take-";
+const REQUEUE_ID: &str = "llmbox-requeue-";
+
 /// A page's command as it goes to Pi. `switch_session` names a file of the project's sessions
 /// folder (`session`), never a path: Pi would open any file it is given.
 pub fn check(text: &str, sessions_dir: &str) -> Result<Value, String> {
     let mut v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == TAKE_QUEUED {
+        let ok = matches!(v["kind"].as_str(), Some("steer" | "followUp"))
+            && v["pos"].is_u64()
+            && v["text"].as_str().is_some_and(|t| !t.is_empty());
+        return if ok {
+            Ok(v)
+        } else {
+            Err("take_queued needs the kind, pos and text of a waiting message".to_string())
+        };
+    }
     if !ALLOWED.contains(&kind) {
         return Err(format!("command '{kind}' is not allowed from the page"));
     }
@@ -75,6 +94,16 @@ pub struct Agent {
     models: Mutex<Vec<String>>,
     /// Why the server stopped it, said to the pages instead of the exit code.
     stopped_for: Mutex<Option<String>>,
+    /// One page's command at a time goes to Pi; taking a waiting message holds it from the
+    /// clearing of Pi's queue until the others are queued again, so that no other page's
+    /// message or cancellation falls in between.
+    turn: tokio::sync::Mutex<()>,
+    /// The clearing of the queue that `take_queued` waits for: its id, and where Pi's answer goes.
+    clearing: Mutex<Option<(String, oneshot::Sender<Value>)>>,
+    /// The waiting messages being queued again, by the id of their command, until Pi took them.
+    requeued: Mutex<HashMap<String, String>>,
+    requeue_answered: Notify,
+    take_count: AtomicU64,
 }
 
 impl Agent {
@@ -91,10 +120,127 @@ impl Agent {
     /// Checks a page's command and queues it for Pi. The error is for that page only.
     pub async fn send(&self, text: &str) -> Result<(), String> {
         let v = check(text, &self.sessions_dir)?;
+        let _turn = self.turn.lock().await;
+        if v["type"] == TAKE_QUEUED {
+            return self.take_queued(&v).await;
+        }
+        self.to_pi(&v).await
+    }
+
+    async fn to_pi(&self, cmd: &Value) -> Result<(), String> {
         self.input
-            .send(v.to_string())
+            .send(cmd.to_string())
             .await
             .map_err(|_| "the agent has stopped".to_string())
+    }
+
+    /// Takes one waiting message out of Pi's queue. Pi can only clear the whole queue, and its
+    /// answer holds what was really still waiting then (the agent may have taken some since the
+    /// page drew its list): the server clears it, leaves the one message out and queues the
+    /// others again, in their order and kind. Every page is told how it went (`llmbox_taken`):
+    /// `taken` is false when the agent already had the message, and nothing was changed.
+    async fn take_queued(&self, v: &Value) -> Result<(), String> {
+        let n = self.take_count.fetch_add(1, Ordering::SeqCst);
+        let id = format!("{TAKE_ID}{n}");
+        let (tx, rx) = oneshot::channel();
+        *self.clearing.lock().unwrap() = Some((id.clone(), tx));
+        let sent = self.to_pi(&json!({"id": id, "type": "clear_queue"})).await;
+        let answer = match sent {
+            Ok(()) => tokio::time::timeout(CLEAR_WAIT, rx).await.ok(),
+            Err(_) => None,
+        };
+        self.clearing.lock().unwrap().take();
+        let mut told =
+            json!({"type": "llmbox_taken", "id": v["id"], "text": v["text"], "taken": false});
+        match answer {
+            Some(Ok(a)) if a["success"] == true => {
+                let (taken, rest) = without(
+                    &a["data"],
+                    v["kind"].as_str().unwrap_or(""),
+                    v["pos"].as_u64().unwrap_or(0) as usize,
+                    v["text"].as_str().unwrap_or(""),
+                );
+                // While the agent works a prompt is queued, and starts a run if the agent has
+                // just finished; a bare follow_up would then wait for nothing. When the agent is
+                // idle (after Stop) the messages wait for the next one sent: they go on waiting.
+                // During a compaction Pi refuses prompts.
+                let queue_only =
+                    !self.running.load(Ordering::SeqCst) || self.compacting.load(Ordering::SeqCst);
+                // One after the other, each when Pi has answered for the one before: Pi queues a
+                // message a moment after it reads it, and neither their order nor the next page's
+                // command may depend on that.
+                for (i, (kind, text)) in rest.iter().enumerate() {
+                    let id = format!("{REQUEUE_ID}{n}-{i}");
+                    self.requeued
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), text.clone());
+                    let cmd = requeue(kind, text, queue_only, &id);
+                    if self.to_pi(&cmd).await.is_err() {
+                        self.requeue_failed(&id, "the agent has stopped");
+                        continue;
+                    }
+                    let _ = tokio::time::timeout(CLEAR_WAIT, async {
+                        while self.requeued.lock().unwrap().contains_key(&id) {
+                            self.requeue_answered.notified().await;
+                        }
+                    })
+                    .await;
+                }
+                told["taken"] = json!(taken);
+                told["left"] = json!(rest.len());
+            }
+            Some(Ok(a)) => told["error"] = a["error"].clone(),
+            _ => told["error"] = json!("the agent did not answer"),
+        }
+        let _ = self.events.send(told.to_string());
+        Ok(())
+    }
+
+    /// A waiting message Pi did not take back: the pages show its text, it is not lost unseen.
+    fn requeue_failed(&self, id: &str, error: &str) {
+        if let Some(text) = self.requeued.lock().unwrap().remove(id) {
+            let _ = self.events.send(
+                json!({"type": "llmbox_requeue_failed", "text": text, "error": error}).to_string(),
+            );
+        }
+    }
+
+    /// Pi's answers to the server's own commands for a waiting message.
+    fn watch_take(&self, line: &str) {
+        if !line.contains(TAKE_ID) && !line.contains(REQUEUE_ID) {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let (Some("response"), Some(id)) = (v["type"].as_str(), v["id"].as_str()) else {
+            return;
+        };
+        if id.starts_with(REQUEUE_ID) {
+            if v["success"] == true {
+                self.requeued.lock().unwrap().remove(id);
+            } else {
+                self.requeue_failed(id, v["error"].as_str().unwrap_or("unknown error"));
+            }
+            self.requeue_answered.notify_one();
+        } else if id.starts_with(TAKE_ID) {
+            let mut slot = self.clearing.lock().unwrap();
+            if slot.as_ref().is_some_and(|(want, _)| want == id) {
+                if let Some((_, tx)) = slot.take() {
+                    let _ = tx.send(v);
+                }
+            } else {
+                // Nobody waits for this answer any more: what Pi took out is shown, not lost.
+                drop(slot);
+                for (_, text) in without(&v["data"], "", 0, "").1 {
+                    let _ = self.events.send(
+                        json!({"type": "llmbox_requeue_failed", "text": text, "error": "the agent answered too late"})
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -113,6 +259,7 @@ impl Agent {
 
     /// Keeps track of what Pi does, from one of its records, before the pages get it.
     fn watch(&self, line: &str, app: &App) {
+        self.watch_take(line);
         match watched(line) {
             Some(Watched::Running(on)) => self.running.store(on, Ordering::SeqCst),
             Some(Watched::Compacting(on)) => self.compacting.store(on, Ordering::SeqCst),
@@ -126,6 +273,53 @@ impl Agent {
             }
             None => {}
         }
+    }
+}
+
+/// How long Pi may take to answer the clearing of its queue (it answers at once).
+const CLEAR_WAIT: Duration = Duration::from_secs(30);
+
+/// Pi's answer to `clear_queue` (`{steering: [..], followUp: [..]}`) without one message: whether
+/// it was there, and the others as (kind, text) in Pi's order. The message is the one of that
+/// kind with that text; of several with the same text, the nearest to `pos` (the agent takes
+/// messages from the front, so the page's position may be too high).
+fn without(
+    data: &Value,
+    kind: &str,
+    pos: usize,
+    text: &str,
+) -> (bool, Vec<(&'static str, String)>) {
+    let mut all = Vec::new();
+    let mut found: Option<(usize, usize)> = None;
+    for (k, key) in [("steer", "steering"), ("followUp", "followUp")] {
+        let texts = data[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        for (i, t) in texts.iter().filter_map(Value::as_str).enumerate() {
+            if k == kind
+                && t == text
+                && found.is_none_or(|(_, at)| i.abs_diff(pos) < at.abs_diff(pos))
+            {
+                found = Some((all.len(), i));
+            }
+            all.push((k, t.to_string()));
+        }
+    }
+    if let Some((at, _)) = found {
+        all.remove(at);
+    }
+    (found.is_some(), all)
+}
+
+/// The command that puts a waiting message back in Pi's queue.
+fn requeue(kind: &str, text: &str, queue_only: bool, id: &str) -> Value {
+    if queue_only {
+        let cmd = if kind == "steer" {
+            "steer"
+        } else {
+            "follow_up"
+        };
+        json!({"id": id, "type": cmd, "message": text})
+    } else {
+        json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": kind})
     }
 }
 
@@ -233,6 +427,11 @@ impl Agents {
             compacting: AtomicBool::new(false),
             models: Mutex::new(Vec::new()),
             stopped_for: Mutex::new(None),
+            turn: tokio::sync::Mutex::new(()),
+            clearing: Mutex::new(None),
+            requeued: Mutex::new(HashMap::new()),
+            requeue_answered: Notify::new(),
+            take_count: AtomicU64::new(0),
         });
         map.insert(project.to_string(), agent.clone());
         tokio::spawn(run(app.clone(), project.to_string(), agent.clone(), rx));
@@ -495,5 +694,88 @@ mod tests {
         );
         // Taking waiting messages back.
         assert!(check(r#"{"type":"clear_queue"}"#, "/s").is_ok());
+    }
+
+    #[test]
+    fn one_waiting_message_is_named_by_kind_place_and_text() {
+        let ok = r#"{"type":"take_queued","id":"c1","kind":"followUp","pos":1,"text":"b"}"#;
+        assert_eq!(check(ok, "/s").unwrap()["text"], "b");
+        for bad in [
+            r#"{"type":"take_queued","kind":"other","pos":1,"text":"b"}"#,
+            r#"{"type":"take_queued","kind":"steer","pos":-1,"text":"b"}"#,
+            r#"{"type":"take_queued","kind":"steer","pos":0,"text":""}"#,
+            r#"{"type":"take_queued","kind":"steer","pos":0}"#,
+        ] {
+            assert!(check(bad, "/s").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_other_waiting_messages_keep_their_order_and_kind() {
+        let rest = |v: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            v.iter().map(|(k, t)| (*k, t.to_string())).collect()
+        };
+        let data = json!({"steering": ["s1", "a"], "followUp": ["a", "b", "a", "c"]});
+        assert_eq!(
+            without(&data, "followUp", 1, "b"),
+            (
+                true,
+                rest(&[
+                    ("steer", "s1"),
+                    ("steer", "a"),
+                    ("followUp", "a"),
+                    ("followUp", "a"),
+                    ("followUp", "c")
+                ])
+            )
+        );
+        // The same text several times: the one of that kind nearest to the page's place.
+        assert_eq!(
+            without(&data, "followUp", 2, "a").1,
+            rest(&[
+                ("steer", "s1"),
+                ("steer", "a"),
+                ("followUp", "a"),
+                ("followUp", "b"),
+                ("followUp", "c")
+            ])
+        );
+        assert_eq!(
+            without(&data, "steer", 1, "a").1,
+            rest(&[
+                ("steer", "s1"),
+                ("followUp", "a"),
+                ("followUp", "b"),
+                ("followUp", "a"),
+                ("followUp", "c")
+            ])
+        );
+        // The agent took two messages meanwhile: the page's place is too high, the text decides.
+        let later = json!({"steering": [], "followUp": ["c", "d"]});
+        assert_eq!(
+            without(&later, "followUp", 3, "d"),
+            (true, rest(&[("followUp", "c")]))
+        );
+        // The agent took that very message: nothing is left out, nothing is sent in its place.
+        assert_eq!(
+            without(&later, "followUp", 0, "a"),
+            (false, rest(&[("followUp", "c"), ("followUp", "d")]))
+        );
+        assert_eq!(without(&json!({}), "steer", 0, "a"), (false, vec![]));
+
+        // While the agent works: a prompt that Pi queues, or starts with if the agent just ended.
+        assert_eq!(
+            requeue("followUp", "c", false, "x"),
+            json!({"id": "x", "type": "prompt", "message": "c", "streamingBehavior": "followUp"})
+        );
+        // Idle (after Stop) or compacting: only queued.
+        assert_eq!(
+            requeue("followUp", "c", true, "x"),
+            json!({"id": "x", "type": "follow_up", "message": "c"})
+        );
+        assert_eq!(
+            requeue("steer", "c", true, "x"),
+            json!({"id": "x", "type": "steer", "message": "c"})
+        );
     }
 }

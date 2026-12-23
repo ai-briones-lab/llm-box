@@ -47,6 +47,7 @@ const state = {
   sessions: {},      // project name -> its conversations, the most recent first
   unfolded: new Set(), // projects whose conversations show in the sidebar
   queue: [],         // messages sent while the agent works, until Pi hands them over
+  queueFocus: null,  // where the keyboard was in that list, while it is rebuilt
   working: [],       // projects whose agent works, as the server last said (asked every 15 s)
 };
 
@@ -337,7 +338,7 @@ async function selectProject(name) {
   state.filesPath = '';
   state.sessionFile = null;
   state.unfolded.add(name);
-  setQueue([]);
+  setQueue([], []);
   $('panel-btn').hidden = false;
   renderProjects();
   try { location.hash = encodeURIComponent(name); } catch (_) { /* ignore */ }
@@ -384,6 +385,7 @@ const options = {
     $('opt-form').classList.toggle('new', !p);
     $('opt-name').value = p ? p.name : '';
     $('opt-save').textContent = p ? 'Save' : 'Create';
+    this.resetRestore();
     this.askDelete(false);
     this.loadSystem();
     this.error('');
@@ -394,10 +396,13 @@ const options = {
     this.fill();
     $('options').hidden = false;
     if (!this.info) this.loadLimits();
+    if (!p && can('restore') && !this.restoreInfo) api('/api/restore').then((i) => { this.restoreInfo = i; this.fillBackup(); }).catch(() => {});
     if (p) $('opt-form').focus(); else $('opt-name').focus();
   },
   close() {
     if ($('options').hidden) return;
+    // An upload on its way is given up first; the dialog stays, to say so.
+    if (this.upload) { this.upload.abort(); return; }
     $('options').hidden = true;
     if (this.opener && this.opener.isConnected) this.opener.focus();
     else if (this.project) {
@@ -432,6 +437,100 @@ const options = {
     $('opt-net-hint').textContent = hint;
     this.limitsNote();
     this.fillAddresses();
+    this.fillBackup();
+  },
+
+  // ----- Backup of a project, and a new project from a backup -----
+  restoreInfo: null, // /api/restore: the largest backup the box takes
+  file: null,        // the backup chosen in "New project"
+  upload: null,      // its upload, while it lasts
+  restored: null,    // the name of the project just restored, while the dialog says what came back
+  resetRestore() {
+    this.file = this.restored = null;
+    $('opt-restore-file').value = '';
+    $('opt-form').classList.remove('restored');
+    $('opt-restored').hidden = true;
+    $('opt-restore-busy').hidden = true;
+    $('opt-cancel').textContent = 'Cancel';
+    $('opt-name').disabled = $('opt-save').disabled = false;
+  },
+  fillBackup() {
+    const p = this.project && projectOf(this.project), f = this.file, i = this.restoreInfo;
+    if (p) {
+      $('opt-backup').href = `/api/projects/${encodeURIComponent(p.name)}/backup`;
+      $('opt-backup-busy').hidden = !state.working.includes(p.name);
+    }
+    if (this.restored) $('opt-title').textContent = 'Project restored';
+    $('opt-form').classList.toggle('from-backup', !!f);
+    $('opt-restore-pick').hidden = !!f;
+    $('opt-restore-clear').hidden = !f || !!this.upload;
+    $('opt-restore-name').textContent = f ? `${f.name} (${humanSize(f.size)})` : '';
+    $('opt-restore-hint').textContent = (f
+      ? 'It becomes a new project, with the settings it had. Leave the name empty to give it the name it had.'
+      : 'A file made with “Download a backup” in a project\'s options. It becomes a new project: no project that exists is changed.')
+      + (i ? ` A backup may be up to ${humanSize(i.max_mb * 1048576)}.` : '');
+    if (!this.project && !this.restored) $('opt-save').textContent = f ? 'Restore' : 'Create';
+  },
+  chooseBackup(f) {
+    this.file = f || null;
+    this.error('');
+    // The name the file carries (NAME-2026-12-23.tar.gz), when none was typed.
+    const m = f && /^([a-z0-9][a-z0-9-]{0,39}?)(-\d{4}-\d\d-\d\d)?( ?\(\d+\))?\.(tar\.gz|tgz)$/.exec(f.name);
+    if (m && !$('opt-name').value.trim()) $('opt-name').value = m[1];
+    this.fillBackup();
+  },
+  restore() {
+    const name = $('opt-name').value.trim(), f = this.file, i = this.restoreInfo;
+    if (name && !this.validName(name)) return;
+    if (name && projectOf(name)) { this.error(`A project ${name} exists already: give the restored project another name.`); $('opt-name').focus(); return; }
+    if (i && f.size > i.max_mb * 1048576) { this.error(`This file is larger than the ${humanSize(i.max_mb * 1048576)} this box takes for a backup.`); return; }
+    this.error('');
+    const xhr = this.upload = new XMLHttpRequest(), bar = $('opt-restore-progress'), said = $('opt-restore-state');
+    const busy = (on) => {
+      if (!on) this.upload = null;
+      $('opt-restore-busy').hidden = !on;
+      $('opt-save').disabled = $('opt-name').disabled = on;
+      this.fillBackup();
+    };
+    const end = (text) => { busy(false); this.error(text); };
+    xhr.open('POST', '/api/restore' + (name ? '?name=' + encodeURIComponent(name) : ''));
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      bar.value = ev.loaded / ev.total;
+      said.textContent = ev.loaded < ev.total ? `Sending and unpacking: ${humanSize(ev.loaded)} of ${humanSize(ev.total)}` : 'Finishing…';
+    };
+    xhr.onerror = () => end('The backup did not reach the box (the connection was cut). Nothing was restored.');
+    xhr.onabort = () => end('The upload was given up. Nothing was restored.');
+    xhr.onload = async () => {
+      if (xhr.status === 401) { location.href = '/login'; return; }
+      if (xhr.status === 403) loadPermissions();
+      if (xhr.status !== 201) { end(xhr.responseText || xhr.status + ' ' + xhr.statusText); return; }
+      const r = JSON.parse(xhr.responseText);
+      await loadProjects();
+      busy(false);
+      this.showRestored(r);
+    };
+    bar.value = 0;
+    said.textContent = 'Sending…';
+    busy(true);
+    xhr.send(f);
+  },
+  showRestored(r) {
+    const n = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+    this.file = null;
+    this.restored = r.project.name;
+    $('opt-form').classList.add('restored');
+    $('opt-restored').hidden = false;
+    $('opt-restored-title').textContent = `Restored as ${r.project.name}`;
+    $('opt-restored-text').textContent = `${n(r.files, 'file', 'files')} (${humanSize(r.bytes)}) and ${n(r.conversations, 'conversation', 'conversations')} are back. `
+      + (r.project.internet ? 'As when the backup was made, its agent can reach the Internet. ' : '')
+      + (r.project.addresses.length ? `As then, it can reach ${n(r.project.addresses.length, 'local address', 'local addresses')} (${r.project.addresses.join(', ')}). ` : '')
+      + 'The tools that were installed in the project\'s container are not part of a backup: ask the agent to install them again when it needs them.';
+    $('opt-restored-notes').replaceChildren(...r.notes.map((t) => el('li', null, t)));
+    $('opt-save').textContent = 'Open the project';
+    $('opt-cancel').textContent = 'Close';
+    this.fillBackup();
+    $('opt-save').focus();
   },
 
   // ----- Local addresses: what the project may reach on the person's own network -----
@@ -689,6 +788,8 @@ const options = {
   },
   async save() {
     const button = $('opt-save');
+    if (this.restored) { const name = this.restored; this.close(); selectProject(name); return; }
+    if (!this.project && this.file) { this.restore(); return; }
     const lim = this.readLimits();
     if (!this.project) {
       const name = $('opt-name').value.trim();
@@ -741,6 +842,9 @@ $('opt-addr-new').addEventListener('input', () => options.addressError(''));
 $('opt-reset').addEventListener('click', () => options.askReset($('opt-reset-confirm').hidden));
 $('opt-reset-no').addEventListener('click', () => { options.askReset(false); $('opt-reset').focus(); });
 $('opt-reset-go').addEventListener('click', () => options.reset());
+$('opt-restore-pick').addEventListener('click', () => $('opt-restore-file').click());
+$('opt-restore-file').addEventListener('change', (ev) => options.chooseBackup(ev.target.files[0]));
+$('opt-restore-clear').addEventListener('click', () => { $('opt-restore-file').value = ''; options.chooseBackup(null); $('opt-restore-pick').focus(); });
 $('opt-delete').addEventListener('click', () => options.askDelete($('opt-delete-confirm').hidden));
 $('opt-delete-name').addEventListener('input', () => {
   $('opt-delete-go').disabled = $('opt-delete-name').value.trim() !== options.project;
@@ -753,7 +857,7 @@ $('opt-delete-name').addEventListener('keydown', (ev) => {
 $('opt-delete-go').addEventListener('click', () => options.remove());
 $('opt-close').addEventListener('click', () => options.close());
 $('opt-cancel').addEventListener('click', () => options.close());
-$('options').addEventListener('mousedown', (ev) => { if (ev.target === $('options')) options.close(); });
+$('options').addEventListener('mousedown', (ev) => { if (ev.target === $('options') && !options.upload) options.close(); });
 $('options').addEventListener('keydown', (ev) => trapTab($('opt-form'), ev));
 
 // ---------- The sidebar as a drawer (a phone) ----------
@@ -1080,6 +1184,7 @@ const chat = {
   retry: 0,
   timer: null,
   pending: {},        // request id -> command type
+  taking: {},         // id of a take_queued -> the waiting message it was sent for
   live: null,         // { el, blocks: {index: {kind, el, text, args}} } for the streaming assistant message
   tools: {},          // toolCallId -> details element
   hold: false,        // the internet switch is restarting the agent
@@ -1101,7 +1206,7 @@ const chat = {
     if (this.ws) { this.ws.onclose = null; this.ws.close(); this.ws = null; }
     this.project = null;
     setBusy(false);
-    setQueue([]);
+    setQueue([], []);
     showUsage(null);
     setComposer(false);
   },
@@ -1118,6 +1223,7 @@ const chat = {
     this.ws = ws;
     ws.onopen = () => {
       this.retry = 0;
+      this.taking = {};
       setConn('');
       setComposer(true);
       this.send({ type: 'get_state' });
@@ -1168,6 +1274,8 @@ const chat = {
     switch (rec.type) {
       case 'response': return this.onResponse(rec);
       case 'llmbox_status': return this.onStatus(rec);
+      case 'llmbox_taken': return this.onTaken(rec);
+      case 'llmbox_requeue_failed': sysLine(`A waiting message could not be put back (${rec.error}): ${rec.text}`, true); return;
       case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
       case 'agent_start': setBusy(true); waiting.start(); return;
       case 'agent_settled':
@@ -1176,7 +1284,7 @@ const chat = {
         if (this.project) loadSessions(this.project);
         return;
       // Pi's whole queue each time it changes: what was sent while the agent works.
-      case 'queue_update': setQueue([...(rec.steering || []), ...(rec.followUp || [])]); return;
+      case 'queue_update': setQueue(rec.steering, rec.followUp); return;
       case 'session_info_changed': if (this.project) loadSessions(this.project); return;
       case 'message_start': return this.onMessageStart(rec.message);
       case 'message_update': waiting.answers(); return this.onMessageUpdate(rec.assistantMessageEvent);
@@ -1191,6 +1299,30 @@ const chat = {
     }
   },
 
+  // One waiting message is taken out of the queue (to edit it, or to cancel it) by the server:
+  // Pi can only clear its whole queue, so the server clears it and queues the others again, in
+  // their order, from what Pi says was really still waiting (see take_queued in agent.rs).
+  // `take` is {kind, pos, text, edit}; without it, all are cancelled and come back here.
+  takeQueued(take) {
+    if (!take) { this.send({ type: 'clear_queue' }); return; }
+    const id = this.send({ type: 'take_queued', kind: take.kind, pos: take.pos, text: take.text });
+    if (id) this.taking[id] = take;
+  },
+  // How it went, said to every page; the one that asked acts on it.
+  onTaken(rec) {
+    if (state.queueFocus) state.queueFocus.need = Math.min(state.queueFocus.row + 1, rec.left || 0);
+    const take = this.taking[rec.id];
+    delete this.taking[rec.id];
+    delete this.pending[rec.id];
+    if (take) {
+      if (rec.error) sysLine(`The waiting message was not taken out: ${rec.error}`, true);
+      // The agent took it between this page's list and the click: it is in the conversation.
+      else if (!rec.taken) sysLine('That message was no longer waiting: the agent already has it.');
+      else if (take.edit) toComposer([take.text]);
+    }
+    placeQueueFocus();
+  },
+
   onResponse(rec) {
     const mine = rec.id && rec.id in this.pending;
     const kind = rec.command || this.pending[rec.id];
@@ -1200,14 +1332,9 @@ const chat = {
       return;
     }
     if (kind === 'clear_queue') {
-      const back = [...(rec.data?.steering || []), ...(rec.data?.followUp || [])].filter((t) => typeof t === 'string' && t);
-      setQueue([]);
-      // Only the page that cancelled gets the text back to edit.
-      if (mine && back.length) {
-        const t = $('input');
-        t.value = [...back, t.value].filter(Boolean).join('\n');
-        fitInput(); t.focus();
-      }
+      // Pi says the same to every page with an empty queue_update. Only the page that cancelled
+      // all gets the texts back to edit (a clearing by the server, for one message, is nobody's).
+      if (mine) toComposer([...queueTexts(rec.data?.steering), ...queueTexts(rec.data?.followUp)].map((q) => q.text));
       return;
     }
     // Another page changed the conversation: Pi is shared, follow it.
@@ -1577,30 +1704,95 @@ const waiting = {
 };
 
 // What was sent while the agent works, above the composer until Pi hands it to the model (when
-// the agent has finished). Pi takes them back all at once, not one by one: Cancel does that, and puts
-// their text back in the composer.
-function setQueue(items) {
-  state.queue = items.map((q) => (typeof q === 'string' ? q : messageText(q && (q.content ?? q.text)))).filter(Boolean);
+// the agent has finished). Each can be edited (it returns to the composer) or cancelled; the
+// others keep waiting in their order. Pi's queue is two lists, by kind: the messages that go in
+// at the agent's next step (steer) come before those that wait for its end (followUp).
+function queueTexts(items, kind) {
+  return (Array.isArray(items) ? items : [])
+    .map((q) => (typeof q === 'string' ? q : messageText(q && (q.content ?? q.text))))
+    .filter((t) => typeof t === 'string' && t)
+    .map((text, pos) => ({ text, kind, pos }));
+}
+function setQueue(steering, followUp) {
   const list = $('queued');
-  list.replaceChildren(...state.queue.map((text) => {
+  // The list is built anew each time, and through an empty one when a message is taken out:
+  // remember where the keyboard was in it.
+  if (list.contains(document.activeElement)) {
+    state.queueFocus = { act: document.activeElement.dataset.act, row: [...list.children].indexOf(document.activeElement.closest('li')) };
+  }
+  state.queue = [...queueTexts(steering, 'steer'), ...queueTexts(followUp, 'followUp')];
+  const many = state.queue.length > 1;
+  const button = (act, name, label, title) => {
+    const b = el('button', 'ghost queued-act');
+    b.type = 'button';
+    b.dataset.act = act;
+    b.title = title;
+    b.setAttribute('aria-label', label);
+    b.append(icon(name, true));
+    return b;
+  };
+  list.replaceChildren(...state.queue.map((q) => {
     const li = el('li', 'queued');
     const lbl = el('span', 'lbl');
     lbl.append(icon('clock', true), el('span', null, 'Waiting'));
-    const txt = el('span', 'txt', text);
-    txt.title = 'Sent when the agent has finished';
-    li.append(lbl, txt);
+    const txt = el('span', 'txt', q.text);
+    txt.title = q.kind === 'steer' ? 'Sent at the agent\'s next step' : 'Sent when the agent has finished';
+    const short = q.text.length > 60 ? q.text.slice(0, 60) + '…' : q.text;
+    const edit = button('edit', 'pen', `Edit waiting message: ${short}`, 'Take this message back into the box below to change it');
+    const drop = button('drop', 'x', `Cancel waiting message: ${short}`, 'Cancel this message');
+    edit.addEventListener('click', () => chat.takeQueued({ kind: q.kind, pos: q.pos, text: q.text, edit: true }));
+    drop.addEventListener('click', () => chat.takeQueued({ kind: q.kind, pos: q.pos, text: q.text, edit: false }));
+    li.append(lbl, txt, edit, drop);
     return li;
   }));
-  if (state.queue.length) {
-    const many = state.queue.length > 1;
-    const b = el('button', 'ghost queued-cancel');
+  if (many) {
+    const li = el('li', 'queued queued-all');
+    const b = el('button', 'ghost queued-cancel', 'Cancel all');
     b.type = 'button';
-    b.title = many ? 'Take all waiting messages back into the box below' : 'Take this message back into the box below';
-    b.append(icon('x', true), el('span', null, many ? 'Cancel all' : 'Cancel'));
-    b.addEventListener('click', () => chat.send({ type: 'clear_queue' }));
-    list.lastElementChild.append(b);
+    b.dataset.act = 'all';
+    b.title = 'Take all waiting messages back into the box below';
+    b.addEventListener('click', () => chat.takeQueued(null));
+    li.append(b);
+    list.append(li);
   }
   list.hidden = !state.queue.length;
+  placeQueueFocus();
+}
+// Puts the keyboard back in the list after it was rebuilt: on the line that took the place of the
+// one it was on, else on the last line, else in the composer. When one message is taken out, the
+// list passes through an empty one and the others return one by one: `need` (known once the
+// server has said how many return) is the number of lines to wait for, and a timer ends the wait.
+let queueFocusTimer = 0;
+function placeQueueFocus(now) {
+  const f = state.queueFocus;
+  if (!f) return;
+  if (!now) {
+    const taking = Object.keys(chat.taking).length > 0;
+    const enough = state.queue.length > f.row || (f.need != null && !taking && state.queue.length >= f.need);
+    if (!enough) {
+      clearTimeout(queueFocusTimer);
+      queueFocusTimer = setTimeout(() => placeQueueFocus(true), 1500);
+      return;
+    }
+  }
+  clearTimeout(queueFocusTimer);
+  state.queueFocus = null;
+  // Only when the rebuilding left the keyboard nowhere: not when the person went elsewhere.
+  if (document.activeElement && document.activeElement !== document.body) return;
+  const rows = [...$('queued').children];
+  const row = rows[Math.min(f.row, rows.length - 1)];
+  const b = row && (row.querySelector(`[data-act="${f.act}"]`) || row.querySelector('button'));
+  if (b) b.focus(); else if (!$('input').disabled) $('input').focus();
+}
+// Text that comes back from the queue, in front of what is being written.
+function toComposer(texts) {
+  if (!texts.length) return;
+  const t = $('input');
+  t.value = [...texts, t.value].filter(Boolean).join('\n');
+  fitInput();
+  state.queueFocus = null;
+  t.focus();
+  t.setSelectionRange(t.value.length, t.value.length);
 }
 
 // Under the composer: the state of the link to the project's agent, when there is something to say.
@@ -1648,6 +1840,7 @@ function usageLine(m) {
 const usage = {
   stats: null,     // Pi's get_session_stats
   messages: null,  // the messages in the context, asked for when the panel is open
+  system: {},      // conversation -> its instructions and tools in tokens, as last worked out
   req: null,       // id of that get_messages request (answered here, not drawn in the chat)
   open: false,
 };
@@ -1682,16 +1875,18 @@ function messagePart(m) {
 }
 
 // The total is measured by the model (Pi's contextUsage). The instructions are what the first
-// answer since the last summary read beyond the messages before it; the rest is shared between
-// the messages in proportion to their size.
-function usageParts(total, messages) {
+// answer written since the last summary read beyond the messages before it; the rest is shared
+// between the messages in proportion to their size. After a summary Pi keeps some older messages:
+// an answer among them still carries what it read before the summary, so only an answer newer
+// than the summary counts, and until there is one the figure of before is kept.
+function usageParts(total, messages, known) {
   const est = [];
-  let since = 0;
-  messages.forEach((m, i) => { if (m.role === 'compactionSummary') since = i; });
+  let summary = null;
+  for (const m of messages) if (m.role === 'compactionSummary') summary = m;
   let system = null;
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    if (m.role === 'assistant' && i > since && m.usage && (m.usage.input || m.usage.cacheRead)) {
+  for (const m of messages) {
+    const fresh = !summary || (m.timestamp || 0) > (summary.timestamp || 0);
+    if (m.role === 'assistant' && fresh && m.usage && (m.usage.input || m.usage.cacheRead)) {
       const before = est.reduce((a, [, n]) => a + n, 0);
       system = Math.max(0, m.usage.input + (m.usage.cacheRead || 0) + (m.usage.cacheWrite || 0) - before);
       break;
@@ -1699,6 +1894,7 @@ function usageParts(total, messages) {
     const p = messagePart(m);
     if (p) est.push(p);
   }
+  if (system == null && known != null) system = known;
   const all = messages.map(messagePart).filter(Boolean);
   const sum = all.reduce((a, [, n]) => a + n, 0);
   if (total == null) total = (system || 0) + sum;
@@ -1734,7 +1930,9 @@ function renderUsagePanel() {
   const model = state.models[state.currentModel];
   const compactAt = model && model.compact_at;
   const total = c.tokens;
-  const parts = usageParts(total, usage.messages || []);
+  const conv = `${state.current}/${state.sessionFile}`;
+  const parts = usageParts(total, usage.messages || [], usage.system[conv]);
+  if (parts.system >= 1) usage.system[conv] = parts.system;
   const used = total ?? Object.values(parts).reduce((a, b) => a + b, 0);
   const pc = (n) => `${(100 * n / win).toFixed(1)}%`;
 
@@ -1760,10 +1958,12 @@ function renderUsagePanel() {
     const name = el('td', 'up-name');
     name.append(el('span', `sw p-${cls}`), document.createTextNode(label));
     if (hint) name.title = hint;
-    tr.append(name, el('td', 'num', fmtInt(n)), el('td', 'num', pc(n)));
+    // Not worked out yet (just after a summary, on a page opened since): said, not shown as 0.
+    if (n == null) tr.append(name, el('td', 'num', '?'), el('td', 'num', ''));
+    else tr.append(name, el('td', 'num', fmtInt(n)), el('td', 'num', pc(n)));
     rows.append(tr);
   };
-  for (const [k, label, hint] of USAGE_PARTS) if (parts[k] >= 1 || k === 'system') row(k, label, parts[k], hint);
+  for (const [k, label, hint] of USAGE_PARTS) if (parts[k] >= 1 || k === 'system') row(k, label, k === 'system' && !(parts[k] >= 1) ? null : parts[k], hint);
   if (reserve) row('reserve', 'Room kept for the summary', reserve, 'the model needs it to write the summary and its next answer');
   row('free', 'Free space', Math.max(0, win - reserve - used));
 
@@ -1942,7 +2142,8 @@ function humanSize(n) {
   if (n == null) return '';
   if (n < 1024) return n + ' B';
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1048576).toFixed(1) + ' MB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(1) + ' GB';
 }
 // A file's text, under the list.
 async function showFile(path, size) {

@@ -18,6 +18,7 @@
 set -uo pipefail
 
 CONF=${LLM_BOX_CONF:-/etc/llm-box/llm-box.conf}
+LIB=${LLM_BOX_LIB:-/usr/local/lib/llm-box}
 INI=${LLM_BOX_INI:-/etc/llm-box/models.ini}
 LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
 EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
@@ -348,8 +349,11 @@ cmd_vpn() {
 main() {
   case ${1:-} in
     ''|help|-h|--help) steps ;;
-    # bin/model, next to this file in the folder and once installed.
-    list|get|load|unload|rm|reload|status|ask) exec "$(dirname "$(readlink -f "$0")")/model" "$@" ;;
+    # The work is in bin/model: next to this file in the folder, in $LIB once installed. It is
+    # not a command of its own.
+    list|get|load|unload|rm|reload|status|ask)
+      local m; m="$(dirname "$(readlink -f "$0")")/model"; [ -x "$m" ] || m=$LIB/model
+      exec "$m" "$@" ;;
     report) need report.sh; as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
     web) as_root "$@"; shift; cmd_web "$@" ;;
     app) as_root "$@"; shift; cmd_app "$@" ;;

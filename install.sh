@@ -12,6 +12,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LLAMA_ROOT=/opt/llama.cpp
 LLM_HOME=/srv/llm
 CONF_DIR=/etc/llm-box
+BIN_DIR=/usr/local/bin
+LIB_DIR=/usr/local/lib/llm-box
 PORT=9931
 # A web page open in a browser on this machine (or on one with an SSH tunnel to the port) can send
 # requests to 127.0.0.1, and llama.cpp answers any site unless told otherwise. 'localhost' leaves
@@ -236,7 +238,7 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-  install -m 755 "$HERE/bin/model" /usr/local/bin/model
+  install_model_script
   systemctl daemon-reload
   systemctl enable llama.service
   if [ -z "$REBOOT_NEEDED" ]; then systemctl restart llama.service; fi
@@ -288,12 +290,21 @@ install_agent() {
 # web.sh), the agent's first model, and the options of this install for llm-box update. The
 # file's date also tells it whether the machine restarted since this install.
 install_guide() {
-  install -m 755 "$HERE/bin/llm-box" /usr/local/bin/llm-box
+  install -m 755 "$HERE/bin/llm-box" "$BIN_DIR/llm-box"
+  remove_model_command
   {
     printf 'CHECKOUT=%q\nFIRST_MODEL=%q\n' "$HERE" "$(default_model)"
     echo "INSTALL_ARGS=(${ARGS[*]@Q})"
     [ -z "${LLAMA_TAG:-}" ] || printf 'LLAMA_TAG=%q\n' "$LLAMA_TAG"
   } > "$CONF_DIR/llm-box.conf"
+}
+
+# bin/model does the work of llm-box list, get, load...: it goes beside the commands, not among
+# them. Earlier versions installed it as the command "model": that one is taken away.
+install_model_script() { install -D -m 755 "$HERE/bin/model" "$LIB_DIR/model"; }
+# After the new llm-box is in place: the old one looks for "model" next to itself.
+remove_model_command() {
+  if grep -qs 'llm-box' "$BIN_DIR/model"; then rm -f "$BIN_DIR/model"; fi
 }
 
 # An installed page (web.sh) gets the firewall table of this version: llm-box update runs this

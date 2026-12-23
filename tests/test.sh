@@ -28,6 +28,17 @@ touch "$ft/web-firewall.nft"
 check 'with the page, the install (so llm-box update) brings its firewall table up to date' 'web.sh firewall' "$(HERE=$ft CONF_DIR=$ft; refresh_web_firewall; cat "$ft/calls")"
 rm -rf "$ft"
 
+# "model" is not a command any more: it is installed beside the commands, and an old one is removed.
+mc=$(mktemp -d); mkdir "$mc/bin"; cp bin/model "$mc/bin/model"; echo '#!/bin/sh' > "$mc/bin/other"
+(BIN_DIR=$mc/bin LIB_DIR=$mc/lib; install_model_script; remove_model_command; BIN_DIR=$mc/bin/other-dir; remove_model_command)
+check 'the install puts the model script beside the commands and removes the old command' 'lib/model: bin/other' \
+  "$(cd "$mc" && [ -x lib/model ] && echo "lib/model: $(echo bin/*)")"
+cp bin/llm-box "$mc/bin/llm-box"; printf '#!/bin/sh\necho "model $*"\n' > "$mc/lib/model"
+check 'llm-box list finds it there' 'model list' "$(LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none "$mc/bin/llm-box" list)"
+echo 'someone else' > "$mc/bin/model"; (BIN_DIR=$mc/bin; remove_model_command)
+check 'a model command that is not ours stays' 1 "$(ls "$mc/bin/model" | wc -l)"
+rm -rf "$mc"
+
 drm=$(mktemp -d); mkdir -p "$drm/card0/device" "$drm/card1/device"
 echo 17163091968 > "$drm/card1/device/mem_info_vram_total"
 check 'the memory of an AMD card is read from the kernel driver' 16 "$(PATH=/nonexistent:$PATH SYS_DRM=$drm gpu_vram_gb)"

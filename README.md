@@ -141,7 +141,8 @@ llm-box rm unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 llm-box status
 ```
 
-These commands were first called `model list`, `model get`...: that form still works.
+These commands were first called `model list`, `model get`...: the command `model` is gone, an
+update removes it.
 
 Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models.ini`, then
 `llm-box reload`.

@@ -5,6 +5,7 @@
 mod agent;
 mod auth;
 mod boxmodel;
+mod limits;
 mod llama;
 mod projects;
 mod relay;
@@ -77,6 +78,8 @@ enum Command {
 pub struct App {
     pub store: Store,
     pub runtime: Runtime,
+    /// What a project's limits are checked against and sized from.
+    pub machine: limits::Machine,
     pub keys: Keys,
     /// Read at each request, so `set-account` applies without a restart.
     pub account_file: PathBuf,
@@ -142,6 +145,11 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
     std::fs::create_dir_all(&args.state)?;
     let keys = Keys::load_or_create(&args.state.join("key"))?;
     let model = Arc::new(boxmodel::BoxModel::load(args.state.join("model")));
+    let machine = limits::Machine::detect();
+    let store = Store {
+        root: args.projects.clone(),
+        state: args.state.clone(),
+    };
     let runtime = if args.runtime == "local" {
         Runtime::Local {
             router: args.router.clone(),
@@ -158,14 +166,16 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
             program: args.podman.clone(),
             image: args.image.clone(),
             socket_dir,
+            machine,
+            cgroup_root: "/sys/fs/cgroup".into(),
+            notes: Default::default(),
         })
     };
+    runtime.remove_containers_with_other_limits(&store).await;
     Ok(App {
-        store: Store {
-            root: args.projects.clone(),
-            state: args.state.clone(),
-        },
+        store,
         runtime,
+        machine,
         keys,
         account_file: args.state.join("account"),
         login_gate: tokio::sync::Mutex::new(()),
@@ -381,10 +391,15 @@ async fn static_file(Path(file): Path<String>) -> Response {
     }
 }
 
+/// `limits`: what the project's container may use (null without containers); `own_limits`:
+/// those of them the project holds itself, the others follow the machine.
 async fn project_json(app: &App, name: &str) -> serde_json::Value {
+    let settings = app.store.settings(name);
     json!({
         "name": name,
-        "internet": app.store.settings(name).internet,
+        "internet": settings.internet,
+        "limits": app.runtime.limits(&settings),
+        "own_limits": settings.limits,
         "running": app.runtime.is_running(name).await,
     })
 }
@@ -414,6 +429,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
         &p.name,
         Settings {
             internet: p.internet,
+            ..Default::default()
         },
     ) {
         Ok(()) => (StatusCode::CREATED, Json(project_json(&app, &p.name).await)).into_response(),
@@ -421,9 +437,12 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
     }
 }
 
+/// What is absent stays as it is. `limits` replaces the project's own limits as a whole:
+/// a value left out of it follows the machine again, `{}` gives all three back to the machine.
 #[derive(Deserialize)]
 struct ProjectUpdate {
-    internet: bool,
+    internet: Option<bool>,
+    limits: Option<limits::LimitsRequest>,
 }
 
 async fn update_project(
@@ -436,18 +455,23 @@ async fn update_project(
     }
     let before = app.store.settings(&name);
     let after = Settings {
-        internet: u.internet,
+        internet: u.internet.unwrap_or(before.internet),
+        limits: u.limits.map_or(before.limits, Into::into),
     };
+    if let Err(e) = app.machine.validate(&after.limits) {
+        return text(StatusCode::BAD_REQUEST, format!("limits: {e}"));
+    }
     if before != after {
         if let Err(e) = app.store.save_settings(&name, after) {
             return io_error(e);
         }
-        // The network is fixed when a container is created: make a new one.
+        // The network and the limits are fixed when a container is created: make a new one.
+        // What the agent installed in it outside the project folder is lost.
         let was_running = app.runtime.is_running(&name).await;
-        let why = if u.internet {
-            "internet turned on, restarting"
-        } else {
-            "internet turned off, restarting"
+        let why = match (before.internet, after.internet) {
+            (false, true) => "internet turned on, restarting",
+            (true, false) => "internet turned off, restarting",
+            _ => "limits changed, restarting",
         };
         app.agents.restart(&name, why);
         if let Err(e) = app.runtime.recreate_on_next_start(&name).await {

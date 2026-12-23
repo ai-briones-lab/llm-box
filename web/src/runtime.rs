@@ -2,17 +2,28 @@
 //! Where a project's agent and terminal run: in its Podman container, or (for development and
 //! tests, where there is no Podman) directly in the project folder.
 
-use std::{io, path::PathBuf};
+use std::{
+    collections::HashMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use tokio::process::Command;
 
-use crate::projects::{Settings, Store};
+use crate::{
+    limits::{Limits, Machine, Resolved},
+    projects::{Settings, Store},
+};
 
 /// The router's address seen from inside a container: the container's own relay to the
 /// server's Unix socket.
 pub const ROUTER_IN_CONTAINER: &str = "http://127.0.0.1:9931";
 pub const AGENT_DIR_IN_CONTAINER: &str = "/root/.pi/agent";
 pub const WORK_DIR_IN_CONTAINER: &str = "/work";
+/// The label that holds the limits a container was created with (`Limits::label`).
+pub const LIMITS_LABEL: &str = "llm-box.limits";
+const CONTAINER_PREFIX: &str = "llmbox-";
 
 #[derive(Clone, Debug)]
 pub enum Runtime {
@@ -26,6 +37,21 @@ pub struct Podman {
     pub image: String,
     /// Holds `router.sock`, mounted read-only in every container at /run/llm-box.
     pub socket_dir: PathBuf,
+    /// What the limits of the containers are sized from.
+    pub machine: Machine,
+    /// /sys/fs/cgroup: where the controllers handed to this user's systemd are read.
+    pub cgroup_root: PathBuf,
+    pub notes: Arc<Notes>,
+}
+
+/// What the server has to say once, shared by every copy of the runtime.
+#[derive(Debug, Default)]
+pub struct Notes {
+    /// Projects whose container was made anew because its limits changed, and what to tell
+    /// the person at the agent's next start.
+    remade: Mutex<HashMap<String, String>>,
+    /// The controllers last reported missing, so the log says it once and not at each start.
+    missing: Mutex<Option<String>>,
 }
 
 /// A command to run for a project, before choosing pipes or a terminal.
@@ -52,16 +78,19 @@ impl Spec {
 }
 
 pub fn container_name(project: &str) -> String {
-    format!("llmbox-{project}")
+    format!("{CONTAINER_PREFIX}{project}")
 }
 
 impl Podman {
-    /// `podman run` arguments for a project's container.
+    /// `podman run` arguments for a project's container. `limits` are written on it as a label,
+    /// and enforced unless `enforce` is off (the second try, when Podman refused them).
     pub fn run_args(
         &self,
         store: &Store,
         project: &str,
         settings: Settings,
+        limits: &Limits,
+        enforce: bool,
     ) -> io::Result<Vec<String>> {
         let work = store.project_dir(project)?;
         let agent = store.agent_dir(project);
@@ -71,6 +100,13 @@ impl Podman {
         a.extend(["--hostname".into(), project.to_string()]);
         a.extend(["--network".into(), network.into()]);
         a.extend(["--label".into(), "llm-box=agent".into()]);
+        a.extend([
+            "--label".into(),
+            format!("{LIMITS_LABEL}={}", limits.label()),
+        ]);
+        if enforce {
+            a.extend(limits.run_args());
+        }
         a.extend([
             "-v".into(),
             format!("{}:{WORK_DIR_IN_CONTAINER}:Z", work.display()),
@@ -105,6 +141,141 @@ impl Podman {
             .args(args)
             .kill_on_drop(true)
             .output()
+            .await
+    }
+
+    /// The cgroup controllers that can limit this user's containers: a limit whose controller
+    /// is missing would make `podman run` fail. Rootless Podman has the user's own systemd
+    /// make each container's cgroup, so what counts is what that systemd was handed; `podman
+    /// info` looks at the cgroup of the server instead (its system service), and is asked only
+    /// where there is no user manager. None when neither says.
+    async fn controllers(&self) -> Option<Vec<String>> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self").ok()?.uid();
+        if let Some(c) = crate::limits::user_manager_controllers(&self.cgroup_root, uid) {
+            return Some(c);
+        }
+        let out = self
+            .podman(&["info", "--format", "{{json .Host.CgroupControllers}}"])
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        serde_json::from_slice::<Option<Vec<String>>>(&out.stdout)
+            .ok()
+            .map(Option::unwrap_or_default)
+    }
+
+    /// The limits a container of this project gets on this machine now: the project's or the
+    /// machine's, less those Podman cannot enforce here (said once in the log). None when
+    /// Podman does not say what it can enforce.
+    async fn enforced(&self, settings: &Settings) -> Option<Limits> {
+        let controllers = self.controllers().await?;
+        let limits = self
+            .machine
+            .resolve(&settings.limits)
+            .enforced_with(&controllers);
+        let missing = [
+            (limits.memory_mb.is_none(), "memory"),
+            (limits.cpus.is_none(), "cpu"),
+            (limits.pids.is_none(), "pids"),
+        ]
+        .iter()
+        .filter(|(absent, _)| *absent)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(", ");
+        let mut said = self.notes.missing.lock().unwrap();
+        if said.as_deref() != Some(missing.as_str()) {
+            if !missing.is_empty() {
+                eprintln!(
+                    "llm-box-web: no cgroup controller for {missing} is delegated to this user: the projects' containers run without that limit (sudo ./web.sh sets the delegation up)"
+                );
+            } else if said.is_some() {
+                eprintln!("llm-box-web: memory, cpu and pids can be limited again");
+            }
+            *said = Some(missing);
+        }
+        Some(limits)
+    }
+
+    /// The limits written on an existing container; empty on one from before there were any.
+    async fn limits_label(&self, name: &str) -> Option<String> {
+        let format = format!("{{{{index .Config.Labels \"{LIMITS_LABEL}\"}}}}");
+        let out = self
+            .podman(&["container", "inspect", "-f", &format, name])
+            .await
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Removes the project's container when it was created with other limits than it gets
+    /// now, and keeps a note for the person: what was installed in it is lost. The next start
+    /// creates it. Left alone when Podman does not answer: better old limits than a lost container.
+    async fn remove_if_limits_changed(&self, store: &Store, project: &str) -> bool {
+        let name = container_name(project);
+        let (Some(now), Some(had)) = (
+            self.enforced(&store.settings(project)).await,
+            self.limits_label(&name).await,
+        ) else {
+            return false;
+        };
+        if had == now.label() {
+            return false;
+        }
+        if let Err(e) = self
+            .checked(&["rm", "-f", "-t", "3", &name].map(String::from))
+            .await
+        {
+            eprintln!("[{project}] {e}");
+            return false;
+        }
+        let what = match (had.is_empty(), now.is_empty()) {
+            (_, true) => "without limits".to_string(),
+            (true, false) => format!("now with limits ({})", now.describe()),
+            (false, false) => format!("with new limits ({})", now.describe()),
+        };
+        eprintln!("[{project}] container removed, to be created again {what}: it had '{had}'");
+        self.notes.remade.lock().unwrap().insert(
+            project.to_string(),
+            format!(
+                "The container of this project was made anew, {what}. What was installed in it outside the project folder is gone; the project's files and conversations are kept."
+            ),
+        );
+        true
+    }
+
+    /// Creates and starts the project's container, with its limits. If Podman refuses them
+    /// (a kernel or a Podman that differs from what this was tried on), the container is
+    /// created without: a project that does not start is worse than one without limits.
+    async fn create(&self, store: &Store, project: &str) -> io::Result<()> {
+        let settings = store.settings(project);
+        let limits = match self.enforced(&settings).await {
+            Some(l) => l,
+            None => self
+                .machine
+                .resolve(&settings.limits)
+                .enforced_with(&["memory", "cpu", "pids"].map(String::from)),
+        };
+        std::fs::create_dir_all(store.agent_dir(project))?;
+        let first = self
+            .checked(&self.run_args(store, project, settings, &limits, true)?)
+            .await;
+        let Err(e) = first else { return Ok(()) };
+        if limits.is_empty() {
+            return Err(e);
+        }
+        eprintln!(
+            "[{project}] {e}; creating the container again without its limits ({})",
+            limits.label()
+        );
+        let _ = self
+            .podman(&["rm", "-f", "-t", "3", &container_name(project)])
+            .await;
+        self.checked(&self.run_args(store, project, settings, &limits, false)?)
             .await
     }
 
@@ -147,7 +318,9 @@ impl Runtime {
         }
     }
 
-    /// Starts the project's container if needed (creating it the first time).
+    /// Starts the project's container if needed, creating it the first time, and again when
+    /// it was created with other limits than the project has now. A running container is left
+    /// as it is: someone may be working in it.
     pub async fn ensure_running(&self, store: &Store, project: &str) -> io::Result<()> {
         let Runtime::Podman(p) = self else {
             return Ok(());
@@ -161,12 +334,66 @@ impl Runtime {
             .await?
             .status
             .success();
-        if exists {
+        if exists && !p.remove_if_limits_changed(store, project).await {
             p.checked(&["start".into(), name]).await
         } else {
-            std::fs::create_dir_all(store.agent_dir(project))?;
-            p.checked(&p.run_args(store, project, store.settings(project))?)
-                .await
+            p.create(store, project).await
+        }
+    }
+
+    /// When the server starts, nobody is at work in a container yet (agents and terminals
+    /// are the server's own children): the moment to remove every container created with
+    /// other limits than its project has now, running or not. Each is created again at its
+    /// project's next start.
+    pub async fn remove_containers_with_other_limits(&self, store: &Store) {
+        let Runtime::Podman(p) = self else {
+            return;
+        };
+        let out = p
+            .podman(&[
+                "ps",
+                "-a",
+                "--filter",
+                "label=llm-box=agent",
+                "--format",
+                "{{.Names}}",
+            ])
+            .await;
+        let names = match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Ok(o) => {
+                let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                eprintln!("llm-box-web: the containers' limits were not checked: {e}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("llm-box-web: the containers' limits were not checked: {e}");
+                return;
+            }
+        };
+        for name in names.lines() {
+            let Some(project) = name.trim().strip_prefix(CONTAINER_PREFIX) else {
+                continue;
+            };
+            if store.project_dir(project).is_ok() {
+                p.remove_if_limits_changed(store, project).await;
+            }
+        }
+    }
+
+    /// What to tell the person once when the project's container was made anew for its limits.
+    pub fn remade_note(&self, project: &str) -> Option<String> {
+        let Runtime::Podman(p) = self else {
+            return None;
+        };
+        p.notes.remade.lock().unwrap().remove(project)
+    }
+
+    /// The limits of a project's container; none without containers.
+    pub fn limits(&self, settings: &Settings) -> Option<Resolved> {
+        match self {
+            Runtime::Local { .. } => None,
+            Runtime::Podman(p) => Some(p.machine.resolve(&settings.limits)),
         }
     }
 
@@ -198,6 +425,8 @@ impl Runtime {
         let Runtime::Podman(p) = self else {
             return Ok(());
         };
+        // Asked for by the person (a setting changed, a new name): nothing more to tell them.
+        p.notes.remade.lock().unwrap().remove(project);
         p.podman(&["rm", "-f", "-t", "3", &container_name(project)])
             .await
             .map(|_| ())
@@ -296,8 +525,313 @@ mod tests {
             program: "podman".into(),
             image: "llm-box-agent".into(),
             socket_dir: t.path().join("run"),
+            machine: Machine {
+                memory_mb: 15921,
+                cpus: 16,
+            },
+            // No user manager there: the stand-in Podman is asked.
+            cgroup_root: t.path().join("cgroup"),
+            notes: Default::default(),
         };
         (t, store, podman)
+    }
+
+    /// What the machine of `setup` gives a project by default, every controller delegated.
+    fn limits() -> Limits {
+        Limits {
+            memory_mb: Some(4096),
+            cpus: Some(8),
+            pids: Some(512),
+        }
+    }
+
+    /// A stand-in Podman: writes each call in `log`, answers `info` with the controllers in
+    /// the file `controllers` (fails without it), `inspect -f {{index .Config.Labels ...}}`
+    /// with the file `label`, `ps` with `llmbox-demo`, says the container exists when `label`
+    /// does and is running when the file `running` does, and refuses `run` with `--memory`
+    /// when the file `refuse` exists.
+    fn fake_podman(t: &tempfile::TempDir, podman: &mut Podman) -> PathBuf {
+        let d = t.path().display();
+        let fake = t.path().join("podman.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> {d}/log
+case "$1 $2" in
+  info*) cat {d}/controllers 2>/dev/null || exit 1 ;;
+  "container exists") [ -e {d}/label ] ;;
+  "container inspect") case "$4" in *Running*) [ -e {d}/running ] && echo true || echo false ;; *) cat {d}/label ;; esac ;;
+  ps*) echo llmbox-demo; echo llmbox-gone; echo other ;;
+  rm*) rm -f {d}/label {d}/running ;;
+  run*) case "$*" in *--memory*) [ ! -e {d}/refuse ] || {{ echo 'crun: no memory controller' >&2; exit 126; }} ;; esac
+        echo made > {d}/label; touch {d}/running ;;
+  start*) touch {d}/running ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        podman.program = fake.display().to_string();
+        t.path().join("log")
+    }
+
+    /// The calls that change something: the first word of each, with the limits of a `run`.
+    fn changes(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| ["run ", "rm ", "start "].iter().any(|p| l.starts_with(p)))
+            .map(|l| {
+                let words: Vec<&str> = l.split(' ').collect();
+                let mut out = vec![words[0]];
+                if words[0] == "run" {
+                    out.extend(
+                        words
+                            .iter()
+                            .filter(|w| {
+                                ["--memory", "--cpus", "--pids-limit"].contains(w)
+                                    || w.starts_with(LIMITS_LABEL)
+                            })
+                            .copied(),
+                    );
+                }
+                out.join(" ")
+            })
+            .collect()
+    }
+
+    const ALL: &str = r#"["cpuset","cpu","io","memory","pids"]"#;
+    const LABEL: &str = "memory=4096m,cpus=8,pids=512";
+
+    #[test]
+    fn container_gets_its_limits_and_a_label_that_tells_them() {
+        let (_t, store, podman) = setup();
+        let args = podman
+            .run_args(&store, "demo", Settings::default(), &limits(), true)
+            .unwrap();
+        assert_eq!(after(&args, "--memory"), vec!["4096m"]);
+        assert_eq!(after(&args, "--memory-swap"), vec!["4096m"]);
+        assert_eq!(after(&args, "--cpus"), vec!["8"]);
+        assert_eq!(after(&args, "--pids-limit"), vec!["512"]);
+        assert_eq!(
+            after(&args, "--label"),
+            vec![
+                "llm-box=agent",
+                "llm-box.limits=memory=4096m,cpus=8,pids=512"
+            ]
+        );
+        let image = args.iter().position(|a| a == "llm-box-agent").unwrap();
+        let cpus = args.iter().position(|a| a == "--cpus").unwrap();
+        assert!(cpus < image, "options come before the image");
+
+        // The cpu controller is not delegated: no --cpus, and the label says so.
+        let no_cpu = Limits {
+            cpus: None,
+            ..limits()
+        };
+        let args = podman
+            .run_args(&store, "demo", Settings::default(), &no_cpu, true)
+            .unwrap();
+        assert!(after(&args, "--cpus").is_empty());
+        assert_eq!(after(&args, "--memory"), vec!["4096m"]);
+        assert_eq!(
+            after(&args, "--label")[1],
+            "llm-box.limits=memory=4096m,pids=512"
+        );
+
+        // The second try after Podman refused the limits: none, the label stays.
+        let args = podman
+            .run_args(&store, "demo", Settings::default(), &limits(), false)
+            .unwrap();
+        assert!(!args.iter().any(|a| {
+            ["--memory", "--memory-swap", "--cpus", "--pids-limit"].contains(&a.as_str())
+        }));
+        assert_eq!(after(&args, "--label").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_container_is_created_with_the_machine_s_limits() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log),
+            [format!(
+                "run {LIMITS_LABEL}={LABEL} --memory --cpus --pids-limit"
+            )]
+        );
+        assert_eq!(rt.remade_note("demo"), None, "nothing was lost");
+        // Running: left alone.
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(changes(&log).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_container_from_before_the_limits_is_made_anew_once() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        std::fs::write(t.path().join("label"), "\n").unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log),
+            [
+                "rm".to_string(),
+                format!("run {LIMITS_LABEL}={LABEL} --memory --cpus --pids-limit")
+            ]
+        );
+        let note = rt.remade_note("demo").unwrap();
+        assert!(
+            note.contains("now with limits (4 GB of memory, 8 cores, 512 processes)")
+                && note.contains("installed in it outside the project folder is gone"),
+            "{note}"
+        );
+        assert_eq!(rt.remade_note("demo"), None, "said once");
+
+        // Stopped, with the limits it should have: started as it is.
+        std::fs::write(t.path().join("label"), format!("{LABEL}\n")).unwrap();
+        std::fs::remove_file(t.path().join("running")).unwrap();
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(changes(&log)[2..], ["start"]);
+        assert_eq!(rt.remade_note("demo"), None);
+    }
+
+    #[tokio::test]
+    async fn a_project_s_own_limits_make_its_container_anew() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        std::fs::write(t.path().join("label"), format!("{LABEL}\n")).unwrap();
+        let own = Limits {
+            memory_mb: Some(1024),
+            ..Default::default()
+        };
+        store
+            .save_settings(
+                "demo",
+                Settings {
+                    internet: false,
+                    limits: own,
+                },
+            )
+            .unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log),
+            [
+                "rm".to_string(),
+                format!(
+                    "run {LIMITS_LABEL}=memory=1024m,cpus=8,pids=512 --memory --cpus --pids-limit"
+                )
+            ]
+        );
+        assert!(
+            rt.remade_note("demo")
+                .unwrap()
+                .contains("with new limits (1 GB of memory")
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_cpu_controller_the_container_starts_without_a_core_limit() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), r#"["memory","pids"]"#).unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log),
+            [format!(
+                "run {LIMITS_LABEL}=memory=4096m,pids=512 --memory --pids-limit"
+            )]
+        );
+        // The user's own systemd says what it was handed: that counts, not what Podman says.
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self").unwrap().uid();
+        let dir = t.path().join(format!(
+            "cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.controllers"), "cpu pids\n").unwrap();
+        std::fs::remove_file(t.path().join("label")).unwrap();
+        std::fs::remove_file(t.path().join("running")).unwrap();
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log)[1],
+            format!("run {LIMITS_LABEL}=cpus=8,pids=512 --cpus --pids-limit")
+        );
+        std::fs::remove_dir_all(t.path().join("cgroup")).unwrap();
+        // No controller at all (Podman prints null for an empty list): no limit, it still starts.
+        std::fs::remove_file(t.path().join("label")).unwrap();
+        std::fs::remove_file(t.path().join("running")).unwrap();
+        std::fs::write(t.path().join("controllers"), "null\n").unwrap();
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(changes(&log)[2], format!("run {LIMITS_LABEL}="));
+    }
+
+    #[tokio::test]
+    async fn refused_limits_do_not_keep_a_project_from_starting() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        std::fs::write(t.path().join("refuse"), "").unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log),
+            [
+                format!("run {LIMITS_LABEL}={LABEL} --memory --cpus --pids-limit"),
+                "rm".to_string(),
+                format!("run {LIMITS_LABEL}={LABEL}"),
+            ],
+            "tried with the limits, then without; the label keeps the next start from trying again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_podman_that_does_not_answer_loses_no_container() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        // No controllers file: `podman info` fails. An old container is started as it is.
+        std::fs::write(t.path().join("label"), "\n").unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(changes(&log), ["start"]);
+        rt.remove_containers_with_other_limits(&store).await;
+        assert_eq!(changes(&log), ["start"]);
+    }
+
+    #[tokio::test]
+    async fn at_the_server_s_start_containers_with_other_limits_go_even_running() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        std::fs::write(t.path().join("label"), "\n").unwrap();
+        std::fs::write(t.path().join("running"), "").unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.remove_containers_with_other_limits(&store).await;
+        // llmbox-gone has no project and "other" is not ours: only llmbox-demo is looked at.
+        assert_eq!(changes(&log), ["rm"]);
+        assert!(rt.remade_note("demo").is_some());
+
+        std::fs::write(t.path().join("label"), format!("{LABEL}\n")).unwrap();
+        rt.remove_containers_with_other_limits(&store).await;
+        assert_eq!(changes(&log), ["rm"], "the right limits: kept");
+
+        let local = Runtime::Local {
+            router: "http://r".into(),
+        };
+        local.remove_containers_with_other_limits(&store).await;
+        assert_eq!(local.limits(&Settings::default()), None);
+        assert_eq!(local.remade_note("demo"), None);
+        assert_eq!(rt.limits(&Settings::default()).unwrap().memory_mb, 4096);
     }
 
     fn after<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
@@ -311,7 +845,7 @@ mod tests {
     fn container_without_internet_has_no_network() {
         let (_t, store, podman) = setup();
         let args = podman
-            .run_args(&store, "demo", Settings { internet: false })
+            .run_args(&store, "demo", Settings::default(), &limits(), true)
             .unwrap();
         assert_eq!(after(&args, "--network"), vec!["none"]);
         assert_eq!(after(&args, "--name"), vec!["llmbox-demo"]);
@@ -330,7 +864,16 @@ mod tests {
     fn container_with_internet_uses_pasta() {
         let (_t, store, podman) = setup();
         let args = podman
-            .run_args(&store, "demo", Settings { internet: true })
+            .run_args(
+                &store,
+                "demo",
+                Settings {
+                    internet: true,
+                    ..Default::default()
+                },
+                &limits(),
+                true,
+            )
             .unwrap();
         assert_eq!(after(&args, "--network"), vec!["pasta"]);
     }
@@ -340,7 +883,7 @@ mod tests {
         let (_t, store, podman) = setup();
         assert!(
             podman
-                .run_args(&store, "other", Settings::default())
+                .run_args(&store, "other", Settings::default(), &limits(), true)
                 .is_err()
         );
     }

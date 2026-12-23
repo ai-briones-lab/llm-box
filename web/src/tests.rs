@@ -301,7 +301,8 @@ async fn projects_are_created_listed_and_changed() {
     let list: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         list,
-        json!([{"name": "site", "internet": true, "running": true}])
+        json!([{"name": "site", "internet": true, "limits": null, "own_limits": {}, "running": true}]),
+        "without containers there are no limits"
     );
 
     let (s, _, body) = call(
@@ -330,6 +331,71 @@ async fn projects_are_created_listed_and_changed() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_project_s_limits_are_checked_and_kept() {
+    let e = env().await;
+    e.app.store.create("site", Settings::default()).unwrap();
+    let patch = |body: Value| send_json("PATCH", "/api/projects/site", &e.key, body);
+    let cores = e.app.machine.cpus;
+
+    let (s, _, body) = call(
+        &e.app,
+        patch(json!({"limits": {"memory_mb": 1024, "cpus": 1}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let p: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p["own_limits"], json!({"memory_mb": 1024, "cpus": 1}));
+    assert_eq!(p["internet"], false, "what is not sent stays");
+    let saved = e.app.store.settings("site").limits;
+    assert_eq!(
+        (saved.memory_mb, saved.cpus, saved.pids),
+        (Some(1024), Some(1), None)
+    );
+
+    // The page's Internet switch sends only that: the limits stay.
+    let (s, _, body) = call(&e.app, patch(json!({"internet": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let now = e.app.store.settings("site");
+    assert!(now.internet);
+    assert_eq!(now.limits, saved);
+
+    for (bad, word) in [
+        (json!({"limits": {"memory_mb": 100}}), "memory_mb"),
+        (
+            json!({"limits": {"memory_mb": 1_000_000_000_000u64}}),
+            "memory_mb",
+        ),
+        (json!({"limits": {"cpus": 0}}), "cpus"),
+        (json!({"limits": {"cpus": cores + 1}}), "cpus"),
+        (json!({"limits": {"pids": 5}}), "pids"),
+    ] {
+        let (s, _, body) = call(&e.app, patch(bad.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(body.starts_with(&format!("limits: {word} is ")), "{body}");
+    }
+    for bad in [
+        json!({"limits": {"memory": 2048}}),
+        json!({"limits": {"cpus": 1.5}}),
+        json!({"limits": {"pids": "many"}}),
+        json!({"limits": 4}),
+    ] {
+        let (s, _, _) = call(&e.app, patch(bad.clone())).await;
+        assert!(s.is_client_error(), "{bad}: {s}");
+    }
+    assert_eq!(
+        e.app.store.settings("site"),
+        now,
+        "a refused request changes nothing"
+    );
+
+    // {} gives the limits back to the machine.
+    let (s, _, body) = call(&e.app, patch(json!({"limits": {}}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(e.app.store.settings("site").limits.is_empty());
+    assert!(e.app.store.settings("site").internet);
 }
 
 #[tokio::test]
@@ -730,7 +796,13 @@ async fn projects_are_renamed_with_their_files_settings_and_conversations() {
     let e = env().await;
     e.app
         .store
-        .create("site", Settings { internet: true })
+        .create(
+            "site",
+            Settings {
+                internet: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
     e.app.store.create("other", Settings::default()).unwrap();
     std::fs::write(e.app.store.root.join("site/index.html"), "hi").unwrap();
@@ -841,7 +913,13 @@ async fn deleting_a_project_removes_its_folder_settings_and_conversations() {
     let e = env().await;
     e.app
         .store
-        .create("site", Settings { internet: true })
+        .create(
+            "site",
+            Settings {
+                internet: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
     e.app.store.create("keep", Settings::default()).unwrap();
     std::fs::create_dir_all(e.app.store.root.join("site/deep/er")).unwrap();

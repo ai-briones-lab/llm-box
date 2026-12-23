@@ -127,6 +127,23 @@ check 'containers from before the limits are named for the person' 'site my-app'
   "$(printf 'llmbox-site \nllmbox-new memory=4096m,cpus=8,pids=512\nllmbox-my-app\nother\n' | without_limits)"
 check 'none: nothing to say' '' "$(printf 'llmbox-new memory=4096m\n' | without_limits)"
 
+# What the page's users may do: written at the first install, the person's own after that.
+# shellcheck disable=SC2034,SC2317  # stand-ins, used by install_permissions
+perm() ( # perm -> installs with stand-ins for root's tools; prints what they were asked
+  PERM_FILE=$t/etc2/llm-box/permissions
+  chown() { echo "chown $1"; }; chmod() { echo "chmod $1"; }
+  install_permissions | paste -sd' ' -
+)
+check 'a first install writes the permissions file, root'"'"'s and readable by the server' 'chown root:root chmod 644' "$(perm)"
+check 'it allows everything: it holds no name' 0 "$(grep -vc '^#' "$t/etc2/llm-box/permissions")"
+check 'and says how to change it' 1 "$(grep -c 'sudo llm-box permissions NAME on|off' "$t/etc2/llm-box/permissions")"
+printf '# ours\ndelete = off\n' > "$t/etc2/llm-box/permissions"
+check 'an update gives it back to root' 'chown root:root chmod 644' "$(perm)"
+check 'and leaves what the person chose' '# ours|delete = off' "$(paste -sd'|' "$t/etc2/llm-box/permissions")"
+check 'the install does it' 1 "$(declare -f cmd_install | grep -c '^ *install_permissions;\?$')"
+check 'remove keeps the choice, and says where it is' '0 2' \
+  "$(declare -f cmd_remove | grep -c 'rm -f .*PERM_FILE') $(declare -f cmd_remove | grep -c 'PERM_FILE')"
+
 entry=$(app_entry)
 check 'the app in the menu starts the program installed' "Exec=$APP_BIN" "$(grep '^Exec=' <<<"$entry")"
 check 'the desktop knows the app by the name the program gives itself' 1 "$(grep -c "^const ID: &str = \"$APP_ID\";" "$here/../app/src/main.rs")"

@@ -332,6 +332,8 @@ details.step .tool-input .sep { color: var(--muted); }
 .chip select:focus-visible { outline-offset: 4px; }
 .chip select option { background: var(--surface); color: var(--text); font-weight: 400; }
 .chip .dd { position: absolute; right: 7px; pointer-events: none; }
+/* The model's name alone, where the box does not let the page change it. */
+.chip-val { color: var(--text); font-weight: 550; padding-right: 6px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 .usage { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); background: none; border: 0; border-radius: 999px; padding: 0 8px; height: 32px; flex: none; }
 .usage:hover { background: var(--hover); color: var(--text); }
 .usage svg { width: 16px; height: 16px; transform: rotate(-90deg); }
@@ -423,6 +425,8 @@ body.resizing iframe, body.resizing .term { pointer-events: none; }
 .dlg-foot p.error { flex: 1 1 200px; }
 .set { padding: 14px 0; }
 .set + .set { border-top: 1px solid var(--border); }
+/* The first one may be gone (data-perm, the box's permissions). */
+.set[hidden] + .set { border-top: 0; }
 .set h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .set .hint { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
 .set .line { display: flex; align-items: center; gap: 12px; }

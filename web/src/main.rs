@@ -7,6 +7,7 @@ mod auth;
 mod boxmodel;
 mod limits;
 mod llama;
+mod permissions;
 mod projects;
 mod relay;
 mod runtime;
@@ -32,6 +33,7 @@ use serde_json::json;
 use crate::{
     agent::Agents,
     auth::Keys,
+    permissions::{Permission, Permissions},
     projects::{Settings, Store},
     runtime::{Podman, Runtime},
 };
@@ -64,6 +66,9 @@ pub struct Args {
     /// Pi's first model in a new project; else a loaded model, else the router's first.
     #[arg(long)]
     default_model: Option<String>,
+    /// What the page's users may do: written by root (`llm-box permissions`), read at each request.
+    #[arg(long, default_value = "/etc/llm-box/permissions")]
+    permissions: PathBuf,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -91,6 +96,7 @@ pub struct App {
     pub default_model: Option<String>,
     pub agents: Agents,
     pub model: Arc<boxmodel::BoxModel>,
+    pub permissions: Permissions,
 }
 
 #[tokio::main]
@@ -185,6 +191,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         default_model: args.default_model.clone(),
         agents: Agents::default(),
         model,
+        permissions: Permissions::new(args.permissions.clone()),
     })
 }
 
@@ -205,6 +212,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/terminal", get(terminal_socket))
         .route("/api/models", get(list_models))
         .route("/api/model", get(get_model).put(set_model))
+        .route("/api/permissions", get(get_permissions))
         .layer(middleware::from_fn_with_state(app.clone(), require_key));
     Router::new()
         .route("/", get(index))
@@ -263,6 +271,31 @@ fn same_origin(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     origin.split_once("://").map(|(_, h)| h) == Some(host)
+}
+
+/// The answer to what the box's permissions (see `permissions`) do not allow, or None.
+pub fn refused(app: &App, p: Permission) -> Option<Response> {
+    if app.permissions.allows(p) {
+        return None;
+    }
+    Some(text(
+        StatusCode::FORBIDDEN,
+        format!(
+            "This box does not let the page {}. Whoever looks after the box can allow it: sudo llm-box permissions {} on",
+            p.what(),
+            p.name()
+        ),
+    ))
+}
+
+/// What the page may do, for it to show only the controls that work: `{"create": true, ...}`.
+async fn get_permissions(State(app): State<Arc<App>>) -> Response {
+    let read = app.permissions.read();
+    let all: serde_json::Map<String, serde_json::Value> = Permission::ALL
+        .iter()
+        .map(|p| (p.name().to_string(), json!(read.allows(*p))))
+        .collect();
+    Json(all).into_response()
 }
 
 async fn require_key(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -429,6 +462,12 @@ struct NewProject {
 }
 
 async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) -> Response {
+    // A project made with Internet is the Internet switch too.
+    let asked = [Permission::Create, Permission::Internet];
+    let needed = &asked[..if p.internet { 2 } else { 1 }];
+    if let Some(no) = needed.iter().find_map(|p| refused(&app, *p)) {
+        return no;
+    }
     match app.store.create(
         &p.name,
         Settings {
@@ -462,6 +501,15 @@ async fn update_project(
         internet: u.internet.unwrap_or(before.internet),
         limits: u.limits.map_or(before.limits, Into::into),
     };
+    let changes = [
+        (after.internet != before.internet, Permission::Internet),
+        (after.limits != before.limits, Permission::Limits),
+    ];
+    for (changed, permission) in changes {
+        if let (true, Some(no)) = (changed, refused(&app, permission)) {
+            return no;
+        }
+    }
     if let Err(e) = app.machine.validate(&after.limits) {
         return text(StatusCode::BAD_REQUEST, format!("limits: {e}"));
     }
@@ -524,6 +572,9 @@ async fn rename_project(
     Path(name): Path<String>,
     Json(to): Json<NewName>,
 ) -> Response {
+    if let Some(no) = refused(&app, Permission::Rename) {
+        return no;
+    }
     if to.name == name {
         return Json(project_json(&app, &name).await).into_response();
     }
@@ -562,6 +613,9 @@ async fn rename_project(
 /// Deletes the project for good: its agent and container, its folder, its settings and
 /// conversations. The page asks the person to type the name first.
 async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if let Some(no) = refused(&app, Permission::Delete) {
+        return no;
+    }
     let dir = match app.store.project_dir(&name) {
         Ok(d) => d,
         Err(e) => return io_error(e),
@@ -615,6 +669,9 @@ struct ModelChoice {
 /// Puts every project on one model. Refused while an agent works: the router would have to
 /// unload the model under it.
 async fn set_model(State(app): State<Arc<App>>, Json(choice): Json<ModelChoice>) -> Response {
+    if let Some(no) = refused(&app, Permission::Model) {
+        return no;
+    }
     let models = match llama::models(&app.router).await {
         Ok(m) => m,
         Err(e) => return text(StatusCode::BAD_GATEWAY, format!("model service: {e}")),
@@ -824,6 +881,9 @@ async fn terminal_socket(
     Path(name): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if let Some(no) = refused(&app, Permission::Terminal) {
+        return no;
+    }
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }

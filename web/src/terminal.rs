@@ -11,7 +11,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
-use crate::{App, runtime::Runtime};
+use crate::{App, permissions::Permission, runtime::Runtime};
 
 #[derive(Deserialize)]
 struct Resize {
@@ -20,6 +20,9 @@ struct Resize {
     cols: u16,
     rows: u16,
 }
+
+const GONE: &str =
+    "\r\nThe terminal was switched off on this box (sudo llm-box permissions terminal on).\r\n";
 
 pub fn shell_argv(runtime: &Runtime, project: &str) -> Vec<String> {
     match runtime {
@@ -128,8 +131,16 @@ pub async fn serve(app: Arc<App>, project: String, socket: WebSocket) {
         }
     });
 
+    // The permission can be taken away while a terminal is open: nothing is typed into it any
+    // more, and it closes within two seconds. What runs in its tmux session goes on.
+    let mut allowed = tokio::time::interval(std::time::Duration::from_secs(2));
     loop {
+        if !app.permissions.allows(Permission::Terminal) {
+            let _ = ws_tx.send(Message::Text(GONE.into())).await;
+            break;
+        }
         tokio::select! {
+            _ = allowed.tick() => {}
             out = out_rx.recv() => match out {
                 Some(bytes) => if ws_tx.send(Message::Binary(bytes.into())).await.is_err() { break },
                 None => break,

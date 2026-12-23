@@ -43,6 +43,7 @@ const state = {
   boxModel: null,     // the model of the box, for every project
   sessionFile: null,  // file name of the conversation Pi has open
   models: {},        // id -> {id, loaded, context, compact_at} from the router
+  perms: {},         // name -> false for what this box does not let the page do
   sessions: {},      // project name -> its conversations, the most recent first
   unfolded: new Set(), // projects whose conversations show in the sidebar
   queue: [],         // messages sent while the agent works, until Pi hands them over
@@ -93,6 +94,8 @@ async function api(path, opts = {}) {
   }
   const res = await fetch(path, init);
   if (res.status === 401) { location.href = '/login'; throw new Error('not signed in'); }
+  // Refused by the box's permissions, changed since the page learnt them: the control goes.
+  if (res.status === 403 && path !== '/api/permissions') loadPermissions();
   if (!res.ok) {
     let msg = res.status + ' ' + res.statusText;
     try { const t = await res.text(); if (t) msg = t; } catch (_) { /* keep status */ }
@@ -100,6 +103,18 @@ async function api(path, opts = {}) {
   }
   const type = res.headers.get('content-type') || '';
   return type.includes('application/json') ? res.json() : res.text();
+}
+
+// ---------- Permissions ----------
+// What the person who installed the box lets the page do (sudo llm-box permissions there). The
+// server refuses the rest; the page does not show its controls: any element with
+// data-perm="NAME", and what asks can('NAME').
+const can = (name) => state.perms[name] !== false;
+async function loadPermissions() {
+  try { state.perms = await api('/api/permissions'); } catch (e) { console.error(e); return; }
+  for (const e of document.querySelectorAll('[data-perm]')) e.toggleAttribute('hidden', !can(e.dataset.perm));
+  $('model-name').hidden = can('model');
+  if (!$('options').hidden) options.fill();
 }
 
 // ---------- Projects and their conversations (the sidebar) ----------
@@ -298,10 +313,12 @@ function renderWelcome() {
   drawnWelcome = none;
   const create = el('button', 'btn primary', none ? 'Create a project' : 'New project');
   create.type = 'button';
+  create.dataset.perm = 'create';
+  create.hidden = !can('create');
   create.addEventListener('click', () => options.open(null));
   const box = none
     ? emptyState('No project yet', 'A project is a folder on the box with an agent of its own, which reads and writes its files and runs commands there.', create)
-    : emptyState('Choose a project', 'Open a project in the list to see its conversations, or start a new one.', create);
+    : emptyState('Choose a project', 'Open a project in the list to see its conversations' + (can('create') ? ', or start a new one.' : '.'), create);
   if (!none) {
     create.className = 'btn';
     const show = el('button', 'btn primary phone-only', 'Show the projects');
@@ -383,10 +400,14 @@ const options = {
       $('opt-run-state').replaceChildren(pip, p.running ? 'Running.' : 'Stopped. It starts again when you open one of its conversations.');
       $('opt-run').textContent = p.running ? 'Stop' : 'Start';
     } else title.textContent = 'New project';
+    $('opt-name-set').hidden = !!p && !can('rename');
+    // Taken away while the dialog was open: the switch is gone, so it shows what the project has.
+    if (!can('internet')) this.internet = !!(p && p.internet);
     $('opt-net').setAttribute('aria-checked', String(this.internet));
     let hint = this.internet
       ? 'The agent of this project can download packages and read pages online.'
       : 'The agent of this project cannot reach the Internet.';
+    if (!can('internet')) hint += ' This box does not let the page change it.';
     if (p && this.internet !== !!p.internet) hint += ' Saving this restarts the agent in a new container: what it installed outside the project\'s folder is lost.';
     $('opt-net-hint').textContent = hint;
   },
@@ -558,6 +579,7 @@ function setModelSelect(id) {
     const o = el('option', null, id); o.value = id; sel.append(o);
   }
   sel.value = id;
+  $('model-name').textContent = id;
   const only = !!(state.models[id] && state.models[id].chat_only);
   $('model-note').hidden = !only;
   if (only) $('model-note').textContent = `${id} can only chat: it cannot read files, run commands or look online.`;
@@ -1581,6 +1603,7 @@ for (const t of document.querySelectorAll('.tab')) {
   t.addEventListener('click', () => showTab(t.dataset.tab));
 }
 function showTab(name) {
+  if (name === 'terminal' && !can('terminal')) name = 'files';
   activeTab = name;
   for (const t of document.querySelectorAll('.tab')) t.setAttribute('aria-selected', String(t.dataset.tab === name));
   for (const b of document.querySelectorAll('.tab-body')) b.hidden = b.id !== 'tab-' + name;
@@ -1807,7 +1830,9 @@ const term = {
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
-      this.xt.write('\r\n\x1b[2m[terminal closed: press the Terminal tab to open it again]\x1b[0m\r\n');
+      // Closed by the server when the box stops allowing the terminal: ask before saying why.
+      loadPermissions().then(() => this.xt.write('\r\n\x1b[2m[terminal closed: ' + (can('terminal')
+        ? 'press the Terminal tab to open it again' : 'this box does not let the page use the terminal') + ']\x1b[0m\r\n'));
     };
   },
   disconnect() {
@@ -1825,11 +1850,12 @@ window.addEventListener('resize', () => term.fit());
 (async function start() {
   theme.show();
   setComposer(false);
+  await loadPermissions();
   await Promise.all([loadProjects(), loadModels()]);
   let wanted = '';
   try { wanted = decodeURIComponent(location.hash.slice(1)); } catch (_) { /* not a project's name */ }
   if (wanted && projectOf(wanted)) selectProject(wanted);
-  setInterval(loadProjects, 15000);
+  setInterval(() => { loadProjects(); loadPermissions(); }, 15000);
   // From now on the drawer slides; before, it would slide away while the page loads.
   document.body.classList.add('ready');
 })();

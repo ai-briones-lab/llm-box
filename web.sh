@@ -23,7 +23,8 @@
 # trust. The same firewall table keeps the user llmbox, and so every container, off the local
 # network: a project with Internet reaches the outside only. Each container is limited in memory,
 # cores and processes (sized by the server from the machine), so that a project cannot take what
-# the model service needs; where the system does not let a user's services set such limits, a
+# the model service needs; a file /etc/llm-box/permissions, which only root can change, says what
+# the page's users may do (sudo llm-box permissions); where the system does not let a user's services set such limits, a
 # systemd drop-in for user@.service is added (Debian 13 needs none).
 set -euo pipefail
 
@@ -38,6 +39,8 @@ BIN=/usr/local/bin/llm-box-web
 UNIT=/etc/systemd/system/llm-box-web.service
 FW_UNIT=/etc/systemd/system/llm-box-web-firewall.service
 FW_FILE=/etc/llm-box/web-firewall.nft
+# What the page's users may do: the server reads it at each request, 'llm-box permissions' writes it.
+PERM_FILE=/etc/llm-box/permissions
 DELEGATE_FILE=/etc/systemd/system/user@.service.d/llm-box-delegate.conf
 # What the installed server was built from, readable by bin/llm-box (same fingerprint there).
 BUILT=/usr/local/share/llm-box-web/built-from
@@ -251,6 +254,20 @@ WantedBy=multi-user.target
 EOF
 }
 
+# What the people who use the page may do. A first install allows everything; a file that is
+# there is the person's own choice and is never rewritten, only kept root's: the page's server
+# (user llmbox) and the containers must not be able to change it.
+install_permissions() {
+  install -d -m 755 "$(dirname "$PERM_FILE")"
+  [ -e "$PERM_FILE" ] || cat > "$PERM_FILE" <<'EOF'
+# llm-box: what the people who use the page may do. One "NAME = on" or "NAME = off" a line;
+# a name that is not here is on. Change it with: sudo llm-box permissions NAME on|off
+# The list of names and what each one means: llm-box permissions
+EOF
+  chown root:root "$PERM_FILE"
+  chmod 644 "$PERM_FILE"
+}
+
 # fw_mode FILE -> "lan|local port80|no-port80": what an installed firewall file was written with.
 fw_mode() {
   local mode=local port80=no-port80
@@ -345,6 +362,7 @@ cmd_install() {
   build_image
   say 'Firewall and service'
   install_firewall
+  install_permissions
   # Asked before the service starts: the server then removes the containers without limits.
   local old
   old=$(as_user podman ps -a --filter label=llm-box=agent --format '{{.Names}} {{index .Labels "llm-box.limits"}}' 2>/dev/null | without_limits) || true
@@ -472,8 +490,9 @@ cmd_remove() {
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web page removed' >/dev/null || true
   cat <<EOF
 Removed the service, the desktop app, the firewall table and the containers. Kept: the projects ($PROJECTS),
-the key, settings and conversations ($STATE) and the user $USER_NAME. To delete them too:
-  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -r $PROJECTS
+the key, settings and conversations ($STATE), what the page's users may do ($PERM_FILE) and the
+user $USER_NAME. To delete them too:
+  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -r $PROJECTS $PERM_FILE
 EOF
 }
 

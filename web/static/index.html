@@ -51,7 +51,7 @@
         <button type="button" class="ghost close-drawer" id="drawer-close" aria-label="Close the menu"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <!-- A Chat | Code switch belongs here once the server has a chat mode. -->
-      <button type="button" class="new-btn" id="new-project"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg>New project</button>
+      <button type="button" class="new-btn" id="new-project" data-perm="create"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg>New project</button>
     </div>
     <nav class="side-scroll" aria-label="Projects">
       <div class="side-label">Projects</div>
@@ -91,8 +91,9 @@
           <div class="tools">
             <label class="chip" title="The model of the box, for every project (it holds one at a time)">
               <svg class="i s" aria-hidden="true"><use href="#i-chip"/></svg><span class="sr">Model</span>
-              <select id="model-select" aria-label="Model"></select>
-              <svg class="i s dd" aria-hidden="true"><use href="#i-down"/></svg>
+              <select id="model-select" aria-label="Model" data-perm="model"></select>
+              <svg class="i s dd" aria-hidden="true" data-perm="model"><use href="#i-down"/></svg>
+              <span id="model-name" class="chip-val" hidden></span>
             </label>
             <label class="chip" id="think-chip" title="Thinking: the model reasons before answering, up to about 2k / 8k / 16k tokens (slower, often better on hard tasks)">
               <svg class="i s" aria-hidden="true"><use href="#i-think"/></svg><span class="chip-lbl">Thinking</span>
@@ -136,7 +137,7 @@
     <div class="panel-head" role="tablist">
       <button type="button" class="tab" role="tab" data-tab="files" aria-selected="true" aria-controls="tab-files"><svg class="i s" aria-hidden="true"><use href="#i-folder"/></svg>Files</button>
       <button type="button" class="tab" role="tab" data-tab="preview" aria-selected="false" aria-controls="tab-preview"><svg class="i s" aria-hidden="true"><use href="#i-eye"/></svg>Preview</button>
-      <button type="button" class="tab" role="tab" data-tab="terminal" aria-selected="false" aria-controls="tab-terminal"><svg class="i s" aria-hidden="true"><use href="#i-term"/></svg>Terminal</button>
+      <button type="button" class="tab" role="tab" data-tab="terminal" data-perm="terminal" aria-selected="false" aria-controls="tab-terminal"><svg class="i s" aria-hidden="true"><use href="#i-term"/></svg>Terminal</button>
       <span class="grow"></span>
       <button type="button" class="ghost" id="panel-close" aria-label="Close the panel"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
@@ -181,7 +182,7 @@
       <button type="button" class="ghost" id="opt-close" aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="dlg-body">
-      <section class="set">
+      <section class="set" id="opt-name-set">
         <h3><label for="opt-name">Name</label></h3>
         <div class="row">
           <input id="opt-name" class="field grow" placeholder="new-project" maxlength="40" autocapitalize="none" autocomplete="off" spellcheck="false">
@@ -203,11 +204,11 @@
             <h3 id="opt-net-label">Internet</h3>
             <p class="hint" id="opt-net-hint"></p>
           </div>
-          <button type="button" class="switch" id="opt-net" role="switch" aria-checked="false" aria-labelledby="opt-net-label" aria-describedby="opt-net-hint"><span class="track" aria-hidden="true"></span></button>
+          <button type="button" class="switch" id="opt-net" data-perm="internet" role="switch" aria-checked="false" aria-labelledby="opt-net-label" aria-describedby="opt-net-hint"><span class="track" aria-hidden="true"></span></button>
         </div>
       </section>
 
-      <section class="set danger only-existing">
+      <section class="set danger only-existing" data-perm="delete">
         <div class="line">
           <div class="txt"><h3>Delete the project</h3><p class="hint">Its files, its conversations and its container, for good.</p></div>
           <button type="button" class="btn danger" id="opt-delete" aria-expanded="false" aria-controls="opt-delete-confirm">Delete…</button>

@@ -67,7 +67,7 @@ sudo systemctl start llama llm-box-web
 
 `llm-box update` updates everything, with the same options.
 
-`sudo ./web.sh remove` takes the page away and keeps the projects. There is no command yet to
+`sudo ./web.sh remove` takes the page away and keeps the projects and the permissions. There is no command yet to
 remove the rest (the service `llama`, `/opt/llama.cpp`, `/etc/llm-box`, the models in `/srv/llm`,
 the users `llm` and `llmbox`, the Debian packages). To keep all of it apart from your system, or
 on another system than Debian, use a virtual machine with Debian 13 (not tried yet).
@@ -189,6 +189,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   off the network: `sudo ./web.sh --local-only`, then `ssh -L 9932:127.0.0.1:9932 <box>`
   and <http://127.0.0.1:9932>.
   `sudo ./web.sh remove` takes it away and keeps the projects.
+  What the page's users may do there (create or delete projects, the Internet switch, the
+  terminal...) is yours to decide: see [below](#what-the-people-who-use-the-page-may-do).
 - Without SSH, optional: `llm-box vpn` (or `sudo ./wireguard.sh`) makes the box a
   [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `llm-box vpn add
   NAME` creates a device and shows the QR code for the WireGuard app. A device reaches
@@ -198,6 +200,44 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 - Optional, untested: `sudo ./cloudroom.sh` adds
   [Cloudroom](https://github.com/davidondrej/cloudroom) core with Pi as its harness. Read
   the header of the script first.
+
+## What the people who use the page may do
+
+Whoever installs the box decides what the people who open the page may do there. A new install
+allows everything. On the box:
+
+```sh
+llm-box permissions               # the list: each name, on or off, and what it means
+llm-box permissions delete off    # nobody deletes a project from the page any more
+llm-box permissions delete on     # allowed again
+```
+
+| name | what it lets the page's users do |
+|---|---|
+| `internet` | switch a project's Internet access on or off (also: create a project with Internet) |
+| `limits` | change a project's limits (memory, cores, processes) |
+| `create` | create projects |
+| `rename` | rename projects |
+| `delete` | delete projects |
+| `model` | change the model (one for the whole box) |
+| `terminal` | use the terminal of a project |
+
+A change applies at once, with nothing to restart: what is off goes from the page (an open page
+follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
+program that talks to the server is refused too (HTTP 403; `GET /api/permissions` says what is
+allowed). Starting and stopping a project and talking to its agent are always allowed. The agent
+itself is not concerned: `terminal` off takes the terminal away from the people, the agent still
+runs commands in its project.
+
+The choices are in `/etc/llm-box/permissions`, a file only root can change (the command asks for
+sudo), which the server reads at each request and which no project's container can see: one
+`NAME = on` or `NAME = off` a line, lines starting with `#` are notes, and a name that is not there
+is on. `web.sh` writes it at the first install with no name in it, and neither an update nor
+`web.sh remove` touches what it holds. If you change it by hand and something in it cannot be
+understood, nothing is opened by mistake: a name with anything but `on` or `off`, or given both, is
+off; a line that names no permission (a typing mistake in a name) or a file that cannot be read
+turns everything in the list off. `llm-box permissions` shows such lines, and the server writes
+them in its log (`journalctl -u llm-box-web`).
 
 ## Tests
 

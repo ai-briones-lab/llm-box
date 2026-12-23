@@ -148,6 +148,34 @@ impl Podman {
             .await
     }
 
+    /// Whether the project's container runs, and where its cgroup is as Podman tells it
+    /// (`/user.slice/.../libpod-ID.scope/container` under /sys/fs/cgroup); none when Podman
+    /// made it without one.
+    pub async fn where_it_runs(&self, project: &str) -> (bool, Option<PathBuf>) {
+        let out = self
+            .podman(&[
+                "container",
+                "inspect",
+                "-f",
+                "{{.State.Running}} {{.State.CgroupPath}}",
+                &container_name(project),
+            ])
+            .await;
+        let Ok(out) = out else { return (false, None) };
+        if !out.status.success() {
+            return (false, None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut words = text.split_whitespace();
+        let running = words.next() == Some("true");
+        let cgroup = words
+            .next()
+            .map(|p| p.trim_start_matches('/'))
+            .filter(|p| !p.is_empty() && !p.split('/').any(|part| part == ".."))
+            .map(|p| self.cgroup_root.join(p));
+        (running, cgroup)
+    }
+
     /// The cgroup controllers that can limit this user's containers: a limit whose controller
     /// is missing would make `podman run` fail. Rootless Podman has the user's own systemd
     /// make each container's cgroup, so what counts is what that systemd was handed; `podman

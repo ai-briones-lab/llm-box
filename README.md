@@ -178,7 +178,12 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   `GET /api/limits` gives the range and the defaults. A container is made anew when its Internet switch or its limits
   change, and once after the update that brought the limits: what was installed in it outside the
   project folder is lost then, the project's files and conversations stay (after that update, the
-  page says so under the conversation). The
+  page says so under the conversation). At the foot of the side panel, "Live use" shows what is
+  in use now: the memory and the processor of the open project's container (of its limit, where
+  the kernel holds one), the memory of the box, and the memory and load of the graphics card where
+  `nvidia-smi` finds one. The page asks every few seconds, and only while the panel is open and the
+  page in front; the server reads the container's numbers from its cgroup. For scripts:
+  `GET /api/projects/NAME/use`, and `GET /api/use` for the box and the card alone. The
   model menu chooses one model for every project (the box holds one at a time); it waits
   until no agent is working, then loads it and switches every project to it. The
   "Thinking" menu next to the model turns the model's reasoning on or off for the

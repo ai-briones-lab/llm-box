@@ -305,6 +305,7 @@ details.step .tool-input .sep { color: var(--muted); }
 .queued { display: flex; align-items: center; gap: 10px; padding: 7px 14px; }
 .queued + .queued { border-top: 1px solid var(--border); }
 .queued .lbl { color: var(--muted); font-size: 12.5px; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.queued-cancel { flex: none; font-size: 12.5px; padding: 3px 8px; min-height: 0; display: inline-flex; align-items: center; gap: 4px; }
 .queued .txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .strip { padding: 7px 14px; font-size: 13px; color: var(--muted); }
 .queued-list:not([hidden]) + .strip { border-radius: 0; }

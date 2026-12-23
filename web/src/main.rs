@@ -349,6 +349,10 @@ fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
             include_bytes!("../static/app.js"),
             "text/javascript; charset=utf-8",
         ),
+        "theme.js" => (
+            include_bytes!("../static/theme.js"),
+            "text/javascript; charset=utf-8",
+        ),
         "app.css" => (
             include_bytes!("../static/app.css"),
             "text/css; charset=utf-8",

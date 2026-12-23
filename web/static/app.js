@@ -67,10 +67,6 @@ const theme = {
     this.show();
   },
 };
-{
-  const kept = prefs.get('llmbox-theme');
-  if (kept === 'light' || kept === 'dark') document.documentElement.dataset.theme = kept;
-}
 $('theme-btn').addEventListener('click', () => theme.toggle());
 darkSystem.addEventListener('change', () => theme.show());
 
@@ -336,7 +332,7 @@ async function selectProject(name) {
   clearPreview();
   $('preview-path').value = '';
   term.reset();
-  if (wideScreen.matches && prefs.get('llmbox-panel') === 'open') showPanel(true);
+  if (wideScreen.matches && prefs.get('llmbox-panel') !== 'closed') showPanel(true);
   else if (panelShown()) showTab(activeTab);
 }
 
@@ -947,6 +943,17 @@ const chat = {
       if (mine || !rec.id) sysLine(`${kind || 'command'} failed: ${rec.error || 'unknown error'}`, true);
       return;
     }
+    if (kind === 'clear_queue') {
+      const back = [...(rec.data?.steering || []), ...(rec.data?.followUp || [])].filter((t) => typeof t === 'string' && t);
+      setQueue([]);
+      // Only the page that cancelled gets the text back to edit.
+      if (mine && back.length) {
+        const t = $('input');
+        t.value = [...back, t.value].filter(Boolean).join('\n');
+        fitInput(); t.focus();
+      }
+      return;
+    }
     // Another page changed the conversation: Pi is shared, follow it.
     if (!mine && (kind === 'new_session' || kind === 'switch_session' || kind === 'set_thinking_level')) {
       this.send({ type: 'get_messages' }); this.send({ type: 'get_state' }); return;
@@ -994,7 +1001,9 @@ const chat = {
 
   onStatus(rec) {
     const text = `Agent ${rec.pi}${rec.detail ? ': ' + rec.detail : ''}`;
-    sysLine(text, rec.pi === 'exited');
+    // Stopped or restarted on purpose (Stop, the Internet switch, another model): no error.
+    const meant = /^project stopped$|restarting/.test(rec.detail || '');
+    sysLine(text, rec.pi === 'exited' && !meant);
     // Comes with every status while that agent lives: shown once here, and once more under the
     // conversation, whose loading clears these lines.
     if (rec.note && rec.note !== this.note && !this.noted.has(this.project + '\n' + rec.note)) {
@@ -1312,7 +1321,8 @@ const waiting = {
 };
 
 // What was sent while the agent works, above the composer until Pi hands it to the model (when
-// the agent has finished). Pi has no way to take one message back, so the lines only show.
+// the agent has finished). Pi takes them back all at once, not one by one: Cancel does that, and puts
+// their text back in the composer.
 function setQueue(items) {
   state.queue = items.map((q) => (typeof q === 'string' ? q : messageText(q && (q.content ?? q.text)))).filter(Boolean);
   const list = $('queued');
@@ -1325,6 +1335,15 @@ function setQueue(items) {
     li.append(lbl, txt);
     return li;
   }));
+  if (state.queue.length) {
+    const many = state.queue.length > 1;
+    const b = el('button', 'ghost queued-cancel');
+    b.type = 'button';
+    b.title = many ? 'Take all waiting messages back into the box below' : 'Take this message back into the box below';
+    b.append(icon('x', true), el('span', null, many ? 'Cancel all' : 'Cancel'));
+    b.addEventListener('click', () => chat.send({ type: 'clear_queue' }));
+    list.lastElementChild.append(b);
+  }
   list.hidden = !state.queue.length;
 }
 
@@ -1576,7 +1595,7 @@ function showPanel(show) {
   const inside = $('panel').contains(document.activeElement);
   document.body.dataset.panel = show ? 'open' : 'closed';
   $('panel-btn').setAttribute('aria-expanded', String(show));
-  if (wideScreen.matches) prefs.set('llmbox-panel', show ? 'open' : null);
+  if (wideScreen.matches) prefs.set('llmbox-panel', show ? null : 'closed');
   if (show) showTab(activeTab);
   else if (inside) $('panel-btn').focus();
 }

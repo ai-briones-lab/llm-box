@@ -254,6 +254,12 @@ fn set_account_refuses_a_short_password_and_keeps_the_old_account() {
 #[tokio::test]
 async fn static_files_are_served_with_their_type() {
     let e = env().await;
+    // The page asks for it in its <head>: without it a kept dark look shows light first.
+    assert!(include_str!("../static/index.html").contains("/static/theme.js"));
+    assert_eq!(
+        call(&e.app, get("/static/theme.js", None)).await.0,
+        StatusCode::OK
+    );
     let (s, h, _) = call(&e.app, get("/static/app.js", None)).await;
     assert_eq!(s, StatusCode::OK);
     assert!(

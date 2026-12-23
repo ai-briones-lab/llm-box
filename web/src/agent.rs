@@ -26,6 +26,7 @@ pub const ALLOWED: &[&str] = &[
     "steer",
     "follow_up",
     "abort",
+    "clear_queue",
     "get_messages",
     "get_state",
     "set_thinking_level",
@@ -492,5 +493,7 @@ mod tests {
             check(r#"{"type":"abort"}"#, "/s").unwrap(),
             json!({"type": "abort"})
         );
+        // Taking waiting messages back.
+        assert!(check(r#"{"type":"clear_queue"}"#, "/s").is_ok());
     }
 }

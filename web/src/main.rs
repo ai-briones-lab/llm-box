@@ -284,6 +284,10 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/reset", post(reset_project))
         .route("/api/projects/{name}/files", get(list_files))
         .route("/api/projects/{name}/sessions", get(list_sessions))
+        .route(
+            "/api/projects/{name}/sessions/{file}",
+            axum::routing::patch(rename_session).delete(delete_session),
+        )
         .route("/api/projects/{name}/view", get(view_base))
         .route("/api/projects/{name}/agent", get(agent_socket))
         .route("/api/projects/{name}/terminal", get(terminal_socket))
@@ -1057,25 +1061,58 @@ async fn list_chats(State(app): State<Arc<App>>) -> Response {
     sessions_of(&app, CHAT).await
 }
 
-/// Gives a conversation of the chat space a name of the person's own, shown in place of its
-/// first words. One that an agent holds is named by that agent (Pi tells its pages).
+/// A conversation of the chat space is named and deleted as a project's is.
 async fn rename_chat(
     State(app): State<Arc<App>>,
     Path(file): Path<String>,
     Json(to): Json<NewName>,
 ) -> Response {
-    let name = match sessions::checked_name(&to.name) {
+    rename_in(&app, CHAT, &file, &to.name)
+}
+
+async fn delete_chat(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response {
+    delete_in(&app, CHAT, &file)
+}
+
+/// A project's conversations are the person's own, as the chats are: no permission guards
+/// their names or their deleting (`rename` and `delete` are about the projects themselves).
+async fn rename_session(
+    State(app): State<Arc<App>>,
+    Path((name, file)): Path<(String, String)>,
+    Json(to): Json<NewName>,
+) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    rename_in(&app, &name, &file, &to.name)
+}
+
+async fn delete_session(
+    State(app): State<Arc<App>>,
+    Path((name, file)): Path<(String, String)>,
+) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    delete_in(&app, &name, &file)
+}
+
+/// Gives a conversation of a project, or of the chat space, a name of the person's own, shown
+/// in place of its first words: the caller has checked which space. One that an agent holds is
+/// named by that agent (Pi tells its pages).
+fn rename_in(app: &App, space: &str, file: &str, to: &str) -> Response {
+    let name = match sessions::checked_name(to) {
         Ok(n) => n,
         Err(e) => return text(StatusCode::BAD_REQUEST, e),
     };
-    let dir = app.store.agent_dir(CHAT).join("sessions");
-    if !sessions::valid_file(&file) || !dir.join(&file).is_file() {
+    let dir = app.store.agent_dir(space).join("sessions");
+    if !sessions::valid_file(file) || !dir.join(file).is_file() {
         return text(StatusCode::NOT_FOUND, "no such conversation");
     }
-    match app.agents.holder(CHAT, &file) {
+    match app.agents.holder(space, file) {
         Some(agent) => agent.name(&name),
         None => {
-            if let Err(e) = sessions::rename(&dir, &file, &name) {
+            if let Err(e) = sessions::rename(&dir, file, &name) {
                 return io_error(e);
             }
         }
@@ -1083,23 +1120,30 @@ async fn rename_chat(
     Json(json!({"file": file, "name": name})).into_response()
 }
 
-/// Deletes a conversation of the chat space for good. Refused while it is at work; an agent
-/// that holds it goes to a new conversation, and its pages with it.
-async fn delete_chat(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response {
-    if !sessions::valid_file(&file) {
+/// Deletes a conversation of a project, or of the chat space, for good. Refused while it is
+/// at work; an agent that holds it goes to a new conversation, and its pages with it.
+fn delete_in(app: &App, space: &str, file: &str) -> Response {
+    if !sessions::valid_file(file) {
         return text(StatusCode::NOT_FOUND, "no such conversation");
     }
-    let holder = app.agents.holder(CHAT, &file);
+    let holder = app.agents.holder(space, file);
     if let Some(agent) = &holder {
         if agent.busy() {
             return text(
                 StatusCode::CONFLICT,
-                "This chat is working: wait until it is done, or stop it, then delete it.",
+                format!(
+                    "This {} is working: wait until it is done, or stop it, then delete it.",
+                    if space == CHAT {
+                        "chat"
+                    } else {
+                        "conversation"
+                    }
+                ),
             );
         }
         agent.leave();
     }
-    match sessions::delete(&app.store.agent_dir(CHAT).join("sessions"), &file) {
+    match sessions::delete(&app.store.agent_dir(space).join("sessions"), file) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         // Opened and never written to: gone with the agent's leaving it.
         Err(e) if e.kind() == io::ErrorKind::NotFound && holder.is_some() => {

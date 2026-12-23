@@ -174,7 +174,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   or open in a page has an agent process of its own in the project's container (four at most, about
   130 MB each); one that nobody used for 30 minutes is stopped when the project has several, and
   starts again when you come back to its page. The page's address holds the conversation, so a
-  reload, or the address opened on a phone, comes back to it. A `Chat | Code` switch above the list
+  reload, or the address opened on a phone, comes back to it. Each conversation can be renamed or
+  deleted from its row (the pen and the bin; one at work is not deleted), whatever the permissions say. A `Chat | Code` switch above the list
   chooses between these projects (Code) and plain conversations with the model (Chat): no project,
   no files, no terminal. In Chat the model gets a short instruction and no tools at all, so it
   answers from what it knows and cannot look online, open files or run commands; a model marked

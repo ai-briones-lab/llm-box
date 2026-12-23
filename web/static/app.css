@@ -207,7 +207,7 @@ body[data-mode=code] .chat-only { display: none !important; }
 .conv .when { font-size: 12px; color: var(--muted); flex: none; font-weight: 400; }
 .conv.add { color: var(--muted); }
 .convs .side-note { padding: 4px 8px; }
-/* A chat in the list: its name, and to its right what can be done with it (rename, delete),
+/* A chat in the list, or a conversation under its project: its name, and to its right what can be done with it (rename, delete),
    shown under the pointer, with the keyboard in the row, and always on the open chat. */
 .chat-row { display: flex; align-items: center; border-radius: var(--r-s); min-height: 32px; }
 .chat-row:hover, .chat-row:focus-within { background: var(--hover); }
@@ -220,6 +220,9 @@ body[data-mode=code] .chat-only { display: none !important; }
 .chat-row .field { flex: 1; margin: 1px 2px; padding: 4px 7px; }
 .chat-row .ask { flex: 1; min-width: 0; padding: 0 8px; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-row .btn { margin-right: 4px; flex: none; }
+/* Under a project: the row's height as before, and the date leaves its room to the pen and the bin. */
+.convs .chat-row .conv { padding: 5px 8px; }
+.chat-row:hover .when, .chat-row:focus-within .when, .chat-row.current .when { display: none; }
 .working { width: 12px; height: 12px; flex: none; border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .working { animation: none; border-right-color: var(--accent); background: var(--accent); } }

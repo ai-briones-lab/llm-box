@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One Pi process per project in RPC mode (JSON lines on stdin/stdout), shared by every open
-//! page: commands from any page go to its stdin, every record it prints goes to all pages.
+//! Pi processes in RPC mode (JSON lines on stdin/stdout). A project has one for each of its
+//! conversations at work, and one for the conversation a page looks at: each holds one
+//! conversation, shared by every page that has it open (commands from any of them go to its
+//! stdin, every record it prints goes to all of them). They run in the project's one
+//! container and folder, and take turns on the box's model.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -59,9 +62,33 @@ pub fn check(text: &str, sessions_dir: &str) -> Result<Value, String> {
     Ok(v)
 }
 
+/// The Pi processes one project may have at a time: each takes memory in its container.
+pub const MAX_CHATS: usize = 4;
+
+/// What a new Pi opens.
+enum Start {
+    /// The project's most recent conversation.
+    Continue,
+    New,
+    /// A file of the project's sessions folder.
+    Session(String),
+}
+
+/// The conversation a page's `switch_session` asks for, if the command is one.
+pub fn switch_target(text: &str) -> Option<String> {
+    if !text.contains("switch_session") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    (v["type"] == "switch_session").then(|| v["session"].as_str().unwrap_or("").to_string())
+}
+
 pub struct Agent {
     pub events: broadcast::Sender<String>,
     input: mpsc::Sender<String>,
+    project: String,
+    /// The conversation it holds (a file of the sessions folder), once Pi has said it.
+    file: Mutex<Option<String>>,
     /// Pi's sessions folder as Pi sees it (in the container, or on this machine).
     sessions_dir: String,
     status: Mutex<String>,
@@ -111,10 +138,43 @@ impl Agent {
         let _ = self.input.try_send(cmd.to_string());
     }
 
+    /// The conversation it holds, as far as the server knows.
+    pub fn file(&self) -> Option<String> {
+        self.file.lock().unwrap().clone()
+    }
+
+    /// Asks Pi which conversation it holds: the answer is watched.
+    fn ask_state(&self) {
+        let cmd = json!({"id": STATE_CMD_ID, "type": "get_state"});
+        let _ = self.input.try_send(cmd.to_string());
+    }
+
+    /// Nobody looks at it and it does nothing: it can take another conversation, or go.
+    fn spare(&self) -> bool {
+        !self.busy() && self.events.receiver_count() == 0
+    }
+
+    /// Gives a spare Pi another conversation (`None`: a new one).
+    fn take(&self, file: Option<&str>) {
+        let cmd = match file {
+            Some(f) => json!({"id": SWITCH_CMD_ID, "type": "switch_session",
+                "sessionPath": format!("{}/{f}", self.sessions_dir)}),
+            None => json!({"id": SWITCH_CMD_ID, "type": "new_session"}),
+        };
+        *self.file.lock().unwrap() = file.map(String::from);
+        let _ = self.input.try_send(cmd.to_string());
+    }
+
     /// Keeps track of what Pi does, from one of its records, before the pages get it.
     fn watch(&self, line: &str, app: &App) {
         match watched(line) {
-            Some(Watched::Running(on)) => self.running.store(on, Ordering::SeqCst),
+            Some(Watched::Running(on)) => {
+                self.running.store(on, Ordering::SeqCst);
+                app.agents.tell_chats(&self.project);
+                if !on {
+                    app.agents.tidy(&self.project);
+                }
+            }
             Some(Watched::Compacting(on)) => self.compacting.store(on, Ordering::SeqCst),
             // Pi takes back the model saved in a conversation it opens: put it on the box's.
             Some(Watched::ConversationChanged) => {
@@ -122,6 +182,18 @@ impl Agent {
                     if self.knows(&m) {
                         self.use_model(&m);
                     }
+                }
+                self.ask_state();
+            }
+            Some(Watched::Holds(file)) => {
+                let changed = {
+                    let mut held = self.file.lock().unwrap();
+                    let changed = *held != file;
+                    *held = file;
+                    changed
+                };
+                if changed {
+                    app.agents.tell_chats(&self.project);
                 }
             }
             None => {}
@@ -131,12 +203,17 @@ impl Agent {
 
 /// The id of the server's own set_model commands; pages ignore responses to ids they did not send.
 pub const MODEL_CMD_ID: &str = "llmbox-model";
+/// The server's own questions about the conversation a Pi holds, and its own switches.
+pub const STATE_CMD_ID: &str = "llmbox-state";
+pub const SWITCH_CMD_ID: &str = "llmbox-switch";
 
 #[derive(Debug, PartialEq)]
 enum Watched {
     Running(bool),
     Compacting(bool),
     ConversationChanged,
+    /// Pi said which conversation it holds (the file's name), in an answer to get_state.
+    Holds(Option<String>),
 }
 
 /// Pi's records the server follows. Most lines are message updates, often long: only short
@@ -152,10 +229,18 @@ fn watched(line: &str) -> Option<Watched> {
             return Some(w);
         }
     }
-    if line.len() > 4096 || !line.contains(r#""type":"response""#) {
+    if line.len() > 16384 || !line.contains(r#""type":"response""#) {
         return None;
     }
     let v: Value = serde_json::from_str(line).ok()?;
+    if v["command"] == "get_state" && v["success"] == true {
+        let file = v["data"]["sessionFile"]
+            .as_str()
+            .and_then(|p| p.rsplit('/').next())
+            .filter(|f| sessions::valid_file(f))
+            .map(String::from);
+        return Some(Watched::Holds(file));
+    }
     let changed = matches!(
         v["command"].as_str(),
         Some("new_session" | "switch_session")
@@ -210,21 +295,76 @@ pub fn is_exit_status(line: &str) -> bool {
 
 #[derive(Default)]
 pub struct Agents {
-    running: Mutex<HashMap<String, Arc<Agent>>>,
+    /// The Pi processes of each project, the oldest first.
+    running: Mutex<HashMap<String, Vec<Arc<Agent>>>>,
 }
 
 impl Agents {
-    /// The project's agent, started if it is not running.
+    /// The project's agent, started if none is running: its first one, on the most recent
+    /// conversation.
     pub fn get_or_start(&self, app: &Arc<App>, project: &str) -> Arc<Agent> {
         let mut map = self.running.lock().unwrap();
-        if let Some(a) = map.get(project) {
+        if let Some(a) = map.get(project).and_then(|seats| seats.first()) {
             return a.clone();
         }
+        Self::start(&mut map, app, project, Start::Continue)
+    }
+
+    /// The agent that holds a conversation of the project (`new`: a new one), for a page that
+    /// opens it: the one that has it, else a spare one, which takes it, else a new one.
+    pub fn open(&self, app: &Arc<App>, project: &str, chat: &str) -> Result<Arc<Agent>, String> {
+        let file = match chat {
+            "new" => None,
+            f if sessions::valid_file(f) => Some(f),
+            f => return Err(format!("'{f}' is not a conversation of this project")),
+        };
+        let mut map = self.running.lock().unwrap();
+        let seats = map.get(project).map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(f) = file {
+            if let Some(a) = seats.iter().find(|a| a.file().as_deref() == Some(f)) {
+                return Ok(a.clone());
+            }
+        }
+        if let Some(a) = seats.iter().find(|a| a.spare()) {
+            a.take(file);
+            return Ok(a.clone());
+        }
+        if seats.len() >= MAX_CHATS {
+            return Err(format!(
+                "{MAX_CHATS} conversations of this project are open or at work: wait for one, or stop it"
+            ));
+        }
+        // A conversation that is not on the disk (never written to, or deleted) is a new one.
+        let on_disk = |f: &str| {
+            app.store
+                .agent_dir(project)
+                .join("sessions")
+                .join(f)
+                .is_file()
+        };
+        let start = match file {
+            Some(f) if on_disk(f) => Start::Session(f.to_string()),
+            _ => Start::New,
+        };
+        Ok(Self::start(&mut map, app, project, start))
+    }
+
+    fn start(
+        map: &mut HashMap<String, Vec<Arc<Agent>>>,
+        app: &Arc<App>,
+        project: &str,
+        start: Start,
+    ) -> Arc<Agent> {
         let (events, _) = broadcast::channel(8192);
         let (input, rx) = mpsc::channel(256);
         let agent = Arc::new(Agent {
             events,
             input,
+            project: project.to_string(),
+            file: Mutex::new(match &start {
+                Start::Session(f) => Some(f.clone()),
+                _ => None,
+            }),
             sessions_dir: format!("{}/sessions", app.runtime.agent_dir(&app.store, project)),
             status: Mutex::new(status_line("starting", "")),
             note: Mutex::new(None),
@@ -234,52 +374,134 @@ impl Agents {
             models: Mutex::new(Vec::new()),
             stopped_for: Mutex::new(None),
         });
-        map.insert(project.to_string(), agent.clone());
-        tokio::spawn(run(app.clone(), project.to_string(), agent.clone(), rx));
+        map.entry(project.to_string())
+            .or_default()
+            .push(agent.clone());
+        tokio::spawn(run(
+            app.clone(),
+            project.to_string(),
+            agent.clone(),
+            start,
+            rx,
+        ));
         agent
     }
 
     pub fn all(&self) -> Vec<(String, Arc<Agent>)> {
         let map = self.running.lock().unwrap();
-        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        map.iter()
+            .flat_map(|(k, seats)| seats.iter().map(move |a| (k.clone(), a.clone())))
+            .collect()
     }
 
-    /// Stops the agent so that the pages, reconnecting, start a new one.
+    /// The conversations the project's agents hold, and whether each is at work: a record for
+    /// the pages.
+    pub fn chats(&self, project: &str) -> Value {
+        let map = self.running.lock().unwrap();
+        let chats: Vec<Value> = map
+            .get(project)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| Some(json!({"file": a.file()?, "working": a.busy()})))
+            .collect();
+        json!({"type": "llmbox_chats", "chats": chats})
+    }
+
+    /// Says to every page of the project which of its conversations are at work.
+    fn tell_chats(&self, project: &str) {
+        let line = self.chats(project).to_string();
+        let map = self.running.lock().unwrap();
+        for a in map.get(project).into_iter().flatten() {
+            let _ = a.events.send(line.clone());
+        }
+    }
+
+    /// Whether another agent of the project than `but` holds this conversation: two Pi on one
+    /// file would each write it.
+    pub fn held_elsewhere(&self, project: &str, file: &str, but: &Arc<Agent>) -> bool {
+        let map = self.running.lock().unwrap();
+        map.get(project)
+            .into_iter()
+            .flatten()
+            .any(|a| !Arc::ptr_eq(a, but) && a.file().as_deref() == Some(file))
+    }
+
+    /// Keeps one agent that nobody looks at and that does nothing (the next conversation
+    /// opens in it without a start), and stops the others like it.
+    pub fn tidy(&self, project: &str) {
+        let mut map = self.running.lock().unwrap();
+        let Some(seats) = map.get_mut(project) else {
+            return;
+        };
+        let mut kept = false;
+        seats.retain(|a| {
+            if !a.spare() || !std::mem::replace(&mut kept, true) {
+                return true;
+            }
+            a.kill.notify_one();
+            false
+        });
+    }
+
+    /// Stops the project's agents so that the pages, reconnecting, start a new one.
     pub fn restart(&self, project: &str, why: &str) {
-        if let Some(a) = self.running.lock().unwrap().remove(project) {
+        for a in self
+            .running
+            .lock()
+            .unwrap()
+            .remove(project)
+            .unwrap_or_default()
+        {
             *a.stopped_for.lock().unwrap() = Some(why.to_string());
             a.kill.notify_one();
         }
     }
 
     pub fn stop(&self, project: &str) {
-        if let Some(a) = self.running.lock().unwrap().remove(project) {
+        for a in self
+            .running
+            .lock()
+            .unwrap()
+            .remove(project)
+            .unwrap_or_default()
+        {
             a.kill.notify_one();
         }
     }
 
     fn forget(&self, project: &str, agent: &Arc<Agent>) {
         let mut map = self.running.lock().unwrap();
-        if map.get(project).is_some_and(|a| Arc::ptr_eq(a, agent)) {
-            map.remove(project);
+        if let Some(seats) = map.get_mut(project) {
+            seats.retain(|a| !Arc::ptr_eq(a, agent));
+            if seats.is_empty() {
+                map.remove(project);
+            }
         }
     }
 }
 
-async fn run(app: Arc<App>, project: String, agent: Arc<Agent>, rx: mpsc::Receiver<String>) {
-    let detail = match run_pi(&app, &project, &agent, rx).await {
+async fn run(
+    app: Arc<App>,
+    project: String,
+    agent: Arc<Agent>,
+    start: Start,
+    rx: mpsc::Receiver<String>,
+) {
+    let detail = match run_pi(&app, &project, &agent, start, rx).await {
         Ok(d) => d,
         Err(e) => e.to_string(),
     };
     let detail = agent.stopped_for.lock().unwrap().take().unwrap_or(detail);
     agent.set_status("exited", &detail);
     app.agents.forget(&project, &agent);
+    app.agents.tell_chats(&project);
 }
 
 async fn run_pi(
     app: &Arc<App>,
     project: &str,
     agent: &Arc<Agent>,
+    start: Start,
     mut rx: mpsc::Receiver<String>,
 ) -> std::io::Result<String> {
     agent.set_status("starting", "starting the container");
@@ -299,12 +521,15 @@ async fn run_pi(
     )?;
     let agent_dir = app.runtime.agent_dir(&app.store, project);
     let mut argv = app.pi.clone();
-    argv.extend(
-        ["--mode", "rpc", "--continue", "--session-dir"]
-            .map(String::from)
-            .into_iter()
-            .chain([format!("{agent_dir}/sessions")]),
-    );
+    argv.extend(["--mode", "rpc"].map(String::from));
+    match start {
+        Start::Continue => argv.push("--continue".into()),
+        Start::New => {}
+        Start::Session(file) => {
+            argv.extend(["--session".into(), format!("{agent_dir}/sessions/{file}")])
+        }
+    }
+    argv.extend(["--session-dir".into(), format!("{agent_dir}/sessions")]);
     let env = vec![
         ("PI_CODING_AGENT_DIR".to_string(), agent_dir),
         ("PI_OFFLINE".to_string(), "1".to_string()),
@@ -322,6 +547,7 @@ async fn run_pi(
     if let Some(m) = chosen {
         agent.use_model(&m);
     }
+    agent.ask_state();
 
     let mut stdin = child.stdin.take().expect("piped");
     let stdout = child.stdout.take().expect("piped");
@@ -460,10 +686,22 @@ mod tests {
                 "{changed}"
             );
         }
+        assert_eq!(
+            watched(
+                r#"{"id":"x","type":"response","command":"get_state","success":true,"data":{"sessionFile":"/agent/sessions/2026_a.jsonl","isStreaming":false}}"#
+            ),
+            Some(Watched::Holds(Some("2026_a.jsonl".into())))
+        );
+        assert_eq!(
+            watched(
+                r#"{"id":"x","type":"response","command":"get_state","success":true,"data":{}}"#
+            ),
+            Some(Watched::Holds(None))
+        );
         for not in [
             r#"{"id":"r3","type":"response","command":"new_session","success":true,"data":{"cancelled":true}}"#,
             r#"{"id":"r4","type":"response","command":"switch_session","success":false,"error":"x"}"#,
-            r#"{"id":"r5","type":"response","command":"get_state","success":true}"#,
+            r#"{"id":"r5","type":"response","command":"get_messages","success":true}"#,
             r#"{"type":"message_update","text":"{\"type\":\"agent_start\"}"}"#,
         ] {
             assert_eq!(watched(not), None, "{not}");

@@ -698,6 +698,67 @@ async fn agent_socket_relays_allowed_commands_to_one_shared_pi() {
     next_text(&mut a, |v| v["type"] == "hello").await;
 }
 
+/// A conversation at work keeps its Pi; another conversation of the project gets one of its own.
+#[tokio::test]
+async fn a_second_conversation_works_beside_one_at_work() {
+    let e = env().await;
+    e.app.store.create("site", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    let mut a = ws(&addr, "/api/projects/site/agent", &e.key).await;
+    next_text(&mut a, |v| v["type"] == "hello").await;
+    a.send(tungstenite::Message::Text(
+        r#"{"id":"a-1","type":"prompt","message":"long work"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    next_text(&mut a, |v| v["type"] == "agent_start").await;
+
+    // The first Pi works and is looked at: a new conversation starts a second Pi.
+    let mut b = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
+    next_text(&mut b, |v| v["type"] == "hello").await;
+    assert_eq!(e.app.agents.all().len(), 2);
+    b.send(tungstenite::Message::Text(
+        r#"{"id":"b-1","type":"prompt","message":"other work"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        next_text(&mut b, |v| v["got"]["id"] == "b-1").await["got"]["message"],
+        "other work"
+    );
+    next_text(&mut b, |v| v["type"] == "agent_start").await;
+    // Two conversations at work are one busy project.
+    let (_, _, body) = call(&e.app, get("/api/model", Some(&e.key))).await;
+    let model: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(model["busy"], json!(["site"]));
+
+    // The first one is stopped and left: its Pi stays as the spare one, and takes the next
+    // conversation asked for without a third Pi.
+    a.send(tungstenite::Message::Text(
+        r#"{"id":"a-2","type":"abort"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    a.close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut c = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
+    let took = next_text(&mut c, |v| v["got"]["type"] == "new_session").await;
+    assert_eq!(took["got"]["id"], "llmbox-switch");
+    assert_eq!(e.app.agents.all().len(), 2);
+
+    // Not a file of the sessions folder: refused, no Pi started.
+    let mut d = ws(
+        &addr,
+        "/api/projects/site/agent?chat=..%2Fkey.jsonl",
+        &e.key,
+    )
+    .await;
+    let no = next_text(&mut d, |v| v["type"] == "llmbox_status").await;
+    assert_eq!(no["pi"], "refused");
+    assert_eq!(e.app.agents.all().len(), 2);
+}
+
 async fn assert_closed(s: &mut Ws) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(m)) = s.next().await {

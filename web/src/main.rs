@@ -832,6 +832,8 @@ fn busy_projects(app: &App) -> Vec<String> {
         .map(|(name, _)| name)
         .collect();
     busy.sort();
+    // A project with several conversations at work is one project.
+    busy.dedup();
     busy
 }
 
@@ -930,7 +932,20 @@ async fn list_sessions(State(app): State<Arc<App>>, Path(name): Path<String>) ->
         Err(e) => return io_error(e),
     };
     match tokio::task::spawn_blocking(move || sessions::list(&dir, &cwd)).await {
-        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Ok(list)) => {
+            // `working`: an agent of the project is at work in that conversation right now.
+            let chats = app.agents.chats(&name);
+            let working = |file: &serde_json::Value| {
+                chats["chats"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|c| c["file"] == *file && c["working"] == true))
+            };
+            let mut list = serde_json::to_value(list).unwrap_or_default();
+            for s in list.as_array_mut().into_iter().flatten() {
+                s["working"] = working(&s["file"]).into();
+            }
+            Json(list).into_response()
+        }
         Ok(Err(e)) => io_error(e),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1033,20 +1048,43 @@ async fn serve_view(app: &App, token: &str, name: &str, path: &str) -> Response 
         .expect("valid response")
 }
 
+#[derive(Deserialize)]
+struct ChatQuery {
+    /// The conversation to open: a file of the project's list, or `new`. Without it, the
+    /// project's first agent, started on the most recent conversation.
+    chat: Option<String>,
+}
+
 async fn agent_socket(
     State(app): State<Arc<App>>,
     Path(name): Path<String>,
+    Query(q): Query<ChatQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
     ws.on_upgrade(move |socket| async move {
-        let agent = app.agents.get_or_start(&app, &name);
-        let mut events = agent.events.subscribe();
         let (mut tx, mut rx) = socket.split();
-        if tx.send(Message::Text(agent.status().into())).await.is_err() {
-            return;
+        let agent = match q.chat.as_deref().filter(|c| !c.is_empty()) {
+            None => app.agents.get_or_start(&app, &name),
+            Some(chat) => match app.agents.open(&app, &name, chat) {
+                Ok(a) => a,
+                Err(e) => {
+                    let line = json!({"type": "llmbox_status", "pi": "refused", "detail": e});
+                    let _ = tx.send(Message::Text(line.to_string().into())).await;
+                    let _ = tx.close().await;
+                    return;
+                }
+            },
+        };
+        let mut events = agent.events.subscribe();
+        for line in [agent.status(), app.agents.chats(&name).to_string()] {
+            if tx.send(Message::Text(line.into())).await.is_err() {
+                drop(events);
+                app.agents.tidy(&name);
+                return;
+            }
         }
         loop {
             tokio::select! {
@@ -1063,7 +1101,12 @@ async fn agent_socket(
                 },
                 msg = rx.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
-                        if let Err(e) = agent.send(&t).await {
+                        let sent = match agent::switch_target(&t) {
+                            Some(f) if app.agents.held_elsewhere(&name, &f, &agent) =>
+                                Err("this conversation is open in another agent of the project: open it from the list".to_string()),
+                            _ => agent.send(&t).await,
+                        };
+                        if let Err(e) = sent {
                             let err = json!({"type": "response", "command": "llmbox", "success": false, "error": e});
                             if tx.send(Message::Text(err.to_string().into())).await.is_err() { break }
                         }
@@ -1074,6 +1117,9 @@ async fn agent_socket(
             }
         }
         let _ = tx.close().await;
+        // The agent nobody looks at any more may go, unless it works.
+        drop(events);
+        app.agents.tidy(&name);
     })
 }
 

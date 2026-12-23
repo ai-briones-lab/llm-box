@@ -48,6 +48,7 @@ const state = {
   unfolded: new Set(), // projects whose conversations show in the sidebar
   queue: [],         // messages sent while the agent works, until Pi hands them over
   working: [],       // projects whose agent works, as the server last said (asked every 15 s)
+  chats: [],         // the open project's conversations held by an agent: [{file, working}], as the server says at each change
 };
 
 // ---------- Light and dark ----------
@@ -173,7 +174,7 @@ let drawnProjects = '';
 function renderProjects() {
   renderTitle();
   if (!state.current && !chat.project) renderWelcome();
-  const now = JSON.stringify([state.projects, state.current, state.sessionFile, state.busy, state.working, [...state.unfolded], state.sessions]);
+  const now = JSON.stringify([state.projects, state.current, state.sessionFile, state.busy, state.working, state.chats, [...state.unfolded], state.sessions]);
   if (now === drawnProjects) return;
   drawnProjects = now;
   const list = $('project-list');
@@ -238,13 +239,13 @@ function convItems(p) {
   const here = p.name === state.current;
   const items = state.sessions[p.name];
   const out = [];
-  // Pi holds one conversation of a project at a time: no other one while its agent works.
-  const locked = here && state.busy;
-  const row = (b, current) => {
+  // Each conversation at work has an agent of its own: the open project's as the server says at
+  // each change, the others' as its list last said.
+  const atWork = (it) => (here ? state.chats.some((c) => c.working && c.file === it.file) : !!it.working);
+  const row = (b, current, working) => {
     b.type = 'button';
     if (current) b.setAttribute('aria-current', 'true');
-    else if (locked) { b.disabled = true; b.title = 'Wait until the agent has finished, or stop it'; }
-    if (current && state.busy) b.append(workingMark());
+    if (working) b.append(workingMark());
     const li = el('li');
     li.append(b);
     out.push(li);
@@ -252,12 +253,13 @@ function convItems(p) {
   if (!items) out.push(el('li', 'side-note', 'Loading…'));
   for (const it of items || []) {
     const current = here && it.file === state.sessionFile;
+    const working = (current && state.busy) || atWork(it);
     const b = el('button', 'conv');
     b.dataset.key = `c:${p.name}:${it.file}`;
     b.append(el('span', 't', convTitle(it)));
-    if (!(current && state.busy)) b.append(el('span', 'when', shortDate(it.modified)));
+    if (!working) b.append(el('span', 'when', shortDate(it.modified)));
     b.addEventListener('click', () => openConversation(p.name, it.file));
-    row(b, current);
+    row(b, current, working);
   }
   // A conversation without a message yet is not in the server's list: it is this line.
   const fresh = here && !!state.sessionFile && !currentConv();
@@ -265,7 +267,7 @@ function convItems(p) {
   add.dataset.key = 'n:' + p.name;
   add.append(icon('plus', true), el('span', 't', 'New conversation'));
   add.addEventListener('click', () => openConversation(p.name, null));
-  row(add, fresh);
+  row(add, fresh, fresh && state.busy);
   return out;
 }
 
@@ -277,7 +279,10 @@ function openConversation(name, file) {
   // The project is stopped or was disconnected: the conversation opens once its agent is back.
   if (!chat.ws) { chat.intent = want; chat.wake(name); return; }
   if (file ? file === state.sessionFile : chat.empty) { $('input').focus(); return; }
-  chat.go(want);
+  // This conversation's agent stays at its work, and one that another agent holds stays with it:
+  // the page goes to the agent of the other conversation. Else the agent here opens it.
+  if (state.busy || (file && state.chats.some((c) => c.file === file))) chat.move(want);
+  else chat.go(want);
 }
 
 function renderTitle() {
@@ -1134,6 +1139,9 @@ const chat = {
   tools: {},          // toolCallId -> details element
   hold: false,        // the internet switch is restarting the agent
   intent: null,       // the conversation to open once the agent answers: { file } (null: a new one)
+  want: null,         // the conversation whose agent the socket asks for: a file, 'new', or null (the project's first agent)
+  fresh: false,       // that conversation is a new one, not yet given the menu's thinking level
+  warned: new Set(),  // the projects where this page has said that conversations at work share the files
   empty: true,        // the open conversation has no message yet
   note: null,         // something the server says once (the container was made anew), not yet under a loaded conversation
   noted: new Set(),   // the notes already shown there
@@ -1142,6 +1150,9 @@ const chat = {
     this.close();
     this.project = project;
     this.retry = 0;
+    this.want = null;
+    this.fresh = false;
+    state.chats = [];
     this.note = null;
     messagesEl.replaceChildren();
     this.open();
@@ -1155,6 +1166,20 @@ const chat = {
     showUsage(null);
     setComposer(false);
   },
+  // Leaves this conversation's agent for the one of another conversation of the project (the
+  // server finds or starts it): what the agent here is doing goes on.
+  move(want) {
+    const project = this.project;
+    this.close();
+    this.project = project;
+    this.retry = 0;
+    this.want = want.file || 'new';
+    this.fresh = !want.file;
+    state.sessionFile = null;
+    messagesEl.replaceChildren();
+    renderProjects();
+    this.open();
+  },
   // Asks Pi for another conversation of the project, or for a new one.
   go(want) {
     if (want.file) this.send({ type: 'switch_session', session: want.file });
@@ -1164,12 +1189,19 @@ const chat = {
     const project = this.project;
     if (!project) return;
     setConn('Connecting…');
-    const ws = new WebSocket(wsUrl(`/api/projects/${encodeURIComponent(project)}/agent`));
+    // The conversation asked for, or after a lost link the one that was open; none: the project's first agent.
+    const which = this.want || state.sessionFile;
+    const ws = new WebSocket(wsUrl(`/api/projects/${encodeURIComponent(project)}/agent` + (which ? `?chat=${encodeURIComponent(which)}` : '')));
     this.ws = ws;
     ws.onopen = () => {
       this.retry = 0;
       setConn('');
       setComposer(true);
+      // A new conversation starts at the project's default (off): keep the menu's level.
+      if (this.fresh) {
+        this.fresh = false;
+        if ($('think-select').value !== 'off') this.send({ type: 'set_thinking_level', level: $('think-select').value });
+      }
       this.send({ type: 'get_state' });
       this.send({ type: 'get_messages' });
     };
@@ -1219,6 +1251,7 @@ const chat = {
       case 'response': return this.onResponse(rec);
       case 'llmbox_status': return this.onStatus(rec);
       case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
+      case 'llmbox_chats': state.chats = rec.chats || []; renderProjects(); return;
       case 'agent_start': setBusy(true); waiting.start(); return;
       case 'agent_settled':
         setBusy(false); this.live = null; this.send({ type: 'get_session_stats' });
@@ -1277,15 +1310,17 @@ const chat = {
       const want = this.intent;
       this.intent = null;
       if (want && (want.file ? want.file !== state.sessionFile : (data.messages || []).length > 0)) {
-        if (!state.busy) { this.go(want); return; }
-        this.renderHistory(data.messages || []);
-        sysLine('The agent of this project is working in this conversation: another one opens once it has finished, or is stopped.');
-      } else this.renderHistory(data.messages || []);
+        if (state.busy || (want.file && state.chats.some((c) => c.file === want.file))) this.move(want);
+        else this.go(want);
+        return;
+      }
+      this.renderHistory(data.messages || []);
       this.send({ type: 'get_session_stats' });
     } else if (kind === 'get_session_stats') showUsage(data);
     else if (kind === 'get_state') {
       if (data.model && data.model.id && data.model.id !== 'unknown') { state.currentModel = data.model.id; }
       state.sessionFile = (data.sessionFile || '').split('/').pop();
+      this.want = null;
       setBusy(!!data.isStreaming);
       // A page opened in the middle of an answer.
       if (data.isStreaming && !this.live) waiting.start(true);
@@ -1309,6 +1344,8 @@ const chat = {
     const text = `Agent ${rec.pi}${rec.detail ? ': ' + rec.detail : ''}`;
     // Stopped or restarted on purpose (Stop, the Internet switch, another model): no error.
     const meant = /^project stopped$|restarting/.test(rec.detail || '');
+    // No agent for this conversation (too many at work): the one asked for is given up.
+    if (rec.pi === 'refused') { this.want = null; sysLine(rec.detail, true); return; }
     sysLine(text, rec.pi === 'exited' && !meant);
     // Comes with every status while that agent lives: shown once here, and once more under the
     // conversation, whose loading clears these lines.
@@ -1582,9 +1619,13 @@ const waiting = {
     const began = Date.now();
     let loading = null;
     const show = () => {
+      // One model for every conversation: while another one is at work, this one waits its turn.
+      const others = state.chats.some((c) => c.working && c.file !== state.sessionFile)
+        || state.working.some((name) => name !== state.current);
       const text = this.answering ? 'Working…'
         : loading ? `Loading the model ${loading}…`
-          : sure ? 'Working…' : 'The model is reading the conversation…';
+          : others ? 'Waiting for the model: another conversation is using it too…'
+            : sure ? 'Working…' : 'The model is reading the conversation…';
       if (label.textContent !== text) label.textContent = text;
     };
     this.show = show;
@@ -1879,7 +1920,16 @@ $('composer').addEventListener('submit', (ev) => {
   if (!text.trim()) return;
   const cmd = { type: 'prompt', message: text };
   if (state.busy) cmd.streamingBehavior = 'followUp';
-  if (chat.send(cmd)) { $('input').value = ''; fitInput(); }
+  // A second conversation of the project starts to work: said once a project, where it happens.
+  const shared = !state.busy && !chat.warned.has(state.current)
+    && state.chats.some((c) => c.working && c.file !== state.sessionFile);
+  if (chat.send(cmd)) {
+    $('input').value = ''; fitInput();
+    if (shared) {
+      chat.warned.add(state.current);
+      sysLine('Another conversation of this project is at work too. Both work in the same folder and can change the same files; they take turns on the model, so each is slower.');
+    }
+  }
 });
 $('input').addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); $('composer').requestSubmit(); }

@@ -1595,6 +1595,7 @@ function usageLine(m) {
 const usage = {
   stats: null,     // Pi's get_session_stats
   messages: null,  // the messages in the context, asked for when the panel is open
+  system: {},      // conversation -> its instructions and tools in tokens, as last worked out
   req: null,       // id of that get_messages request (answered here, not drawn in the chat)
   open: false,
 };
@@ -1629,16 +1630,18 @@ function messagePart(m) {
 }
 
 // The total is measured by the model (Pi's contextUsage). The instructions are what the first
-// answer since the last summary read beyond the messages before it; the rest is shared between
-// the messages in proportion to their size.
-function usageParts(total, messages) {
+// answer written since the last summary read beyond the messages before it; the rest is shared
+// between the messages in proportion to their size. After a summary Pi keeps some older messages:
+// an answer among them still carries what it read before the summary, so only an answer newer
+// than the summary counts, and until there is one the figure of before is kept.
+function usageParts(total, messages, known) {
   const est = [];
-  let since = 0;
-  messages.forEach((m, i) => { if (m.role === 'compactionSummary') since = i; });
+  let summary = null;
+  for (const m of messages) if (m.role === 'compactionSummary') summary = m;
   let system = null;
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    if (m.role === 'assistant' && i > since && m.usage && (m.usage.input || m.usage.cacheRead)) {
+  for (const m of messages) {
+    const fresh = !summary || (m.timestamp || 0) > (summary.timestamp || 0);
+    if (m.role === 'assistant' && fresh && m.usage && (m.usage.input || m.usage.cacheRead)) {
       const before = est.reduce((a, [, n]) => a + n, 0);
       system = Math.max(0, m.usage.input + (m.usage.cacheRead || 0) + (m.usage.cacheWrite || 0) - before);
       break;
@@ -1646,6 +1649,7 @@ function usageParts(total, messages) {
     const p = messagePart(m);
     if (p) est.push(p);
   }
+  if (system == null && known != null) system = known;
   const all = messages.map(messagePart).filter(Boolean);
   const sum = all.reduce((a, [, n]) => a + n, 0);
   if (total == null) total = (system || 0) + sum;
@@ -1681,7 +1685,9 @@ function renderUsagePanel() {
   const model = state.models[state.currentModel];
   const compactAt = model && model.compact_at;
   const total = c.tokens;
-  const parts = usageParts(total, usage.messages || []);
+  const conv = `${state.current}/${state.sessionFile}`;
+  const parts = usageParts(total, usage.messages || [], usage.system[conv]);
+  if (parts.system >= 1) usage.system[conv] = parts.system;
   const used = total ?? Object.values(parts).reduce((a, b) => a + b, 0);
   const pc = (n) => `${(100 * n / win).toFixed(1)}%`;
 
@@ -1707,10 +1713,12 @@ function renderUsagePanel() {
     const name = el('td', 'up-name');
     name.append(el('span', `sw p-${cls}`), document.createTextNode(label));
     if (hint) name.title = hint;
-    tr.append(name, el('td', 'num', fmtInt(n)), el('td', 'num', pc(n)));
+    // Not worked out yet (just after a summary, on a page opened since): said, not shown as 0.
+    if (n == null) tr.append(name, el('td', 'num', '?'), el('td', 'num', ''));
+    else tr.append(name, el('td', 'num', fmtInt(n)), el('td', 'num', pc(n)));
     rows.append(tr);
   };
-  for (const [k, label, hint] of USAGE_PARTS) if (parts[k] >= 1 || k === 'system') row(k, label, parts[k], hint);
+  for (const [k, label, hint] of USAGE_PARTS) if (parts[k] >= 1 || k === 'system') row(k, label, k === 'system' && !(parts[k] >= 1) ? null : parts[k], hint);
   if (reserve) row('reserve', 'Room kept for the summary', reserve, 'the model needs it to write the summary and its next answer');
   row('free', 'Free space', Math.max(0, win - reserve - used));
 

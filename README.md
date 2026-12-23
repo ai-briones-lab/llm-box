@@ -162,7 +162,19 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   frame, and use a terminal, all in one page (light or dark, as your system or as you choose). The gear next
   to a project opens its options: "Rename" moves its
   files and conversations to a new name (not while the agent works) and "Delete" removes
-  the project for good, files and conversations included, once its name is typed. Each project runs in its own Podman
+  the project for good, files and conversations included, once its name is typed. A project has
+  several conversations, listed under it: start a task in one, open another (or "New conversation")
+  and work there while the first goes on; a turning mark shows the ones at work, and coming back to
+  one shows its answer as far as it is written. Two conversations of a project may work at the same
+  time (a message sent to a third is refused and stays in the box until one has finished or is
+  stopped; `--working-chats N` on the server changes the number). They take turns on the one
+  model, one answer or tool call at a time, so each is slower, and they work in the same folder:
+  two can change the same files, which the page says once when the second one starts. Stop stops
+  the conversation on the screen; the project's own Stop stops them all. Each conversation at work
+  or open in a page has an agent process of its own in the project's container (four at most, about
+  130 MB each); one that nobody used for 30 minutes is stopped when the project has several, and
+  starts again when you come back to its page. The page's address holds the conversation, so a
+  reload, or the address opened on a phone, comes back to it. Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch in the project's options);
   even with Internet, a firewall table keeps the containers off your local network (only
   them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched),

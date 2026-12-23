@@ -240,6 +240,7 @@ p.error {
 .sys { color: var(--muted); font-size: 13px; text-align: center; margin: 8px 0 10px; overflow-wrap: anywhere; }
 .sys.bad { color: var(--danger); background: var(--danger-soft); border-radius: var(--r-s); padding: 6px 12px; text-align: left; }
 .status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; margin: 10px 0 0; }
+.status > [aria-hidden=true]:last-child { white-space: nowrap; flex: none; }
 
 /* Answers in Markdown */
 .markdown > :first-child { margin-top: 0; }

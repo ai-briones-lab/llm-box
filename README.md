@@ -144,8 +144,41 @@ llm-box status
 These commands were first called `model list`, `model get`...: the commands `model`, `vpn` and `agent-shell`
 are gone (an update removes them): everything is `llm-box ...`, and `llm-box help` lists it.
 
-Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models.ini`, then
-`llm-box reload`.
+Settings per model (sampling, thinking) go in `/etc/llm-box/models.ini`, then `llm-box reload`.
+
+### Context: how much a model keeps in mind
+
+The context is what a model has in front of it at once: the conversation, the files it read and
+the answer it is writing, counted in tokens (pieces of words, about four characters each). When
+it is full, the agent sums up the older part of the conversation to make room. A larger context
+lets it work longer on more files before that happens.
+
+```sh
+llm-box context                 # each model: its context, the largest it allows, the lighter memory
+llm-box context qwen4           # what other sizes would cost in memory, without changing anything
+llm-box context qwen4 64k       # change it (also written 65536); the model starts again
+llm-box context qwen4 32768     # and back
+llm-box context qwen4 64k --light on    # the lighter context memory (off again: --light off)
+```
+
+- The command writes the line `c = ...` of the model in `models.ini` (it asks for sudo) and leaves
+  every other line alone. A model that is in memory starts again at once: an answer being written
+  is cut, the conversation is kept and is read again from its start at the next message.
+- It refuses a size above what the model was made for (read from the model's file), and one
+  below 8192: the agent's own instructions and one answer would fill it.
+- A larger context takes more memory, in proportion. Before changing anything the command says
+  how much, as llama.cpp works it out from the model's file (`llama-fit-params`; compared here
+  with the memory really used by two small models on the processor: the same within 1%). For
+  Qwen 4 it gives 0.8 GB at 32768 tokens, 1.6 GB at 65536, 3.2 GB at 131072.
+- It says whether model and context should still fit the graphics card, and never refuses for
+  that: what does not fit the card goes to RAM (llama.cpp's `--fit`), which works but is much
+  slower. A model already shared between card and RAM, like Qwen 4 on an 11 GB card, gets a
+  little slower with each GB more. The command prints the way back.
+- `--light on` is the lighter context memory: llama.cpp keeps the context in 8 bits a number
+  instead of 16 (`cache-type-k` and `cache-type-v` = `q8_0`), a little more than half the memory
+  (Qwen 4: 0.9 GB instead of 1.6 at 65536 tokens). The answers can be a little less exact, and
+  sometimes slower. It is off unless you ask, and needs flash attention, which llama.cpp
+  switches on by itself.
 
 ## Working from a distance
 
@@ -409,7 +442,7 @@ The limits, said plainly:
 
 ## Tests
 
-`tests/test.sh` checks the quant choice, the VPN device manager, `report.sh`, `llm-box`, `web.sh`
+`tests/test.sh` checks the quant choice, `llm-box context`, the VPN device manager, `report.sh`, `llm-box`, `web.sh`
 and its helper for the local addresses (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
 there (`cd web && cargo test`: the server with a stand-in router and agent, no container). The app has
 one of its own (`cd app && cargo test`, with `libwebkitgtk-6.0-dev`).

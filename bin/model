@@ -46,6 +46,9 @@ llm-box load NAME                load a model (the one loaded before is unloaded
 llm-box unload [NAME]            free the memory
 llm-box rm owner/repo[:quant]    delete a downloaded model
 llm-box reload                   read models.ini again
+llm-box context                  the context of each model (the tokens it keeps in mind), and the largest it allows
+llm-box context NAME [SIZE] [--light on|off]
+                                 what other sizes would cost; with SIZE (65536 or 64k) or --light: change it
 llm-box status                   service, card memory, disk
 llm-box ask [NAME] "question"    one question, to the loaded model or to NAME (loaded in its place)
 EOF
@@ -421,6 +424,347 @@ catalogue_table() {
   echo "  qwen4-abliterated reuses the n-gram table of a Qwen 4 already here, else downloads it too ($QWEN4_TABLE_GB GB)"
 }
 
+# --- llm-box context: how many tokens a model keeps in mind, the line "c = N" of its section.
+
+# Below this the agent has no room: its instructions and tools take several thousand tokens, Pi
+# keeps 4096 free, and an answer may take half of the context.
+CONTEXT_FLOOR=8192
+# The lighter context memory: llama.cpp keeps the context in 8 bits a number instead of 16
+# (q8_0, about half the memory). q4_0 would halve it again, with clearly worse answers.
+LIGHT_TYPE=q8_0
+K_CONTEXT='c|ctx-size' K_CACHE_K='ctk|cache-type-k' K_CACHE_V='ctv|cache-type-v'
+
+sections() { grep -oE '^\[[^]]+\]' "$INI" 2>/dev/null | tr -d '[]' | grep -vxF '*' || true; }
+
+# ini_get SECTION KEYS -> the value of the key (KEYS: its names, a|b) in that section.
+ini_get() {
+  awk -v s="[$1]" -v keys="$2" '
+    /^\[/ { h = $0; sub(/[ \t\r]+$/, "", h); in_s = (h == s); next }
+    in_s && $0 ~ "^[ \t]*(" keys ")[ \t]*=" { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t\r]+$/, ""); v = $0 }
+    END { if (v != "") print v }' "$INI" 2>/dev/null
+}
+# The value for a model: its own, else the one of [*] for every model.
+setting() { local v; v=$(ini_get "$1" "$2"); [ -n "$v" ] || v=$(ini_get '*' "$2"); echo "$v"; }
+
+# ini_edit SECTION KEYS [LINE] -> models.ini with that key of the section replaced by LINE where
+# it stands (after the section's last setting when it has none), or taken away without LINE.
+# Every other line stays as it is.
+ini_edit() {
+  awk -v s="[$1]" -v keys="$2" -v line="${3:-}" '
+    { text[NR] = $0 }
+    /^\[/ { h = $0; sub(/[ \t\r]+$/, "", h); in_s = (h == s); if (in_s) last = NR; next }
+    in_s && $0 ~ "^[ \t]*(" keys ")[ \t]*=" { if (at) drop[NR] = 1; else at = NR; last = NR; next }
+    in_s && !/^[ \t\r]*([;#].*)?$/ { last = NR }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (i == at) { if (line != "") print line }
+        else if (!(i in drop)) print text[i]
+        if (!at && i == last && line != "") print line
+      }
+    }' "$INI"
+}
+
+# write_edit SECTION KEYS [LINE]: that change, written. An empty result is never written.
+write_edit() {
+  local text
+  text=$(ini_edit "$@") && [ -n "$text" ] || fail "$INI could not be read: nothing changed"
+  save_ini "$text"
+}
+
+# light_state NAME -> on, off, or what was written by hand (k/v types that are not ours).
+light_state() {
+  local k v
+  k=$(setting "$1" "$K_CACHE_K"); v=$(setting "$1" "$K_CACHE_V")
+  if [ -z "$k$v" ]; then echo off
+  elif [ "$k" = "$LIGHT_TYPE" ] && [ "$v" = "$LIGHT_TYPE" ]; then echo on
+  else echo "by hand (${k:-f16}/${v:-f16})"; fi
+}
+
+# model_file NAME -> the first GGUF file of a model of models.ini, nothing when it is not here
+# (not downloaded yet) or cannot be read (the service's files: root reads them).
+model_file() {
+  local f repo quant
+  f=$(ini_get "$1" 'm|model')
+  if [ -z "$f" ]; then
+    repo=$(ini_get "$1" 'hf|hfr|hf-repo'); [ -n "$repo" ] || return 0
+    quant=''; [[ $repo != *:* ]] || { quant=${repo##*:}; repo=${repo%:*}; }
+    f=$(ini_get "$1" 'hff|hf-file')
+    # The first file of a model in several parts sorts first; the image projector is not the model.
+    f=$(find -L "$HF_CACHE" -ipath "*models--${repo//\//--}/snapshots/*" -iname "*${f:-${quant:-Q4_K_M}}*" \
+          -iname '*.gguf' ! -iname '*mmproj*' 2>/dev/null | sort | head -1)
+  fi
+  [ -r "$f" ] && echo "$f"
+  return 0
+}
+
+# gguf_context FILE -> the context the model was made for (the number "ARCH.context_length" of
+# the file's header). The header is walked byte by byte: it is short, and the vocabulary, which
+# is long, comes after the number.
+gguf_context() {
+  od -An -v -tu1 -w1 -N 134217728 "$1" 2>/dev/null | awk '
+    function want(n, st) { need = n; num = 0; mul = 1; state = st }
+    function next_kv() { if (++seen > nkv) exit; want(8, "klen") }
+    function size_of(t) { return t == 0 || t == 1 || t == 7 ? 1 : t == 2 || t == 3 ? 2 : t == 4 || t == 5 || t == 6 ? 4 : t == 10 || t == 11 || t == 12 ? 8 : 0 }
+    function go(st) { if (st == "kv") next_kv(); else next_elem() }
+    function skip_then(n, st) { if (n > 0) { skip = n; after = st } else go(st) }
+    function next_elem() { if (left-- > 0) want(8, "elen"); else next_kv() }
+    BEGIN { want(4, "magic") }
+    skip > 0 { if (--skip == 0) go(after); next }
+    state == "kstr" {
+      if (length(key) < 200) key = key sprintf("%c", $1 + 0)
+      if (--need == 0) want(4, "vtype")
+      next
+    }
+    {
+      num += $1 * mul; mul *= 256
+      if (--need > 0) next
+      if (state == "magic") { if (num != 1179993927) exit; want(4, "version") }  # "GGUF"
+      else if (state == "version") want(8, "ntensors")
+      else if (state == "ntensors") want(8, "nkv")
+      else if (state == "nkv") { nkv = num; next_kv() }
+      else if (state == "klen") { if (num < 1 || num > 65535) exit; key = ""; want(num, "kstr") }
+      else if (state == "vtype") {
+        if (num == 8) want(8, "slen")               # a string
+        else if (num == 9) want(4, "atype")         # a list
+        else if (size_of(num)) want(size_of(num), "val")
+        else exit
+      }
+      else if (state == "val") { if (key ~ /^[^.]+\.context_length$/) { print num; exit } next_kv() }
+      else if (state == "slen") skip_then(num, "kv")
+      else if (state == "atype") { atype = num; want(8, "acount") }
+      else if (state == "acount") {
+        left = num
+        if (atype == 8) next_elem()
+        else if (size_of(atype)) skip_then(left * size_of(atype), "kv")
+        else exit
+      }
+      else if (state == "elen") skip_then(num, "elem")
+    }'
+}
+
+# model_max NAME [FILE] -> the largest context the model itself allows: from its file, else
+# from the router when the model is loaded. Nothing when neither is there.
+model_max() {
+  local max=''
+  [ -z "${2:-}" ] || max=$(gguf_context "$2")
+  [ -n "$max" ] || max=$(api "$URL/models" 2>/dev/null |
+    jq -r --arg m "$1" '.data[] | select(.id == $m) | .meta.n_ctx_train // empty' 2>/dev/null) || true
+  echo "$max"
+}
+
+# fit_memory FILE CONTEXT [light] -> "MODEL CONTEXT" in MiB: what llama.cpp itself works out for
+# that file and context, without loading the model (about a second). Nothing when its tool is
+# missing or says nothing. "--device none": the card, busy with the loaded model, is not asked;
+# the sizes are the same wherever the parts end up. Its third number, the working memory, is
+# left out: it is some 0.5 GB where the server takes far less (measured on the processor).
+fit_memory() {
+  local tool=$LLAMA_ROOT/current/llama-fit-params light=()
+  [ -x "$tool" ] && [ -n "$1" ] || return 0
+  [ -z "${3:-}" ] || light=(--cache-type-k "$LIGHT_TYPE" --cache-type-v "$LIGHT_TYPE")
+  timeout 120 "$tool" --model "$1" --ctx-size "$2" --parallel 1 --device none -lv 4 "${light[@]}" 2>&1 >/dev/null |
+    sed -n 's/.*- Host *| *[0-9]* = *\([0-9]*\) + *\([0-9]*\) + .*/\1 \2/p' | head -1 || true
+}
+gb() { awk -v m="$1" 'BEGIN {printf "%.1f", m / 1024}'; }
+
+# weights_gb NAME MODEL_MIB -> what the model itself keeps in memory, in GB. Qwen 4's second
+# file, the n-gram table, stays on disk: the lists above have its real size.
+weights_gb() {
+  local size=''
+  case $1 in
+    qwen4) size=$(awk -v q="$(ini_quant)" '$1 == q {print $2}' <<<"$QWEN4_QUANTS") ;;
+    qwen4-abliterated) size=$(awk -v q="$(ablit_quant)" '$1 == q {print $2}' <<<"$ABLIT_QUANTS") ;;
+  esac
+  [ -n "$size" ] || size=$(gb "$2")
+  echo "$size"
+}
+
+# where_it_fits WEIGHTS_GB OLD_MIB NEW_MIB: one or two sentences on the card and the RAM. OLD
+# and NEW: the memory for the context; OLD is empty when it is not known.
+# llama.cpp keeps 1 GB of the card free and puts what does not fit there in RAM.
+where_it_fits() {
+  local ram card
+  ram=$(ram_gb); card=$(card_gb)
+  [ -n "$card" ] || { echo 'The card'\''s memory cannot be read: whether it fits there is not known.'; return; }
+  awk -v w="$1" -v o="$2" -v n="$3" -v ram="$ram" -v card="$card" 'BEGIN {
+    new = w + n / 1024; old = (o == "" ? new : w + o / 1024); room = card - 1
+    all = (card > 1 ? card - 1 : 0) + (ram > 4 ? ram - 4 : 0)
+    if (card == 0) printf "No graphics card is used: model and context take about %.1f GB of the %d GB of RAM.\n", new, ram
+    else if (new <= room) printf "With the model that makes about %.1f GB: it should fit the %d GB card.\n", new, card
+    else if (old <= room) printf "With the model that makes about %.1f GB: too much for the %d GB card, of which llama.cpp keeps 1 GB free. It then keeps part of the model in RAM, which works but is much slower.\n", new, card
+    else if (new > old) printf "The model is already shared between the %d GB card and the RAM (about %.1f GB in all). The %.1f GB more push more of it into RAM, which is much slower than the card: expect slower answers.\n", card, new, new - old
+    else printf "The model stays shared between the %d GB card and the RAM (about %.1f GB in all).\n", card, new
+    if (new > all) printf "That is more than this machine has for models (about %d GB): it may get very slow, or not load. Then go back.\n", all
+  }'
+}
+
+LIGHT_TRADE='the context takes about half the memory; answers can be a little less exact, and sometimes slower'
+
+context_list() {
+  local name c max file unknown=''
+  [ -r "$INI" ] || fail "$INI cannot be read"
+  echo "The context of each model: how many tokens (pieces of words) it keeps in mind at once,"
+  echo "the conversation, the files read and its answer together ($INI)."
+  echo
+  printf '  %-24s %9s %9s  %s\n' NAME CONTEXT LARGEST 'LIGHTER MEMORY'
+  for name in $(sections); do
+    c=$(setting "$name" "$K_CONTEXT"); file=$(model_file "$name"); max=$(model_max "$name" "$file")
+    [ -n "$max" ] || unknown=1
+    printf '  %-24s %9s %9s  %s\n' "$name" "${c:-not set}" "${max:-?}" "$(light_state "$name")"
+  done
+  [ -n "$(sections)" ] || echo '  no model yet: llm-box get NAME (llm-box list)'
+  echo
+  [ -z "$unknown" ] || echo '  ?: the file of the model is not here yet (llm-box get NAME), or only root can read it.'
+  echo '  LARGEST is what the model was made for. More context takes more memory:'
+  echo '  llm-box context NAME                 what other sizes would cost'
+  echo '  llm-box context NAME SIZE            change it (SIZE in tokens: 65536 or 64k); the model starts again'
+  echo '  llm-box context NAME --light on|off  the lighter context memory, also after a SIZE:'
+  echo "                                       $LIGHT_TRADE"
+}
+
+# context_show NAME: its line, and what llama.cpp works out for other sizes.
+context_show() {
+  local name=$1 c max file sizes size normal light first=1 model
+  c=$(setting "$name" "$K_CONTEXT"); file=$(model_file "$name"); max=$(model_max "$name" "$file")
+  echo "$name: context ${c:-not set}${c:+ tokens}, largest the model allows: ${max:-not known}; lighter memory: $(light_state "$name")."
+  [ -n "$file" ] || { echo "Its file is not here yet (llm-box get $name), or only root can read it: no memory figures."; return; }
+  # The size it has, then twice and four times that.
+  if [[ $c =~ ^[0-9]{1,9}$ ]] && [ "$c" -ge "$CONTEXT_FLOOR" ]; then sizes="$c $((c * 2)) $((c * 4))"
+  elif [[ $c =~ ^[1-9][0-9]{0,8}$ ]]; then sizes="$c 16384 32768"
+  else sizes='16384 32768 65536'; fi
+  for size in $sizes; do
+    [ -z "$max" ] || [ "$size" -le "$max" ] || [ "$size" = "$c" ] || continue
+    read -r model normal <<<"$(fit_memory "$file" "$size")"
+    [ -n "${normal:-}" ] || { echo "llama.cpp gave no memory figures for it ($LLAMA_ROOT/current/llama-fit-params)."; return; }
+    read -r _ light <<<"$(fit_memory "$file" "$size" light)"
+    if [ -n "$first" ]; then
+      echo 'Memory for the context, as llama.cpp works it out from the file of the model (not measured):'
+      printf '  %9s %10s %10s\n' CONTEXT NORMAL LIGHTER; first=''
+    fi
+    printf '  %9s %7s GB %7s GB%s\n' "$size" "$(gb "$normal")" "$( [ -n "${light:-}" ] && gb "$light" || echo '?')" \
+      "$( [ "$size" != "$c" ] || echo '   now')"
+  done
+  echo "The model itself: about $(weights_gb "$name" "$model") GB. This machine: RAM $(ram_gb) GB$(card=$(card_gb); [ "${card:-0}" = 0 ] || echo ", card $card GB")."
+  echo "Lighter: $LIGHT_TRADE."
+  echo "Change it: llm-box context $name SIZE [--light on|off]"
+}
+
+# parse_size TEXT -> tokens, for 65536 or 64k. Nothing when it is not a size.
+parse_size() {
+  if [[ $1 =~ ^[0-9]{1,9}$ ]]; then echo $((10#$1))
+  elif [[ $1 =~ ^([0-9]{1,6})[kK]$ ]]; then echo $((10#${BASH_REMATCH[1]} * 1024)); fi
+}
+
+# context_set NAME SIZE LIGHT: SIZE and LIGHT (on, off) are empty for what stays as it is.
+context_set() {
+  local name=$1 ask=$2 want_light=$3 size old light_was light_now file max old_mem='' new_mem='' model='' back fa
+  old=$(setting "$name" "$K_CONTEXT"); light_was=$(light_state "$name")
+  size=$old; light_now=$light_was
+  if [ -n "$ask" ]; then
+    size=$(parse_size "$ask")
+    [ -n "$size" ] || fail "'$ask' is not a size: give the number of tokens, like 65536 or 64k"
+  fi
+  [ -z "$want_light" ] || light_now=$want_light
+  if [ "$size" = "$old" ] && [ "$light_now" = "$light_was" ]; then
+    echo "$name already has ${old:+a context of $old tokens and }the lighter memory $light_was: nothing changed."; return
+  fi
+  file=$(model_file "$name"); max=$(model_max "$name" "$file")
+  if [ "$size" != "$old" ]; then
+    [ "$size" -ge "$CONTEXT_FLOOR" ] ||
+      fail "$size tokens is too small: below $CONTEXT_FLOOR the agent has no room to work (its own instructions and one answer fill it)"
+    [ -z "$max" ] || [ "$size" -le "$max" ] ||
+      fail "$name was made for $max tokens at most: $size is too much (llm-box context shows the largest of each model)"
+  fi
+  if [ "$light_now" = on ] && [ "$light_was" != on ]; then
+    fa=$(setting "$name" 'fa|flash-attn')
+    [[ ! $fa =~ ^(off|false|0)$ ]] ||
+      fail "the lighter memory needs flash attention, which $INI switches off (flash-attn = $fa): take that line away first"
+  fi
+  if [ -n "$file" ] && [ -n "$size" ]; then
+    read -r model new_mem <<<"$(fit_memory "$file" "$size" "$([ "$light_now" != on ] || echo light)")"
+    if [ -z "${new_mem:-}" ] && [ "$light_now" = on ] && [ "$light_was" != on ] && [ -n "$(fit_memory "$file" "$size")" ]; then
+      fail "llama.cpp cannot use the lighter memory with $name: nothing changed"
+    fi
+    [[ ! ${old:-x} =~ ^[0-9]+$ ]] || read -r _ old_mem <<<"$(fit_memory "$file" "$old" "$([ "$light_was" = off ] || echo light)")"
+  fi
+
+  if [ "$size" = "$old" ]; then echo "$name: lighter memory $light_now (was $light_was), context ${old:-not set}${old:+ tokens} as before."
+  else echo "$name: context ${old:-not set} -> $size tokens${max:+ (the model allows $max)}, lighter memory $light_now$([ "$light_now" = "$light_was" ] || echo " (was $light_was)")."; fi
+  if [ -n "${new_mem:-}" ]; then
+    echo "Memory for the context: about ${old_mem:+$(gb "$old_mem") GB now, }$(gb "$new_mem") GB then (worked out by llama.cpp from the file of the model, not measured)."
+    where_it_fits "$(weights_gb "$name" "$model")" "$old_mem" "$new_mem"
+  else
+    echo "What it costs in memory could not be worked out$([ -n "$file" ] || echo " (the file of the model is not here yet)"): a context twice as large takes about twice the memory for it."
+  fi
+  [ "$light_now" != on ] || [ "$light_was" = on ] || echo "Lighter memory: $LIGHT_TRADE."
+
+  [ "$size" = "$old" ] || write_edit "$name" "$K_CONTEXT" "c = $size"
+  if [ "$light_now" != "$light_was" ]; then
+    if [ "$light_now" = on ]; then
+      write_edit "$name" "$K_CACHE_K" "cache-type-k = $LIGHT_TYPE"
+      write_edit "$name" "$K_CACHE_V" "cache-type-v = $LIGHT_TYPE"
+    else
+      write_edit "$name" "$K_CACHE_K"; write_edit "$name" "$K_CACHE_V"
+    fi
+  fi
+  back="llm-box context $name${old:+ $old}$([ "$light_now" = "$light_was" ] || { [ "$light_was" = on ] && echo ' --light on' || echo ' --light off'; })"
+  [ -n "$old" ] || [ "$size" = "$old" ] || back="$back, and take the line 'c = $size' out of [$name] in $INI (it had none)"
+  echo "The way back: $back"
+  context_apply "$name" "$size" "$back"
+}
+
+# The router reads models.ini again. A model in memory whose settings changed is stopped by it
+# (an older llama.cpp leaves it: then it is unloaded here), and loaded again at once, so that a
+# context that does not load shows now and not in the middle of the next conversation.
+context_apply() {
+  local name=$1 size=$2 back=$3 was now
+  if ! api "$URL/health" >/dev/null 2>&1; then
+    echo "The model service does not answer on $URL: the change is written, and applies when it runs."; return
+  fi
+  was=$(state "$name")
+  api "$URL/models?reload=1" >/dev/null
+  case $was in
+    loaded|loading|sleeping) ;;
+    *) echo "It applies the next time $name is loaded (llm-box load $name, or a question to it)."; return ;;
+  esac
+  echo "$name was in memory: it starts again with the new settings. An answer being written is cut;"
+  echo "the conversation itself is kept, and is read again from its start at the next message."
+  for _ in $(seq 20); do [ "$(state "$name")" = unloaded ] && break; sleep 0.5; done
+  if [ "$(state "$name")" != unloaded ]; then
+    post '/models/unload' "$(body "$name")" >/dev/null || true
+    for _ in $(seq 120); do [ "$(state "$name")" = unloaded ] && break; sleep 0.5; done
+  fi
+  ( load "$name" ) || fail "$name does not start with these settings. The way back: $back"
+  now=$(api "$URL/models" | jq -r --arg m "$name" '.data[] | select(.id == $m) | .meta.n_ctx // empty')
+  [ -z "$now" ] || echo "$name now runs with a context of $now tokens."
+}
+
+# llm-box context [NAME [SIZE]] [--light [on|off]]
+context_cmd() {
+  local name='' size='' light='' a
+  while [ $# -gt 0 ]; do
+    a=$1; shift
+    case $a in
+      --light=on|--light=off) light=${a#--light=} ;;
+      --light)
+        case ${1:-} in on|off) light=$1; shift ;; '') light=on ;;
+          *) fail "say on or off after --light: llm-box context NAME --light on" ;; esac ;;
+      -*) fail "context has no option $a: llm-box context NAME [SIZE] [--light on|off]" ;;
+      *)
+        if [ -z "$name" ]; then name=$a
+        elif [ -z "$size" ]; then size=$a
+        else fail "one model and one size: llm-box context NAME SIZE [--light on|off]"; fi ;;
+    esac
+  done
+  if [ -z "$name" ]; then
+    [ -z "$light" ] || fail "which model? llm-box context NAME --light $light"
+    context_list; return
+  fi
+  [ -r "$INI" ] || fail "$INI cannot be read"
+  sections | grep -qxF -- "$name" ||
+    fail "no model '$name' in $INI (llm-box context lists them; llm-box get NAME adds one)"
+  if [ -z "$size$light" ]; then context_show "$name"; else context_set "$name" "$size" "$light"; fi
+}
+
 # Follow the router's events for one model until it is loaded, downloaded, or has failed.
 follow() {
   local name=$1 until=$2 kind value last='' loading=''
@@ -527,6 +871,7 @@ main() {
         fail "could not delete $name (a model of models.ini is removed by deleting its section; its files are under the service's Hugging Face cache)"
       echo "$name deleted." ;;
     reload) up; api "$URL/models?reload=1" >/dev/null; echo 'models.ini read again.' ;;
+    context) shift; context_cmd "$@" ;;
     status)
       systemctl is-active llama.service 2>/dev/null | sed 's/^/service: /' || true
       api "$URL/models" 2>/dev/null | jq -r '.data[] | select(.status.value != "unloaded") | "\(.status.value): \(.id)"' || echo "the router does not answer on $URL"

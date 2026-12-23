@@ -36,6 +36,10 @@ ok 'the card seen by llama.cpp is shown' 'grep -q "device *CUDA0: NVIDIA GeForce
 ok 'the llama.cpp build is shown' 'grep -q "llama *build 13435, cuda version" <<<"$out"'
 ok 'it fits on one screen' '[ "$(wc -l <<<"$out")" -le 30 ]'
 
+printf 'version = 1\n[*]\nparallel = 1\nc = 4096\n[qwen4]\nhf-repo = unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS\nc = 65536\ncache-type-k = q8_0\ncache-type-v = q8_0\n[other]\nmodel = /x.gguf\n[small]\nctx-size=8192\n' > "$t/models.ini"
+out=$(LLM_BOX_INI="$t/models.ini" "$R" 2>&1)
+ok 'the context of each model is shown, and the lighter memory' 'grep -qx "context   qwen4 65536 light, other not set, small 8192" <<<"$out"'
+out=$("$R" 2>&1)
 ok 'without the web page it says how to install it' 'grep -q "web *llm-box-web not installed (sudo ./web.sh)" <<<"$out"'
 touch "$t/web.service"; export WEB_UNIT="$t/web.service"
 stub ss 'echo "LISTEN 0 4096 127.0.0.1:9932 0.0.0.0:*"; echo "LISTEN 0 4096 10.9.0.1:9932 0.0.0.0:*"'

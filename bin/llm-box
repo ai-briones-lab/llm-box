@@ -43,6 +43,10 @@ Models
   llm-box ask [NAME] "..."    one question, to the loaded model or to NAME
   llm-box status              the service, the card's memory, the disk
   llm-box reload              read /etc/llm-box/models.ini again, after changing it by hand
+  llm-box context             how much each model keeps in mind (its context), and the largest it allows
+  llm-box context NAME SIZE   change it (SIZE in tokens: 65536 or 64k); the model starts again.
+                              llm-box context NAME says first what other sizes cost in memory;
+                              --light on|off: a lighter context memory, about half the size
 
 The agent
   llm-box agent               the agent in a terminal: then type pi. Ctrl-b then d leaves it
@@ -517,6 +521,8 @@ main() {
       esac ;;
     # bin/model, bin/vpn and bin/agent-shell do the work; they are not commands of their own.
     list|get|load|unload|rm|reload|status|ask) h=$(helper model) || exit 1; exec "$h" "$@" ;;
+    # Root for the model's files (the service's) and for models.ini.
+    context) [ -w "$INI" ] || as_root "$@"; h=$(helper model) || exit 1; exec "$h" "$@" ;;
     agent)
       id agent >/dev/null 2>&1 || { echo 'llm-box: the agent is not installed (install.sh was run with --no-agent)' >&2; exit 1; }
       h=$(helper agent-shell) || exit 1; exec "$h" ;;

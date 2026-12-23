@@ -7,6 +7,7 @@ mod agent;
 mod auth;
 mod boxmodel;
 mod limits;
+mod live;
 mod llama;
 mod permissions;
 mod projects;
@@ -110,6 +111,8 @@ pub struct App {
     pub model: Arc<boxmodel::BoxModel>,
     pub permissions: Arc<Permissions>,
     pub addresses_status: PathBuf,
+    /// The last readings of what is in use, for the page's side panel.
+    pub live: live::Live,
 }
 
 #[tokio::main]
@@ -215,6 +218,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         model,
         permissions,
         addresses_status: args.addresses_status.clone(),
+        live: live::Live::default(),
     })
 }
 
@@ -233,6 +237,8 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/view", get(view_base))
         .route("/api/projects/{name}/agent", get(agent_socket))
         .route("/api/projects/{name}/terminal", get(terminal_socket))
+        .route("/api/projects/{name}/use", get(project_use))
+        .route("/api/use", get(box_use))
         .route("/api/limits", get(limits_info))
         .route("/api/models", get(list_models))
         .route("/api/model", get(get_model).put(set_model))
@@ -876,6 +882,24 @@ async fn list_sessions(State(app): State<Arc<App>>, Path(name): Path<String>) ->
         Ok(Err(e)) => io_error(e),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+/// What is in use now on the box: `box` (`memory_used_mb` of `memory_total_mb`, `cpus`), and
+/// `cards`, one `{memory_used_mb, memory_total_mb, load_percent}` a graphics card, empty
+/// without one. See `live`.
+async fn box_use(State(app): State<Arc<App>>) -> Response {
+    Json(live::report(&app, None).await).into_response()
+}
+
+/// The same, and `container`: null without containers, else `running`, `measured` (its
+/// numbers can be read here) and, while it runs, `memory_mb`, `cpu_cores` (cores in use) and
+/// the limits the kernel holds for it (`memory_limit_mb`, `cpu_limit_cores`); null for each
+/// that is not known.
+async fn project_use(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    Json(live::report(&app, Some(&name)).await).into_response()
 }
 
 async fn view_base(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {

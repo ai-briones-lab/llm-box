@@ -2027,6 +2027,150 @@ const term = {
 };
 window.addEventListener('resize', () => term.fit());
 
+// ---------- Live use: what the project, the box and the graphics card use now ----------
+// At the foot of the side panel. Asked for every few seconds, and only while someone can see
+// it: the panel open and the page in front.
+const live = {
+  timer: null,
+  asking: false,
+  twice: false,   // the processor's use needs two readings: the second one is asked for soon
+  shape: '',      // the groups and rows drawn, to change only their numbers while it stays the same
+  seen() { return panelShown() && document.visibilityState === 'visible'; },
+  // Now, and from then on: when the panel opens, the page comes to the front, the project changes.
+  restart() {
+    clearTimeout(this.timer);
+    this.timer = null;
+    this.ask();
+  },
+  async ask() {
+    if (this.asking || !this.seen()) return;
+    this.asking = true;
+    const project = state.current;
+    let wait = 4000;
+    try {
+      const res = await fetch(project ? `/api/projects/${encodeURIComponent(project)}/use` : '/api/use', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(String(res.status));
+      const use = await res.json();
+      if (project !== state.current) wait = 0;
+      else {
+        this.draw(this.groups(use));
+        const c = use.container;
+        const again = !!c && c.measured && c.cpu_cores === null && !this.twice;
+        this.twice = again;
+        if (again) wait = 1200;
+      }
+    } catch (_) {
+      // The server is away or the project is gone: nothing to show, and no hurry to ask again.
+      this.draw([]);
+      wait = 15000;
+    }
+    this.asking = false;
+    clearTimeout(this.timer);
+    this.timer = this.seen() ? setTimeout(() => this.ask(), wait) : null;
+  },
+  // 0.4 / 4 GB, 48 MB / 4 GB, or the amount alone when there is nothing it is "of".
+  amount(used, total) {
+    const say = (mb) => (mb < 100 ? [String(Math.round(mb)), 'MB'] : [(mb / 1024).toFixed(1).replace(/\.0$/, ''), 'GB']);
+    const [u, uu] = say(used);
+    if (total === null) return `${u} ${uu}`;
+    const [t, tu] = say(total);
+    return uu === tu ? `${u} / ${t} ${tu}` : `${u} ${uu} / ${t} ${tu}`;
+  },
+  memory(used, total) {
+    if (used === null) return null;
+    const share = total ? Math.min(1, used / total) : null;
+    return { k: 'Memory', v: this.amount(used, total || null), share, high: share !== null && share >= 0.9 };
+  },
+  // What to draw: [{ name, note }] or [{ name, rows: [{ k, v, share, high, title }] }].
+  groups(use) {
+    const out = [];
+    const c = use.container;
+    const box = use.box || {};
+    if (c && state.current) {
+      const g = { name: 'This project', rows: [] };
+      if (!c.running) g.note = 'Stopped';
+      else if (!c.measured) g.note = 'Running; its use cannot be measured on this machine';
+      else {
+        // "of 4 GB" only where the kernel holds that limit for the container.
+        const m = this.memory(c.memory_mb, c.memory_limit_mb);
+        if (m) g.rows.push(m);
+        const of = c.cpu_limit_cores || box.cpus || null;
+        if (c.cpu_cores === null || !of) g.rows.push({ k: 'Processor', v: '…', share: 0 });
+        else {
+          const share = Math.min(1, c.cpu_cores / of);
+          g.rows.push({
+            k: 'Processor', v: Math.round(share * 100) + '%', share,
+            title: `${c.cpu_cores} of the ${of} processor cores ${c.cpu_limit_cores ? 'this project may use' : 'of the box'}`,
+          });
+        }
+      }
+      out.push(g);
+    }
+    const m = this.memory(box.memory_used_mb ?? null, box.memory_total_mb ?? null);
+    if (m) out.push({ name: 'The box', rows: [m] });
+    const cards = use.cards || [];
+    cards.forEach((card, i) => {
+      const g = { name: cards.length > 1 ? `Graphics card ${i + 1}` : 'Graphics card', rows: [] };
+      const cm = this.memory(card.memory_used_mb, card.memory_total_mb);
+      if (cm) g.rows.push(cm);
+      if (card.load_percent !== null) g.rows.push({ k: 'Load', v: card.load_percent + '%', share: card.load_percent / 100 });
+      if (g.rows.length) out.push(g);
+    });
+    return out;
+  },
+  draw(groups) {
+    const el = $('live');
+    el.hidden = !groups.length;
+    const shape = JSON.stringify(groups.map((g) => [g.name, g.note || '', (g.rows || []).map((r) => r.k)]));
+    if (shape !== this.shape) {
+      this.shape = shape;
+      for (const old of el.querySelectorAll('.g')) old.remove();
+      for (const g of groups) {
+        const box = document.createElement('div');
+        box.className = g === groups[0] && groups.length > 2 ? 'g first' : 'g';
+        box.setAttribute('role', 'group');
+        box.setAttribute('aria-label', g.name);
+        const name = document.createElement('div');
+        name.className = 'grp';
+        name.textContent = g.name;
+        box.append(name);
+        if (g.note) {
+          const note = document.createElement('p');
+          note.className = 'note';
+          note.textContent = g.note;
+          box.append(note);
+        }
+        for (const r of g.rows || []) {
+          const row = document.createElement('div');
+          row.className = 'm';
+          for (const cls of ['k', 'b', 'v']) {
+            const part = document.createElement('span');
+            part.className = cls;
+            row.append(part);
+          }
+          row.children[0].textContent = r.k;
+          row.children[1].setAttribute('aria-hidden', 'true');
+          row.children[1].append(document.createElement('span'));
+          box.append(row);
+        }
+        el.append(box);
+      }
+    }
+    const rows = el.querySelectorAll('.m');
+    groups.flatMap((g) => g.rows || []).forEach((r, i) => {
+      const row = rows[i];
+      row.classList.toggle('high', !!r.high);
+      row.title = r.title || '';
+      row.children[1].classList.toggle('none', r.share === null);
+      row.children[1].firstChild.style.width = (r.share === null ? 0 : Math.max(0, r.share) * 100).toFixed(1) + '%';
+      row.children[2].textContent = r.v;
+    });
+  },
+};
+new MutationObserver(() => live.restart()).observe(document.body, { attributes: true, attributeFilter: ['data-panel'] });
+document.addEventListener('visibilitychange', () => live.restart());
+window.addEventListener('hashchange', () => { live.twice = false; live.draw([]); live.restart(); });
+
 // ---------- Start ----------
 (async function start() {
   theme.show();

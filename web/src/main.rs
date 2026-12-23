@@ -203,6 +203,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/view", get(view_base))
         .route("/api/projects/{name}/agent", get(agent_socket))
         .route("/api/projects/{name}/terminal", get(terminal_socket))
+        .route("/api/limits", get(limits_info))
         .route("/api/models", get(list_models))
         .route("/api/model", get(get_model).put(set_model))
         .layer(middleware::from_fn_with_state(app.clone(), require_key));
@@ -396,16 +397,48 @@ async fn static_file(Path(file): Path<String>) -> Response {
 }
 
 /// `limits`: what the project's container may use (null without containers); `own_limits`:
-/// those of them the project holds itself, the others follow the machine.
+/// those of them the project holds itself, the others follow the machine; `limits_in_force`:
+/// those of `limits` its container really runs with (null without containers), less where a
+/// cgroup controller is missing, none when `limits_refused`: Podman refused to create the
+/// container with them and it runs without.
 async fn project_json(app: &App, name: &str) -> serde_json::Value {
     let settings = app.store.settings(name);
+    let (running, refused) = app.runtime.state(name).await;
+    let in_force = match app.runtime.enforceable(&settings).await {
+        Some(_) if refused => Some(limits::Limits::default()),
+        l => l,
+    };
     json!({
         "name": name,
         "internet": settings.internet,
         "limits": app.runtime.limits(&settings),
         "own_limits": settings.limits,
-        "running": app.runtime.is_running(name).await,
+        "limits_in_force": in_force,
+        "limits_refused": refused,
+        "running": running,
     })
+}
+
+/// What a project may be given on this machine, for the page's fields: `applies` is false
+/// without containers (no limits at all); `min`, `max` and `defaults` are what `limits` of a
+/// project is checked against and what it gets when it holds no value of its own; `enforced`
+/// says for each limit whether Podman can enforce it here (its cgroup controller is there).
+async fn limits_info(State(app): State<Arc<App>>) -> Response {
+    let m = app.machine;
+    let can = app.runtime.enforceable(&Settings::default()).await;
+    Json(json!({
+        "applies": can.is_some(),
+        "machine": {"memory_mb": m.memory_mb, "cpus": m.cpus},
+        "min": {"memory_mb": limits::MIN_MEMORY_MB, "cpus": 1, "pids": limits::MIN_PIDS},
+        "max": {"memory_mb": m.memory_mb, "cpus": m.cpus, "pids": limits::MAX_PIDS},
+        "defaults": m.defaults(),
+        "enforced": {
+            "memory_mb": can.is_some_and(|l| l.memory_mb.is_some()),
+            "cpus": can.is_some_and(|l| l.cpus.is_some()),
+            "pids": can.is_some_and(|l| l.pids.is_some()),
+        },
+    }))
+    .into_response()
 }
 
 async fn list_projects(State(app): State<Arc<App>>) -> Response {
@@ -426,16 +459,20 @@ struct NewProject {
     name: String,
     #[serde(default)]
     internet: bool,
+    /// The project's own limits, checked as in `PATCH`; what is absent follows the machine.
+    #[serde(default)]
+    limits: Option<limits::LimitsRequest>,
 }
 
 async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) -> Response {
-    match app.store.create(
-        &p.name,
-        Settings {
-            internet: p.internet,
-            ..Default::default()
-        },
-    ) {
+    let settings = Settings {
+        internet: p.internet,
+        limits: p.limits.map(Into::into).unwrap_or_default(),
+    };
+    if let Err(e) = app.machine.validate(&settings.limits) {
+        return text(StatusCode::BAD_REQUEST, format!("limits: {e}"));
+    }
+    match app.store.create(&p.name, settings) {
         Ok(()) => (StatusCode::CREATED, Json(project_json(&app, &p.name).await)).into_response(),
         Err(e) => io_error(e),
     }

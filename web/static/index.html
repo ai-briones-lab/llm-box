@@ -207,6 +207,20 @@
         </div>
       </section>
 
+      <section class="set">
+        <h3 id="opt-lim-label">Limits</h3>
+        <p class="hint" id="opt-lim-hint"></p>
+        <div id="opt-lim-fields">
+          <div class="limits" role="group" aria-labelledby="opt-lim-label">
+            <label>Memory<span class="unit"><input id="opt-mem" type="number" inputmode="decimal" step="0.5" autocomplete="off" aria-describedby="opt-mem-range"><span>GB</span></span><small id="opt-mem-range"></small></label>
+            <label>Processor cores<span class="unit"><input id="opt-cpus" type="number" inputmode="numeric" step="1" autocomplete="off" aria-describedby="opt-cpus-range"></span><small id="opt-cpus-range"></small></label>
+            <label>Processes at once<span class="unit"><input id="opt-pids" type="number" inputmode="numeric" step="1" autocomplete="off" aria-describedby="opt-pids-range"></span><small id="opt-pids-range"></small></label>
+          </div>
+          <p class="hint note" id="opt-lim-note" hidden></p>
+          <div class="row"><button type="button" class="btn small" id="opt-lim-defaults">Back to the defaults</button></div>
+        </div>
+      </section>
+
       <section class="set danger only-existing">
         <div class="line">
           <div class="txt"><h3>Delete the project</h3><p class="hint">Its files, its conversations and its container, for good.</p></div>

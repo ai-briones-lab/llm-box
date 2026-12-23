@@ -307,7 +307,7 @@ async fn projects_are_created_listed_and_changed() {
     let list: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         list,
-        json!([{"name": "site", "internet": true, "limits": null, "own_limits": {}, "running": true}]),
+        json!([{"name": "site", "internet": true, "limits": null, "own_limits": {}, "limits_in_force": null, "limits_refused": false, "running": true}]),
         "without containers there are no limits"
     );
 
@@ -402,6 +402,83 @@ async fn a_project_s_limits_are_checked_and_kept() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(e.app.store.settings("site").limits.is_empty());
     assert!(e.app.store.settings("site").internet);
+}
+
+#[tokio::test]
+async fn a_project_is_created_with_its_limits_and_internet() {
+    let e = env().await;
+    let post = |body: Value| send_json("POST", "/api/projects", &e.key, body);
+    let (s, _, body) = call(
+        &e.app,
+        post(json!({"name": "site", "internet": true, "limits": {"memory_mb": 1024, "pids": 100}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let p: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p["own_limits"], json!({"memory_mb": 1024, "pids": 100}));
+    let saved = e.app.store.settings("site");
+    assert!(saved.internet);
+    assert_eq!(
+        (saved.limits.memory_mb, saved.limits.cpus, saved.limits.pids),
+        (Some(1024), None, Some(100))
+    );
+
+    // The same checks as when a project is changed, and no project is left behind.
+    for (bad, word) in [
+        (json!({"limits": {"memory_mb": 100}}), "memory_mb"),
+        (json!({"limits": {"cpus": 0}}), "cpus"),
+        (json!({"limits": {"pids": 40000}}), "pids"),
+    ] {
+        let mut body = bad.clone();
+        body["name"] = json!("other");
+        let (s, _, answer) = call(&e.app, post(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(
+            answer.starts_with(&format!("limits: {word} is ")),
+            "{answer}"
+        );
+    }
+    for bad in [
+        json!({"name": "other", "limits": {"memory": 2048}}),
+        json!({"name": "other", "limits": 4}),
+    ] {
+        let (s, _, _) = call(&e.app, post(bad.clone())).await;
+        assert!(s.is_client_error(), "{bad}: {s}");
+    }
+    assert_eq!(e.app.store.list().unwrap(), ["site"]);
+
+    // Without limits, or with {}: the machine's.
+    let (s, _, _) = call(&e.app, post(json!({"name": "plain", "limits": {}}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert!(e.app.store.settings("plain").limits.is_empty());
+}
+
+#[tokio::test]
+async fn the_page_is_told_the_range_and_the_defaults_of_the_limits() {
+    let e = env().await;
+    let (s, _, _) = call(&e.app, get("/api/limits", None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, body) = call(&e.app, get("/api/limits", Some(&e.key))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let l: Value = serde_json::from_str(&body).unwrap();
+    let m = e.app.machine;
+    let d = m.defaults();
+    assert_eq!(
+        l,
+        json!({
+            // The tests run without containers.
+            "applies": false,
+            "machine": {"memory_mb": m.memory_mb, "cpus": m.cpus},
+            "min": {"memory_mb": 512, "cpus": 1, "pids": 64},
+            "max": {"memory_mb": m.memory_mb, "cpus": m.cpus, "pids": 32768},
+            "defaults": {"memory_mb": d.memory_mb, "cpus": d.cpus, "pids": d.pids},
+            "enforced": {"memory_mb": false, "cpus": false, "pids": false},
+        })
+    );
+    // What it names as the range is what a request is checked against.
+    for limits in [l["min"].clone(), l["max"].clone(), l["defaults"].clone()] {
+        assert!(m.validate(&serde_json::from_value(limits).unwrap()).is_ok());
+    }
 }
 
 #[tokio::test]

@@ -169,8 +169,13 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   Each container may use only a part of the machine, so that a project cannot take what the model
   needs: a quarter of the memory (at least 2 GB), half the cores and 512 processes, sized by the
   server; a project that fills its memory has its processes stopped by the kernel. A project can hold
-  values of its own (`limits` with `memory_mb`, `cpus`, `pids` in `PATCH /api/projects/NAME`; the page
-  has no control for them yet). A container is made anew when its Internet switch or its limits
+  values of its own: "Limits" in its options (memory, processor cores, processes at once, each with
+  the range this machine allows, and "Back to the defaults"), saved with the one "Save" of the dialog.
+  "New project" opens the same dialog, so a project is created with its name, its Internet switch and
+  its limits in one go. Where a limit cannot be applied (the machine does not let Podman limit it, or
+  Podman refused and the project runs without limits), the dialog says so. For scripts: `limits`
+  with `memory_mb`, `cpus`, `pids` in `PATCH /api/projects/NAME` and in `POST /api/projects`;
+  `GET /api/limits` gives the range and the defaults. A container is made anew when its Internet switch or its limits
   change, and once after the update that brought the limits: what was installed in it outside the
   project folder is lost then, the project's files and conversations stay (after that update, the
   page says so under the conversation). The

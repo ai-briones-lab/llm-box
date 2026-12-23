@@ -342,6 +342,9 @@ const options = {
   project: null,   // the project being changed; null while creating one
   internet: false, // the switch, saved with Save or Create
   opener: null,
+  info: null,      // /api/limits: the range and the defaults on this machine
+  limBase: null,   // the limits the fields were filled with, and how they were written
+  limShown: null,
 
   open(name) {
     const p = name ? projectOf(name) : null;
@@ -355,8 +358,10 @@ const options = {
     $('opt-save').textContent = p ? 'Save' : 'Create';
     this.askDelete(false);
     this.error('');
+    this.fillLimits();
     this.fill();
     $('options').hidden = false;
+    if (!this.info) this.loadLimits();
     if (p) $('opt-form').focus(); else $('opt-name').focus();
   },
   close() {
@@ -389,6 +394,79 @@ const options = {
       : 'The agent of this project cannot reach the Internet.';
     if (p && this.internet !== !!p.internet) hint += ' Saving this restarts the agent in a new container: what it installed outside the project\'s folder is lost.';
     $('opt-net-hint').textContent = hint;
+    this.limitsNote();
+  },
+
+  // ----- Limits: memory in GB on the page, in MB for the server -----
+  limitFields: [['memory_mb', 'opt-mem', 'Memory'], ['cpus', 'opt-cpus', 'Processor cores'], ['pids', 'opt-pids', 'Processes at once']],
+  // Rounded down, so that the largest value shown is one the server takes.
+  limitText(key, value) { return String(key === 'memory_mb' ? Math.floor(value / 1024 * 100) / 100 : value); },
+  async loadLimits() {
+    try { this.info = await api('/api/limits'); } catch (e) { console.error(e); return; }
+    if (!$('options').hidden && !this.limBase) { this.fillLimits(); this.limitsNote(); }
+  },
+  fillLimits() {
+    const i = this.info, p = this.project && projectOf(this.project);
+    this.limBase = null;
+    $('opt-lim-fields').hidden = !(i && i.applies);
+    if (!i) { $('opt-lim-hint').textContent = 'Asking the box…'; return; }
+    if (!i.applies) {
+      $('opt-lim-hint').textContent = 'This server runs the projects without containers (for development): no limits are in force.';
+      return;
+    }
+    $('opt-lim-hint').textContent = `The most this project may take from the box, which has ${this.limitText('memory_mb', i.machine.memory_mb)} GB of memory and ${i.machine.cpus} processor ${i.machine.cpus === 1 ? 'core' : 'cores'}.`;
+    this.limBase = (p && p.limits) || i.defaults;
+    this.limShown = {};
+    for (const [key, id] of this.limitFields) {
+      const unit = key === 'memory_mb' ? ' GB' : '';
+      $(id).value = this.limShown[key] = this.limitText(key, this.limBase[key]);
+      $(id).min = this.limitText(key, i.min[key]);
+      $(id).max = this.limitText(key, i.max[key]);
+      // A limit this machine cannot apply is said at its field, not shown as if it held.
+      const off = p ? !!p.limits_in_force && p.limits_in_force[key] === undefined && !p.limits_refused : !i.enforced[key];
+      const range = $(id + '-range');
+      range.textContent = `${$(id).min} to ${$(id).max}${unit}` + (off ? '. Not in force on this machine.' : '');
+      range.classList.toggle('off', off);
+    }
+  },
+  // What the fields ask for: { error } when a value is out of range, else { changed, own }
+  // where own holds the values that differ from the defaults (what the server keeps).
+  readLimits() {
+    const i = this.info;
+    if (!this.limBase) return { changed: false };
+    const own = {};
+    let changed = false;
+    for (const [key, id, label] of this.limitFields) {
+      const text = $(id).value.trim(), unit = key === 'memory_mb' ? ' GB' : '';
+      let v;
+      if (text === this.limitText(key, i.defaults[key])) v = i.defaults[key];
+      else if (text === this.limShown[key]) v = this.limBase[key];
+      else v = key === 'memory_mb' ? Math.round(Number(text) * 1024) : Number(text);
+      if (text === '' || !Number.isInteger(v) || v < i.min[key] || v > i.max[key]) {
+        const whole = key === 'memory_mb' ? '' : 'a whole number ';
+        return { error: `${label}: ${whole}from ${$(id).min} to ${$(id).max}${unit}.`, field: $(id) };
+      }
+      if (v !== this.limBase[key]) changed = true;
+      if (v !== i.defaults[key]) own[key] = v;
+    }
+    return { changed, own };
+  },
+  limitsNote() {
+    const p = this.project && projectOf(this.project), note = $('opt-lim-note');
+    if (!this.limBase) { note.hidden = true; return; }
+    const lim = this.readLimits();
+    let text = '', bad = false;
+    if (p && lim.changed) text = 'Saving this makes the project\'s system anew: tools installed in it are lost. Its files and conversations stay.';
+    else if (p && p.limits_refused) { text = 'These limits could not be applied on this machine: this project runs without limits.'; bad = true; }
+    note.textContent = text;
+    note.hidden = !text;
+    note.classList.toggle('bad', bad);
+  },
+  defaultLimits() {
+    if (!this.limBase) return;
+    for (const [key, id] of this.limitFields) $(id).value = this.limitText(key, this.info.defaults[key]);
+    this.error('');
+    this.limitsNote();
   },
   askDelete(show) {
     $('opt-delete-confirm').hidden = !show;
@@ -454,23 +532,29 @@ const options = {
   },
   async save() {
     const button = $('opt-save');
+    const lim = this.readLimits();
     if (!this.project) {
       const name = $('opt-name').value.trim();
       if (!this.validName(name)) return;
-      const made = await this.run(button, () => api('/api/projects', { json: { name, internet: this.internet } }));
+      if (lim.error) { this.error(lim.error); lim.field.focus(); return; }
+      const made = await this.run(button, () => api('/api/projects', { json: { name, internet: this.internet, limits: lim.own || {} } }));
       if (!made) return;
       await loadProjects();
       this.close();
       selectProject(name);
       return;
     }
+    if (lim.error) { this.error(lim.error); lim.field.focus(); return; }
     // A new name typed but not renamed yet is kept too.
     if (!await this.rename(button)) return;
     const p = projectOf(this.project);
-    if (p && this.internet !== !!p.internet) {
+    const change = {};
+    if (p && this.internet !== !!p.internet) change.internet = this.internet;
+    if (p && lim.changed) change.limits = lim.own;
+    if (Object.keys(change).length) {
       const here = p.name === state.current;
       if (here) chat.hold = true;
-      const ok = await this.run(button, () => api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'PATCH', json: { internet: this.internet } }));
+      const ok = await this.run(button, () => api(`/api/projects/${encodeURIComponent(p.name)}`, { method: 'PATCH', json: change }));
       if (here) chat.wake(p.name);
       await loadProjects();
       if (!ok) { this.fill(); return; }
@@ -486,6 +570,8 @@ $('opt-name').addEventListener('keydown', (ev) => {
 $('opt-rename').addEventListener('click', () => options.rename());
 $('opt-run').addEventListener('click', () => options.startStop());
 $('opt-net').addEventListener('click', () => { options.internet = !options.internet; options.fill(); });
+for (const [, id] of options.limitFields) $(id).addEventListener('input', () => options.limitsNote());
+$('opt-lim-defaults').addEventListener('click', () => options.defaultLimits());
 $('opt-delete').addEventListener('click', () => options.askDelete($('opt-delete-confirm').hidden));
 $('opt-delete-name').addEventListener('input', () => {
   $('opt-delete-go').disabled = $('opt-delete-name').value.trim() !== options.project;
@@ -1825,7 +1911,7 @@ window.addEventListener('resize', () => term.fit());
 (async function start() {
   theme.show();
   setComposer(false);
-  await Promise.all([loadProjects(), loadModels()]);
+  await Promise.all([loadProjects(), loadModels(), options.loadLimits()]);
   let wanted = '';
   try { wanted = decodeURIComponent(location.hash.slice(1)); } catch (_) { /* not a project's name */ }
   if (wanted && projectOf(wanted)) selectProject(wanted);

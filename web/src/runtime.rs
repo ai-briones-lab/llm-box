@@ -23,6 +23,8 @@ pub const AGENT_DIR_IN_CONTAINER: &str = "/root/.pi/agent";
 pub const WORK_DIR_IN_CONTAINER: &str = "/work";
 /// The label that holds the limits a container was created with (`Limits::label`).
 pub const LIMITS_LABEL: &str = "llm-box.limits";
+/// On a container Podman refused to create with its limits, and that runs without them.
+pub const REFUSED_LABEL: &str = "llm-box.limits-refused";
 const CONTAINER_PREFIX: &str = "llmbox-";
 
 #[derive(Clone, Debug)]
@@ -106,6 +108,8 @@ impl Podman {
         ]);
         if enforce {
             a.extend(limits.run_args());
+        } else {
+            a.extend(["--label".into(), format!("{REFUSED_LABEL}=yes")]);
         }
         a.extend([
             "-v".into(),
@@ -381,6 +385,48 @@ impl Runtime {
         }
     }
 
+    /// Whether the project's container is running, and whether it is one Podman refused to
+    /// create with its limits (it runs without any, see `Podman::create`).
+    pub async fn state(&self, project: &str) -> (bool, bool) {
+        let Runtime::Podman(p) = self else {
+            return (true, false);
+        };
+        let format =
+            format!("{{{{.State.Running}}}} {{{{index .Config.Labels \"{REFUSED_LABEL}\"}}}}");
+        let out = p
+            .podman(&[
+                "container",
+                "inspect",
+                "-f",
+                &format,
+                &container_name(project),
+            ])
+            .await;
+        let Ok(out) = out else { return (false, false) };
+        if !out.status.success() {
+            return (false, false);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut words = text.split_whitespace();
+        (words.next() == Some("true"), words.next() == Some("yes"))
+    }
+
+    /// Those of the project's limits that Podman can enforce on this machine (each needs its
+    /// cgroup controller); all of them when Podman does not say, as `Podman::create` then
+    /// tries them all. None without containers.
+    pub async fn enforceable(&self, settings: &Settings) -> Option<Limits> {
+        let Runtime::Podman(p) = self else {
+            return None;
+        };
+        Some(match p.enforced(settings).await {
+            Some(l) => l,
+            None => p
+                .machine
+                .resolve(&settings.limits)
+                .enforced_with(&["memory", "cpu", "pids"].map(String::from)),
+        })
+    }
+
     /// What to tell the person once when the project's container was made anew for its limits.
     pub fn remade_note(&self, project: &str) -> Option<String> {
         let Runtime::Podman(p) = self else {
@@ -561,10 +607,11 @@ echo "$*" >> {d}/log
 case "$1 $2" in
   info*) cat {d}/controllers 2>/dev/null || exit 1 ;;
   "container exists") [ -e {d}/label ] ;;
-  "container inspect") case "$4" in *Running*) [ -e {d}/running ] && echo true || echo false ;; *) cat {d}/label ;; esac ;;
+  "container inspect") case "$4" in *Running*) r=false; [ ! -e {d}/running ] || r=true; f=; [ ! -e {d}/refused ] || f=yes; echo "$r $f" ;; *) cat {d}/label ;; esac ;;
   ps*) echo llmbox-demo; echo llmbox-gone; echo other ;;
-  rm*) rm -f {d}/label {d}/running ;;
+  rm*) rm -f {d}/label {d}/running {d}/refused ;;
   run*) case "$*" in *--memory*) [ ! -e {d}/refuse ] || {{ echo 'crun: no memory controller' >&2; exit 126; }} ;; esac
+        case "$*" in *limits-refused=yes*) touch {d}/refused ;; esac
         echo made > {d}/label; touch {d}/running ;;
   start*) touch {d}/running ;;
 esac
@@ -649,7 +696,14 @@ esac
         assert!(!args.iter().any(|a| {
             ["--memory", "--memory-swap", "--cpus", "--pids-limit"].contains(&a.as_str())
         }));
-        assert_eq!(after(&args, "--label").len(), 2);
+        assert_eq!(
+            after(&args, "--label")[1..],
+            [
+                "llm-box.limits=memory=4096m,cpus=8,pids=512",
+                "llm-box.limits-refused=yes"
+            ],
+            "and one more says that it runs without them"
+        );
     }
 
     #[tokio::test]
@@ -789,10 +843,50 @@ esac
             [
                 format!("run {LIMITS_LABEL}={LABEL} --memory --cpus --pids-limit"),
                 "rm".to_string(),
-                format!("run {LIMITS_LABEL}={LABEL}"),
+                format!("run {LIMITS_LABEL}={LABEL} {REFUSED_LABEL}=yes"),
             ],
             "tried with the limits, then without; the label keeps the next start from trying again"
         );
+        assert_eq!(
+            rt.state("demo").await,
+            (true, true),
+            "running, and known to run without its limits"
+        );
+        // What could be enforced is still all three: only this container has none.
+        assert_eq!(rt.enforceable(&Settings::default()).await, Some(limits()));
+    }
+
+    #[tokio::test]
+    async fn what_is_in_force_follows_the_controllers() {
+        let (t, store, mut podman) = setup();
+        fake_podman(&t, &mut podman);
+        let rt = Runtime::Podman(podman);
+        assert_eq!(rt.state("demo").await, (false, false), "no container yet");
+        // Podman does not say: the next start tries all three.
+        assert_eq!(rt.enforceable(&Settings::default()).await, Some(limits()));
+        std::fs::write(t.path().join("controllers"), r#"["memory","pids"]"#).unwrap();
+        let own = Settings {
+            limits: Limits {
+                memory_mb: Some(1024),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            rt.enforceable(&own).await,
+            Some(Limits {
+                memory_mb: Some(1024),
+                cpus: None,
+                pids: Some(512)
+            })
+        );
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(rt.state("demo").await, (true, false));
+        let local = Runtime::Local {
+            router: "http://r".into(),
+        };
+        assert_eq!(local.enforceable(&own).await, None);
+        assert_eq!(local.state("demo").await, (true, false));
     }
 
     #[tokio::test]

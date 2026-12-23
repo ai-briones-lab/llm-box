@@ -62,7 +62,7 @@ ok 'the agent is ready when Pi is there' 'stub pi "true"; out=$("$B"); grep -q "
 
 echo 'wg0 UNKNOWN 10.9.0.1/24' > "$t/wg0"
 out=$("$B")
-ok 'a VPN in place shows how to add a device' 'grep -q "WireGuard): done" <<<"$out" && grep -q "sudo vpn add NAME" <<<"$out"'
+ok 'a VPN in place shows how to add a device' 'grep -q "WireGuard): done" <<<"$out" && grep -q "llm-box vpn add NAME" <<<"$out"'
 ok 'with the VPN the web page is offered' 'grep -q "llm-box web .*says its address on this network" <<<"$out"'
 out=$(OS_RELEASE=$t/debian12 "$B")
 ok 'on Debian 12 the web page is said to need Debian 13' 'grep -q "web page: optional, needs Debian 13" <<<"$out"'
@@ -169,7 +169,7 @@ ok 'a failed install stops there' '[ $code != 0 ] && ! grep -q "ssh -L 9932" <<<
 rm "$t/web.sh.fails"
 
 out=$("$B" vpn); c=$(calls)
-ok 'vpn leaves a VPN in place alone and says how to add a device' '[ -z "$c" ] && grep -q "sudo vpn add NAME" <<<"$out"'
+ok 'vpn leaves a VPN in place alone and says how to add a device' '[ -z "$c" ] && grep -q "llm-box vpn add NAME" <<<"$out"'
 out=$("$B" vpn --endpoint example.org:51820); c=$(calls)
 ok 'vpn passes its options to wireguard.sh' '[ "$c" = "wireguard.sh --endpoint example.org:51820" ]'
 rm "$t/wg0"
@@ -283,8 +283,14 @@ for w in load rm; do
   out=$("$B" $w 2>&1); code=$?
   ok "$w without a name asks which model" '[ $code != 0 ] && grep -q "^llm-box: which model" <<<"$out"'
 done
-out=$("$B" nonsense 2>&1)
-ok 'the usage shows the model commands and ends with the key' 'grep -q "llm-box get NAME" <<<"$out" && tail -1 <<<"$out" | grep -q "llm-box key"'
-ok 'an unknown word shows the usage' 'grep -q "llm-box report" <<<"$out"'
+out=$("$B" nonsense 2>&1); code=$?
+ok 'an unknown word fails and names the help' '[ $code = 1 ] && [ "$out" = "llm-box: no command '"'nonsense'"'. Every command: llm-box help" ]'
+out=$("$B" help 2>&1)
+ok 'the help shows the model, agent and VPN commands' 'grep -q "llm-box get NAME" <<<"$out" && grep -q "llm-box agent " <<<"$out" && grep -q "llm-box vpn add NAME" <<<"$out" && grep -q "llm-box report" <<<"$out"'
+ok '--help is the same help' '[ "$("$B" --help)" = "$out" ]'
+rm -f "$t/asked"; out=$("$B" get --help 2>&1)
+ok 'get --help explains the model names and downloads nothing' 'grep -q "qwen4:SIZE" <<<"$out" && [ ! -e "$t/asked" ]'
+out=$(VPN_DIR=$t/novpn "$B" vpn list 2>&1)
+ok 'vpn list goes to the device manager' 'grep -q "^llm-box vpn: .*not installed (llm-box vpn)" <<<"$out"'
 echo "llm-box tests: $pass passed, $fail failed"
 [ $fail = 0 ]

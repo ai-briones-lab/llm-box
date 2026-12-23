@@ -63,7 +63,7 @@ main() {
     [ -n "$lan" ] || fail 'no network address found: give --endpoint HOST:PORT'
     echo "$lan:$PORT" > $DIR/endpoint
   fi
-  install -m 755 "$HERE/bin/vpn" /usr/local/sbin/vpn
+  install -D -m 755 "$HERE/bin/vpn" /usr/local/lib/llm-box/vpn
   systemctl daemon-reload
   systemctl enable --now wg-quick@wg0
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: wireguard' >/dev/null || true
@@ -72,8 +72,8 @@ main() {
 
 WireGuard runs: this machine is $ADDRESS for your devices, which call $(cat $DIR/endpoint).
 Add a device, in your own terminal (the QR code holds its private key):
-  sudo vpn add telephone        then scan the code in the WireGuard app
-  sudo vpn list
+  llm-box vpn add telephone     then scan the code in the WireGuard app
+  llm-box vpn list
 The agent's web page on the tunnel (after llm-box web):  http://$ADDRESS
 What comes next: llm-box
 EOF

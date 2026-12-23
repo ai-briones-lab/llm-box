@@ -30,12 +30,17 @@ rm -rf "$ft"
 
 # "model" is not a command any more: it is installed beside the commands, and an old one is removed.
 mc=$(mktemp -d); mkdir "$mc/bin"; cp bin/model "$mc/bin/model"; echo '#!/bin/sh' > "$mc/bin/other"
-(BIN_DIR=$mc/bin LIB_DIR=$mc/lib; install_model_script; remove_model_command; BIN_DIR=$mc/bin/other-dir; remove_model_command)
-check 'the install puts the model script beside the commands and removes the old command' 'lib/model: bin/other' \
-  "$(cd "$mc" && [ -x lib/model ] && echo "lib/model: $(echo bin/*)")"
+mkdir "$mc/sbin"; cp bin/vpn "$mc/sbin/vpn"; cp bin/agent-shell "$mc/bin/agent-shell"
+(BIN_DIR=$mc/bin SBIN_DIR=$mc/sbin LIB_DIR=$mc/lib; install_model_script; remove_old_commands)
+check 'the install puts the scripts beside the commands and removes the old commands' 'lib/agent-shell lib/model lib/vpn: bin/other' \
+  "$(cd "$mc" && echo "$(echo lib/*): $(echo bin/*)$(ls sbin)")"
 cp bin/llm-box "$mc/bin/llm-box"; printf '#!/bin/sh\necho "model $*"\n' > "$mc/lib/model"
 check 'llm-box list finds it there' 'model list' "$(LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none "$mc/bin/llm-box" list)"
-echo 'someone else' > "$mc/bin/model"; (BIN_DIR=$mc/bin; remove_model_command)
+check 'llm-box get --help asks for the help on models' 'model help' "$(LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none "$mc/bin/llm-box" get --help)"
+check 'llm-box help lists every command' 'agent app ask get help key list load password reload report rm status unload update vpn web' \
+  "$(bash bin/llm-box help | sed -n 's/^  llm-box \([a-z][a-z]*\).*/\1/p' | sort -u | paste -sd' ')"
+check 'an unknown command names the help' "llm-box: no command 'frobnicate'. Every command: llm-box help" "$(LLM_BOX_CONF=$mc/none bash bin/llm-box frobnicate 2>&1)"
+echo 'someone else' > "$mc/bin/model"; (BIN_DIR=$mc/bin SBIN_DIR=$mc/sbin LIB_DIR=$mc/lib; remove_old_commands)
 check 'a model command that is not ours stays' 1 "$(ls "$mc/bin/model" | wc -l)"
 rm -rf "$mc"
 

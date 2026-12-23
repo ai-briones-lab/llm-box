@@ -1,11 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# vpn — the WireGuard devices of this host.
-#   vpn add <name>      new device: keys, address, QR code to scan
-#   vpn show <name>     QR code of an existing device again
-#   vpn list            devices, addresses, last contact
-#   vpn remove <name>   forget a device
-# Run as root, in your own terminal: the QR code holds the device's private key.
+# The WireGuard devices of this host. Used as "llm-box vpn add"...; installed beside the commands
+# (/usr/local/lib/llm-box), not as a command of its own.
+#   llm-box vpn add NAME      new device: keys, address, QR code to scan
+#   llm-box vpn show NAME     QR code of an existing device again
+#   llm-box vpn list          devices, addresses, last contact
+#   llm-box vpn remove NAME   forget a device
+# In your own terminal: the QR code holds the device's private key.
 set -euo pipefail
 umask 077
 
@@ -15,10 +16,10 @@ CONF=$DIR/$IF.conf
 CLIENTS=$DIR/clients
 DEVICES=$CLIENTS/devices.txt
 
-die() { echo "vpn: $*" >&2; exit 1; }
+die() { echo "llm-box vpn: $*" >&2; exit 1; }
 
 [ -n "${VPN_DIR:-}" ] || [ "$(id -u)" = 0 ] || die "run as root"
-[ -f "$CONF" ] || die "$CONF not found"
+[ -f "$CONF" ] || die "$CONF not found: the VPN is not installed (llm-box vpn)"
 mkdir -p "$CLIENTS"
 touch "$DEVICES"
 
@@ -46,7 +47,7 @@ cmd=${1:-}
 case $cmd in
   add)
     name=${2:-}; check_name "$name"
-    ! known "$name" || die "device '$name' exists already (vpn show $name)"
+    ! known "$name" || die "device '$name' exists already (llm-box vpn show $name)"
     [ -s "$DIR/endpoint" ] ||
       die "write the address devices must call into $DIR/endpoint first, e.g. 203.0.113.7:51820"
     endpoint=$(head -1 "$DIR/endpoint")
@@ -110,7 +111,7 @@ CLIENT
     echo "Device '$name' removed."
     ;;
   *)
-    sed -n '3,8s/^# \{0,1\}//p' "$0"
+    sed -n '5,9s/^# \{0,1\}//p' "$0"
     [ -z "$cmd" ] || exit 1
     ;;
 esac

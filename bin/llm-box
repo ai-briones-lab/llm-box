@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# llm-box: what is done on this box, what comes next, and how to use it.
-#   llm-box                    the steps, each one done or to do, with the command to type
-#   llm-box list               the models: those here, and what fits this machine
-#   llm-box get NAME           download a model and load it
-#   llm-box load NAME          switch model (also: unload, rm NAME, reload, status)
-#   llm-box ask [NAME] "..."   one question to the loaded model, or to NAME
-#   llm-box report [--speed]   the state of the box, to send to whoever helps you
-#   llm-box web                install or start the agent's web page, and say how to open it:
-#                              http://THIS_BOX from the local network, with a name and a password
-#   llm-box app [remove]       that page in a window of its own, on this computer's desktop
-#   llm-box update [--llama]   the newest llm-box, with the options of the install; also llama.cpp
-#                              when it is 14 days old, or with --llama. Interrupts an agent at work
-#   llm-box password           set the name and password of the agent's web page
-#   llm-box vpn [--endpoint HOST:PORT]   install the VPN, and say how to add a device
-#   llm-box key                the page server's own key (for scripts on the box)
+# llm-box: every command of the box. Alone, it shows what is done and what comes next;
+# "llm-box help" (usage below) lists the commands.
 set -uo pipefail
 
 CONF=${LLM_BOX_CONF:-/etc/llm-box/llm-box.conf}
@@ -34,6 +21,56 @@ VPN_ADDRESS=10.9.0.1
 CHECKOUT='' FIRST_MODEL=''
 # Written by install.sh: where the llm-box folder is, and the agent's first model.
 [ -r "$CONF" ] && . "$CONF"
+
+usage() {
+  cat <<'EOF'
+llm-box: models that run on this machine, and an agent that works with them.
+Type the commands as they are: llm-box asks for sudo itself when one needs it.
+
+  llm-box                     what is done on this box and what comes next, step by step
+  llm-box help                this list
+  llm-box help models         the model names that "get" takes
+
+Models
+  llm-box list                the models here, and those that fit this machine
+  llm-box get NAME            download a model and load it
+  llm-box load NAME           switch to a model that is here (one is loaded at a time)
+  llm-box unload              free the memory
+  llm-box rm NAME             delete a downloaded model
+  llm-box ask [NAME] "..."    one question, to the loaded model or to NAME
+  llm-box status              the service, the card's memory, the disk
+  llm-box reload              read /etc/llm-box/models.ini again, after changing it by hand
+
+The agent
+  llm-box agent               the agent in a terminal: then type pi. Ctrl-b then d leaves it
+                              working, llm-box agent brings you back
+  llm-box web                 the agent's web page: installs or starts it, says how to open it
+  llm-box password            set the name and password the page asks for
+  llm-box app [remove]        the page in a window of its own, on this computer's desktop
+  llm-box key                 the page server's own key (for scripts on the box)
+
+VPN (WireGuard): the box from your phone, or from outside your home
+  llm-box vpn                 install it, and say how to add a device
+  llm-box vpn add NAME        a new device: a QR code to scan in the WireGuard app
+  llm-box vpn show NAME       that QR code again
+  llm-box vpn list            the devices, and when each was last seen
+  llm-box vpn remove NAME     forget a device
+  llm-box vpn --endpoint HOST:PORT   the address new devices call (from outside: your public one)
+
+Upkeep
+  llm-box update              the newest llm-box; settings and models stay. Restarts the
+                              services: an agent at work is interrupted
+  llm-box update --llama      also the newest llama.cpp at once (else when it is 14 days old)
+  llm-box report [--speed]    the state of the box, with --speed the model's speed too:
+                              send its output to whoever helps you
+EOF
+}
+# helper NAME -> the script behind a command: in bin/ of the folder, in $LIB once installed.
+helper() {
+  local h; h="$(dirname "$(readlink -f "$0")")/$1"; [ -x "$h" ] || h=$LIB/$1
+  [ -x "$h" ] || { echo "llm-box: $h is missing: run install.sh again from the llm-box folder" >&2; exit 1; }
+  echo "$h"
+}
 
 step() { # step TITLE STATE [LINE...]
   N=$((N + 1)); printf '\n%s. %s: %s\n' "$N" "$1" "$2"; shift 2
@@ -106,8 +143,8 @@ model_step() {
 agent_step() {
   if command -v pi >/dev/null; then
     step 'Agent in a terminal' 'ready' \
-      'agent-shell, then pi.  The first time, type /model in Pi and press Enter on' \
-      "${FIRST_MODEL:-qwen4}.  Ctrl-b then d leaves it working; agent-shell brings you back."
+      'llm-box agent, then pi.  The first time, type /model in Pi and press Enter on' \
+      "${FIRST_MODEL:-qwen4}.  Ctrl-b then d leaves it working; llm-box agent brings you back."
   else
     step 'Agent in a terminal' 'not installed (install.sh was run with --no-agent)'
   fi
@@ -116,8 +153,8 @@ agent_step() {
 vpn_step() {
   if vpn_on; then
     step 'VPN for your phone or laptop (WireGuard)' "done, this box is $VPN_ADDRESS in the tunnel" \
-      'sudo vpn add NAME   a new device: scan the QR code in the WireGuard app' \
-      'sudo vpn list       the devices'
+      'llm-box vpn add NAME   a new device: scan the QR code in the WireGuard app' \
+      'llm-box vpn list       the devices'
   else
     step 'VPN for your phone or laptop (WireGuard)' 'optional' \
       'llm-box vpn         installs it, then says how to add your phone' \
@@ -209,7 +246,7 @@ steps() {
     '                         send its output to whoever helps you'
   from_your_computer
   printf '\nUpdate: llm-box update   (keeps settings and models)\n'
-  echo 'This list again: llm-box'
+  echo 'This list again: llm-box        Every command: llm-box help'
 }
 
 as_root() { [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
@@ -338,8 +375,8 @@ cmd_vpn() {
   need wireguard.sh
   if ! vpn_on || [ $# -gt 0 ]; then "$CHECKOUT/wireguard.sh" "$@" || exit 1; fi
   printf '\nThe VPN: this box is %s for your devices.\n' "$VPN_ADDRESS"
-  printf '   sudo vpn add NAME   a new device (phone, laptop): scan the QR code in the WireGuard app\n'
-  printf '   sudo vpn list       the devices\n'
+  printf '   llm-box vpn add NAME   a new device (phone, laptop): scan the QR code in the WireGuard app\n'
+  printf '   llm-box vpn list       the devices\n'
   printf '   From outside your home: forward udp 51820 on your router, then\n'
   printf '   llm-box vpn --endpoint YOUR_PUBLIC_ADDRESS:51820\n'
   if [ ! -e "$WEB_UNIT" ]; then printf '   llm-box web         the agent'\''s page, on the VPN too\n'
@@ -347,17 +384,30 @@ cmd_vpn() {
 }
 
 main() {
+  local a h
+  # COMMAND --help, but not inside the words of a question.
+  if [ "${1:-}" != ask ]; then for a in "${@:2}"; do case $a in -h|--help) set -- help "$1" ;; esac; done; fi
   case ${1:-} in
-    ''|help|-h|--help) steps ;;
-    # The work is in bin/model: next to this file in the folder, in $LIB once installed. It is
-    # not a command of its own.
-    list|get|load|unload|rm|reload|status|ask)
-      local m; m="$(dirname "$(readlink -f "$0")")/model"; [ -x "$m" ] || m=$LIB/model
-      exec "$m" "$@" ;;
+    '') steps ;;
+    help|-h|--help)
+      case ${2:-} in
+        models|get|list) h=$(helper model) || exit 1; exec "$h" help ;;
+        *) usage ;;
+      esac ;;
+    # bin/model, bin/vpn and bin/agent-shell do the work; they are not commands of their own.
+    list|get|load|unload|rm|reload|status|ask) h=$(helper model) || exit 1; exec "$h" "$@" ;;
+    agent)
+      id agent >/dev/null 2>&1 || { echo 'llm-box: the agent is not installed (install.sh was run with --no-agent)' >&2; exit 1; }
+      h=$(helper agent-shell) || exit 1; exec "$h" ;;
     report) need report.sh; as_root "$@"; shift; exec "$CHECKOUT/report.sh" "$@" ;;
     web) as_root "$@"; shift; cmd_web "$@" ;;
     app) as_root "$@"; shift; cmd_app "$@" ;;
-    vpn) as_root "$@"; shift; cmd_vpn "$@" ;;
+    vpn)
+      as_root "$@"; shift
+      case ${1:-} in
+        add|show|list|remove) h=$(helper vpn) || exit 1; exec "$h" "$@" ;;
+        *) cmd_vpn "$@" ;;
+      esac ;;
     update) as_root "$@"; shift; cmd_update "$@" ;;
     password)
       need web.sh; as_root "$@"
@@ -367,7 +417,7 @@ main() {
       [ -r "$WEB_KEY" ] || as_root "$@"
       [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }
       cat "$WEB_KEY" ;;
-    *) sed -n '3,17p' "$0"; exit 1 ;;
+    *) echo "llm-box: no command '$1'. Every command: llm-box help" >&2; exit 1 ;;
   esac
 }
 

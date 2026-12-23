@@ -13,6 +13,7 @@ LLAMA_ROOT=/opt/llama.cpp
 LLM_HOME=/srv/llm
 CONF_DIR=/etc/llm-box
 BIN_DIR=/usr/local/bin
+SBIN_DIR=/usr/local/sbin
 LIB_DIR=/usr/local/lib/llm-box
 PORT=9931
 # A web page open in a browser on this machine (or on one with an SSH tunnel to the port) can send
@@ -276,7 +277,6 @@ install_agent() {
   npm install --global --prefix /usr/local --ignore-scripts --no-fund --no-audit @earendil-works/pi-coding-agent
   id agent >/dev/null 2>&1 || useradd --create-home --user-group --shell /bin/bash agent
   echo "export LLAMA_BASE_URL=http://127.0.0.1:$PORT" > /etc/profile.d/llm-box.sh
-  install -m 755 "$HERE/bin/agent-shell" /usr/local/bin/agent-shell
   # Without a default model Pi answers "No API key found for the selected model".
   local settings=/home/agent/.pi/agent/settings.json
   if [ ! -e $settings ]; then
@@ -291,7 +291,7 @@ install_agent() {
 # file's date also tells it whether the machine restarted since this install.
 install_guide() {
   install -m 755 "$HERE/bin/llm-box" "$BIN_DIR/llm-box"
-  remove_model_command
+  remove_old_commands
   {
     printf 'CHECKOUT=%q\nFIRST_MODEL=%q\n' "$HERE" "$(default_model)"
     echo "INSTALL_ARGS=(${ARGS[*]@Q})"
@@ -302,9 +302,16 @@ install_guide() {
 # bin/model does the work of llm-box list, get, load...: it goes beside the commands, not among
 # them. Earlier versions installed it as the command "model": that one is taken away.
 install_model_script() { install -D -m 755 "$HERE/bin/model" "$LIB_DIR/model"; }
-# After the new llm-box is in place: the old one looks for "model" next to itself.
-remove_model_command() {
-  if grep -qs 'llm-box' "$BIN_DIR/model"; then rm -f "$BIN_DIR/model"; fi
+# The same for "llm-box vpn add"... and "llm-box agent". Then the commands of earlier versions
+# (model, agent-shell, vpn) are taken away, when they are ours. After the new llm-box is in
+# place: the old one looks for "model" next to itself.
+remove_old_commands() {
+  local f
+  install -D -m 755 "$HERE/bin/vpn" "$LIB_DIR/vpn"
+  install -D -m 755 "$HERE/bin/agent-shell" "$LIB_DIR/agent-shell"
+  for f in "$BIN_DIR/model" "$BIN_DIR/agent-shell" "$SBIN_DIR/vpn"; do
+    if grep -qs '^# SPDX-License-Identifier: GPL-3.0-or-later' "$f"; then rm -f "$f"; fi
+  done
 }
 
 # An installed page (web.sh) gets the firewall table of this version: llm-box update runs this

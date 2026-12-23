@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Download, load and remove models of the local llama.cpp router. Used as "llm-box get", "llm-box load"...;
-# installed as "model", its older name, which still works.
+# installed beside the commands (/usr/local/lib/llm-box), not as a command of its own.
 set -euo pipefail
 
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}

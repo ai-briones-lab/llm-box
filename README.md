@@ -141,8 +141,8 @@ llm-box rm unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
 llm-box status
 ```
 
-These commands were first called `model list`, `model get`...: the command `model` is gone, an
-update removes it.
+These commands were first called `model list`, `model get`...: the commands `model`, `vpn` and `agent-shell`
+are gone (an update removes them): everything is `llm-box ...`, and `llm-box help` lists it.
 
 Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models.ini`, then
 `llm-box reload`.
@@ -150,11 +150,11 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
 ## Working from a distance
 
 - Chat page: `ssh -L 9931:127.0.0.1:9931 <box>`, then open <http://127.0.0.1:9931>.
-- Agent: `ssh <box>`, then `agent-shell` (a tmux session as user `agent`) and `pi`.
+- Agent: `ssh <box>`, then `llm-box agent` (a tmux session as user `agent`) and `pi`.
   The first time, type `/model` in Pi and press Enter on `qwen4`: Pi learns the router's
   models only once it runs, and says "No API key found" before that. Later, `/model`
   chooses another model and `/llama` downloads or loads one. Detach with
-  `Ctrl-b d`; the agent keeps working, `agent-shell` brings you back.
+  `Ctrl-b d`; the agent keeps working, `llm-box agent` brings you back.
 - Agent in a light web page, optional, Debian 13 (NOT TESTED on a real machine yet):
   `llm-box web` (or `sudo ./web.sh`) adds llm-box-web: pick or create a project, chat
   with Pi (answers shown as Markdown; open a tool call's arrow to watch the file it writes or
@@ -181,8 +181,8 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   and <http://127.0.0.1:9932>.
   `sudo ./web.sh remove` takes it away and keeps the projects.
 - Without SSH, optional: `llm-box vpn` (or `sudo ./wireguard.sh`) makes the box a
-  [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `sudo vpn add
-  <name>` creates a device and shows the QR code for the WireGuard app. A device reaches
+  [WireGuard](https://www.wireguard.com/) server (`10.9.0.1`, udp 51820). `llm-box vpn add
+  NAME` creates a device and shows the QR code for the WireGuard app. A device reaches
   the box only, not the rest of your network. It works at home; from outside, forward udp
   51820 on your router and run `llm-box vpn --endpoint YOUR_PUBLIC_ADDRESS:51820`.
   With the VPN on, the agent's page is <http://10.9.0.1> (`:9932` when port 80 is taken).

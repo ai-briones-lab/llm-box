@@ -248,6 +248,21 @@
         </div>
       </section>
 
+      <section class="set only-existing" id="opt-sys-set" hidden>
+        <div class="line">
+          <div class="txt"><h3>Installed tools</h3><p class="hint" id="opt-sys-hint"></p></div>
+          <button type="button" class="btn danger" id="opt-reset" data-perm="reset" aria-expanded="false" aria-controls="opt-reset-confirm">Reset the system…</button>
+        </div>
+        <p class="hint" id="opt-sys-older" hidden>The box has a newer system since an update. This project keeps its own until it is reset.</p>
+        <div id="opt-reset-confirm" hidden>
+          <p class="hint" id="opt-reset-hint">Everything installed in this project's system goes, and it starts again on the system of the box. Its files and conversations stay. This cannot be undone.</p>
+          <div class="row">
+            <button type="button" class="btn danger" id="opt-reset-go" aria-describedby="opt-reset-hint">Reset the system</button>
+            <button type="button" class="btn" id="opt-reset-no">Keep it</button>
+          </div>
+        </div>
+      </section>
+
       <section class="set only-existing">
         <div class="line">
           <div class="txt"><h3>Backup</h3><p class="hint">The project's files, conversations and settings in one file, to keep on your own computer. The tools installed in its container are not part of it.</p></div>

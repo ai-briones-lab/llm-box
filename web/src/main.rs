@@ -214,7 +214,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
             permissions: permissions.clone(),
         })
     };
-    runtime.remove_containers_with_other_limits(&store).await;
+    runtime.remove_outdated_containers(&store).await;
     runtime.secure_running_containers(&store).await;
     backup::remove_leftovers(&store, &runtime).await;
     if let Err(e) = addresses::write_union(&store) {
@@ -257,6 +257,8 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/rename", post(rename_project))
         .route("/api/projects/{name}/start", post(start_project))
         .route("/api/projects/{name}/stop", post(stop_project))
+        .route("/api/projects/{name}/system", get(project_system))
+        .route("/api/projects/{name}/reset", post(reset_project))
         .route("/api/projects/{name}/files", get(list_files))
         .route("/api/projects/{name}/sessions", get(list_sessions))
         .route("/api/projects/{name}/view", get(view_base))
@@ -582,6 +584,13 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
     if let Err(e) = app.machine.validate(&settings.limits) {
         return text(StatusCode::BAD_REQUEST, format!("limits: {e}"));
     }
+    if let Err(e) = app.store.free_name(&p.name) {
+        return io_error(e);
+    }
+    // Nothing an earlier project of that name left (one deleted by hand) becomes its system.
+    if let Err(e) = app.runtime.reset_system(&p.name).await {
+        return io_error(e);
+    }
     match app.store.create(&p.name, settings) {
         Ok(()) => (StatusCode::CREATED, Json(project_json(&app, &p.name).await)).into_response(),
         Err(e) => io_error(e),
@@ -599,11 +608,25 @@ struct ProjectUpdate {
     addresses: Option<Vec<String>>,
 }
 
+/// Runs a change of a project to its end, also when the page that asked goes away meanwhile:
+/// saving a project's system takes a while, and half a change (settings saved, the container
+/// not made anew) must not be left behind.
+async fn to_the_end(change: impl Future<Output = Response> + Send + 'static) -> Response {
+    match tokio::spawn(change).await {
+        Ok(response) => response,
+        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn update_project(
     State(app): State<Arc<App>>,
     Path(name): Path<String>,
     Json(u): Json<ProjectUpdate>,
 ) -> Response {
+    to_the_end(update_project_now(app, name, u)).await
+}
+
+async fn update_project_now(app: Arc<App>, name: String, u: ProjectUpdate) -> Response {
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
@@ -661,8 +684,8 @@ async fn update_project(
                 return io_error(e);
             }
         }
-        // The network and the limits are fixed when a container is created: make a new one.
-        // What the agent installed in it outside the project folder is lost. The local
+        // The network and the limits are fixed when a container is created: make a new one,
+        // from what was installed in this one (saved as the project's own image). The local
         // addresses alone are rules loaded in the running container: nothing restarts.
         let remake = after.internet != before.internet
             || after.limits != before.limits
@@ -677,6 +700,17 @@ async fn update_project(
             };
             app.agents.restart(&name, why);
             if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
+                // Its system could not be saved: the project keeps its container and the
+                // settings that container was made with, rather than lose what is installed.
+                if let Err(e) = app.store.save_settings(&name, before.clone()) {
+                    eprintln!("[{name}] its earlier settings were not put back: {e}");
+                }
+                if after.addresses != before.addresses {
+                    let _ = addresses::write_union(&app.store);
+                }
+                if was_running {
+                    let _ = app.runtime.ensure_running(&app.store, &name).await;
+                }
                 return io_error(e);
             }
             if was_running {
@@ -714,19 +748,60 @@ async fn stop_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> 
     }
 }
 
+/// What the project has installed in its system: `own` when it has a system of its own (else
+/// it runs the box's), `bytes` it takes on disk, `older` when it started from an earlier image
+/// of the box than the box has now. Asked when the options open: Podman measures for it.
+async fn project_system(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    Json(app.runtime.system(&name).await).into_response()
+}
+
+/// Back to the box's system: the project's container and its own image go, with everything
+/// installed in them; its files and conversations stay. A running project runs again after.
+async fn reset_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    to_the_end(reset_project_now(app, name)).await
+}
+
+async fn reset_project_now(app: Arc<App>, name: String) -> Response {
+    if let Some(no) = refused(&app, Permission::Reset) {
+        return no;
+    }
+    if let Err(e) = app.store.project_dir(&name) {
+        return io_error(e);
+    }
+    let _writing = app.settings_gate.lock().await;
+    let was_running = app.runtime.is_running(&name).await;
+    app.agents.restart(&name, "system reset, restarting");
+    if let Err(e) = app.runtime.reset_system(&name).await {
+        return io_error(e);
+    }
+    if was_running {
+        if let Err(e) = app.runtime.ensure_running(&app.store, &name).await {
+            return io_error(e);
+        }
+    }
+    Json(project_json(&app, &name).await).into_response()
+}
+
 #[derive(Deserialize)]
 struct NewName {
     name: String,
 }
 
 /// Refused while its agent works: the run would be cut. The container goes (it mounts the old
-/// folders; what the agent installed outside the project folder is lost, as when the internet
-/// switch changes); the next start makes one under the new name.
+/// folders); what was installed in it is saved as the project's own image, which takes the new
+/// name too, and the next start makes a container from it.
 async fn rename_project(
     State(app): State<Arc<App>>,
     Path(name): Path<String>,
     Json(to): Json<NewName>,
 ) -> Response {
+    to_the_end(rename_project_now(app, name, to)).await
+}
+
+async fn rename_project_now(app: Arc<App>, name: String, to: NewName) -> Response {
     if let Some(no) = refused(&app, Permission::Rename) {
         return no;
     }
@@ -748,9 +823,16 @@ async fn rename_project(
     if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
         return io_error(e);
     }
+    if let Err(e) = app.runtime.copy_system(&name, &to.name).await {
+        return io_error(e);
+    }
     let from_cwd = app.runtime.work_dir(&app.store, &name);
     if let Err(e) = app.store.rename(&name, &to.name) {
+        let _ = app.runtime.reset_system(&to.name).await;
         return io_error(e);
+    }
+    if let Err(e) = app.runtime.reset_system(&name).await {
+        eprintln!("[{}] the image of its earlier name stays: {e}", to.name);
     }
     if let (Ok(from), Ok(to_cwd)) = (from_cwd, app.runtime.work_dir(&app.store, &to.name)) {
         if from != to_cwd {
@@ -765,8 +847,8 @@ async fn rename_project(
     Json(project_json(&app, &to.name).await).into_response()
 }
 
-/// Deletes the project for good: its agent and container, its folder, its settings and
-/// conversations. The page asks the person to type the name first.
+/// Deletes the project for good: its agent, its container and its own image, its folder, its
+/// settings and conversations. The page asks the person to type the name first.
 async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
     if let Some(no) = refused(&app, Permission::Delete) {
         return no;
@@ -776,7 +858,7 @@ async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -
         Err(e) => return io_error(e),
     };
     app.agents.stop(&name);
-    if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
+    if let Err(e) = app.runtime.reset_system(&name).await {
         return io_error(e);
     }
     for path in [dir, app.store.state_dir(&name)] {

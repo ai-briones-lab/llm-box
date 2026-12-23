@@ -402,6 +402,7 @@ delete    delete projects
 model     change the model (one for the whole box)
 terminal  use the terminal of a project
 addresses change the local addresses a project may reach (printer, another machine)
+reset     reset a project's system (what was installed in it goes, its files stay)
 restore   restore a backup of a project, as a new project
 EOF
 }

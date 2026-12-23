@@ -27,7 +27,22 @@ pub const WORK_DIR_IN_CONTAINER: &str = "/work";
 pub const LIMITS_LABEL: &str = "llm-box.limits";
 /// On a container Podman refused to create with its limits, and that runs without them.
 pub const REFUSED_LABEL: &str = "llm-box.limits-refused";
+/// On a container: the id of the box's image it was created with. Its Pi is the one of that
+/// image, mounted at `BASE_IN_CONTAINER`; a container with another id is made anew.
+pub const BASE_LABEL: &str = "llm-box.base";
+/// On a container and on a project's own image: the id of the box's image its system started
+/// from. Another id than the box's image has now: the project's system is older than the box's.
+pub const SYSTEM_LABEL: &str = "llm-box.system";
+/// Where a container sees the box's image, read-only: Pi and its Node are run from there, so
+/// that a project that keeps its own system still gets the Pi of the last update.
+pub const BASE_IN_CONTAINER: &str = "/opt/llm-box";
 const CONTAINER_PREFIX: &str = "llmbox-";
+/// A project's own image is `localhost/llm-box-project:NAME` (a tag takes every project name).
+const IMAGE_REPOSITORY: &str = "localhost/llm-box-project";
+/// Each save of a project's system adds a layer to its image. At this many layers the next
+/// save writes the whole system as one layer instead (slow: it copies everything once), so
+/// that the count stays far from what the storage takes (some hundreds).
+const SQUASH_AT: usize = 50;
 
 #[derive(Clone, Debug)]
 pub enum Runtime {
@@ -62,6 +77,30 @@ pub struct Notes {
     remade: Mutex<HashMap<String, String>>,
     /// The controllers last reported missing, so the log says it once and not at each start.
     missing: Mutex<Option<String>>,
+    /// One at a time creates, saves or removes the container of a project: a page that starts
+    /// its agent again must not start the container whose system is being saved.
+    gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// What a project's container is created from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    /// The project's own image when it has one, else the box's.
+    pub image: String,
+    /// The id of the box's image now.
+    pub base: String,
+    pub own: bool,
+}
+
+/// What a project has installed in its system, for the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct System {
+    /// Whether it has a system of its own: something changed in its container, or was saved.
+    pub own: bool,
+    /// What that takes on disk beyond the box's image.
+    pub bytes: u64,
+    /// Its system started from an earlier image of the box than the one the box has now.
+    pub older: bool,
 }
 
 /// A command to run for a project, before choosing pipes or a terminal.
@@ -91,6 +130,46 @@ pub fn container_name(project: &str) -> String {
     format!("{CONTAINER_PREFIX}{project}")
 }
 
+pub fn image_name(project: &str) -> String {
+    format!("{IMAGE_REPOSITORY}:{project}")
+}
+
+/// Whether a line of `podman diff` (`A /path`, `C /path`, `D /path`) tells of something the
+/// project put in its system. Not: where the mounts stand, what does not outlive a restart of
+/// a machine either (/tmp, /var/tmp, /run), and the traces any use leaves in root's home.
+fn is_own_change(line: &str) -> bool {
+    const PLACES: [&str; 17] = [
+        "/etc",
+        "/etc/hostname",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+        "/opt",
+        BASE_IN_CONTAINER,
+        "/root",
+        "/root/.pi",
+        AGENT_DIR_IN_CONTAINER,
+        "/root/.bash_history",
+        "/root/.cache",
+        "/root/.npm",
+        "/run",
+        "/tmp",
+        "/var",
+        "/var/tmp",
+        WORK_DIR_IN_CONTAINER,
+    ];
+    const UNDER: [&str; 5] = [
+        "/tmp/",
+        "/var/tmp/",
+        "/run/",
+        "/root/.cache/",
+        "/root/.npm/",
+    ];
+    let Some((_, path)) = line.trim().split_once(' ') else {
+        return false;
+    };
+    !(PLACES.contains(&path) || UNDER.iter().any(|u| path.starts_with(u)))
+}
+
 impl Podman {
     /// `podman run` arguments for a project's container. `limits` are written on it as a label,
     /// and enforced unless `enforce` is off (the second try, when Podman refused them).
@@ -101,6 +180,7 @@ impl Podman {
         settings: &Settings,
         limits: &Limits,
         enforce: bool,
+        from: &Source,
     ) -> io::Result<Vec<String>> {
         let work = store.project_dir(project)?;
         let agent = store.agent_dir(project);
@@ -120,11 +200,25 @@ impl Podman {
             "--label".into(),
             format!("{LIMITS_LABEL}={}", limits.label()),
         ]);
+        a.extend(["--label".into(), format!("{BASE_LABEL}={}", from.base)]);
+        if !from.own {
+            // A project's own image carries the label of the image its system started from.
+            a.extend(["--label".into(), format!("{SYSTEM_LABEL}={}", from.base)]);
+        }
+        // Said either way: a project's own image carries the labels of the container it was
+        // saved from, and one that ran without its limits must not say so for the next.
+        let refused = if enforce { "no" } else { "yes" };
+        a.extend(["--label".into(), format!("{REFUSED_LABEL}={refused}")]);
         if enforce {
             a.extend(limits.run_args());
-        } else {
-            a.extend(["--label".into(), format!("{REFUSED_LABEL}=yes")]);
         }
+        a.extend([
+            "--mount".into(),
+            format!(
+                "type=image,source={},destination={BASE_IN_CONTAINER}",
+                from.base
+            ),
+        ]);
         a.extend([
             "-v".into(),
             format!("{}:{WORK_DIR_IN_CONTAINER}:Z", work.display()),
@@ -140,7 +234,7 @@ impl Podman {
         a.extend([
             "-w".into(),
             WORK_DIR_IN_CONTAINER.into(),
-            self.image.clone(),
+            from.image.clone(),
         ]);
         // The container's main process is the relay that gives Pi the router on 127.0.0.1:9931.
         a.extend(
@@ -246,9 +340,9 @@ impl Podman {
         Some(limits)
     }
 
-    /// The limits written on an existing container; empty on one from before there were any.
-    async fn limits_label(&self, name: &str) -> Option<String> {
-        let format = format!("{{{{index .Config.Labels \"{LIMITS_LABEL}\"}}}}");
+    /// A label of an existing container; empty when it has none of that name.
+    async fn label(&self, name: &str, label: &str) -> Option<String> {
+        let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
         let out = self
             .podman(&["container", "inspect", "-f", &format, name])
             .await
@@ -258,27 +352,217 @@ impl Podman {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    /// Removes the project's container when it was created with other limits than it gets
-    /// now, and keeps a note for the person: what was installed in it is lost. The next start
-    /// creates it. Left alone when Podman does not answer: better old limits than a lost container.
-    async fn remove_if_limits_changed(&self, store: &Store, project: &str) -> bool {
-        let name = container_name(project);
-        let (Some(now), Some(had)) = (
-            self.enforced(&store.settings(project)).await,
-            self.limits_label(&name).await,
-        ) else {
-            return false;
-        };
-        if had == now.label() {
-            return false;
+    /// The id of the image an existing container was created from.
+    async fn image_of(&self, name: &str) -> Option<String> {
+        let out = self
+            .podman(&["container", "inspect", "-f", "{{.Image}}", name])
+            .await
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    }
+
+    /// What an image is asked with `format`; none when it is not there.
+    async fn image(&self, image: &str, format: &str) -> Option<String> {
+        let out = self
+            .podman(&["image", "inspect", "-f", format, image])
+            .await
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    }
+
+    /// The id of the box's image now: an update builds another one under the same name.
+    async fn base_id(&self) -> Option<String> {
+        self.image(&self.image, "{{.Id}}").await
+    }
+
+    /// The id of the project's own image, when it has one.
+    async fn own_image(&self, project: &str) -> Option<String> {
+        self.image(&image_name(project), "{{.Id}}").await
+    }
+
+    async fn running(&self, name: &str) -> bool {
+        self.podman(&["container", "inspect", "-f", "{{.State.Running}}", name])
+            .await
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+            .unwrap_or(false)
+    }
+
+    /// One at a time for each project, see `Notes::gates`.
+    async fn gate(&self, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = self
+            .notes
+            .gates
+            .lock()
+            .unwrap()
+            .entry(project.to_string())
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
+
+    /// Whether something was installed or changed in the container's system.
+    async fn has_changes(&self, name: &str) -> io::Result<bool> {
+        let out = self.podman(&["diff", name]).await?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "podman diff failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
         }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(is_own_change))
+    }
+
+    /// Saves the system of the project's container as the project's own image, so that the
+    /// next container starts with what was installed in this one. The container is stopped
+    /// first: nothing writes while it is saved. Nothing is saved when nothing was changed in
+    /// it. Gives the id of the project's earlier image, to remove once this container is gone.
+    async fn save_system(&self, project: &str) -> io::Result<Option<String>> {
+        let name = container_name(project);
+        let failed = |e: String| {
+            io::Error::other(format!(
+                "What is installed in this project could not be saved ({e}), so nothing was changed. Free some space on the box's disk and try again, or reset the project's system."
+            ))
+        };
+        let out = self.podman(&["stop", "-t", "3", &name]).await?;
+        // Podman may stop it and fail all the same (the image mounted in it was removed by
+        // hand): what counts is that nothing runs in it.
+        if !out.status.success() && self.running(&name).await {
+            return Err(failed(format!(
+                "podman stop failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        if !self
+            .has_changes(&name)
+            .await
+            .map_err(|e| failed(e.to_string()))?
+        {
+            return Ok(None);
+        }
+        let earlier = self.own_image(project).await;
+        // The image the container was created from: each save puts one layer on its layers.
+        let from = self.image_of(&name).await;
+        let layers = match &from {
+            Some(image) => self.image(image, "{{len .RootFS.Layers}}").await,
+            None => None,
+        };
+        let squash = layers
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|n| n >= SQUASH_AT);
+        let mut args = vec!["commit", "-q"];
+        if squash {
+            args.push("--squash");
+        }
+        // A container from before the label was created from the box's image of its time.
+        let started = match (self.label(&name, SYSTEM_LABEL).await.as_deref(), from) {
+            (Some(""), Some(from)) => format!("LABEL {SYSTEM_LABEL}={from}"),
+            _ => String::new(),
+        };
+        if !started.is_empty() {
+            args.extend(["--change", started.as_str()]);
+        }
+        let image = image_name(project);
+        args.extend([name.as_str(), image.as_str()]);
+        let started = std::time::Instant::now();
+        let out = self.podman(&args).await?;
+        if !out.status.success() {
+            return Err(failed(format!(
+                "podman commit failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let now = self.own_image(project).await;
+        if now.is_none() {
+            return Err(failed("podman commit left no image".into()));
+        }
+        eprintln!(
+            "[{project}] its system was saved as {image} in {:.1} s{}",
+            started.elapsed().as_secs_f32(),
+            if squash { ", as one layer" } else { "" }
+        );
+        Ok(earlier.filter(|e| Some(e) != now.as_ref()))
+    }
+
+    /// Removes the project's container, if it has one; the next start creates it. With `keep`
+    /// its system is saved first (see `save_system`), and the container stays when that fails.
+    async fn remove_container(&self, project: &str, keep: bool) -> io::Result<()> {
+        let name = container_name(project);
+        if !self
+            .podman(&["container", "exists", &name])
+            .await?
+            .status
+            .success()
+        {
+            return Ok(());
+        }
+        let earlier = if keep {
+            self.save_system(project).await?
+        } else {
+            None
+        };
+        let exists = ["container", "exists", &name];
         if let Err(e) = self
             .checked(&["rm", "-f", "-t", "3", &name].map(String::from))
             .await
         {
-            eprintln!("[{project}] {e}");
+            // The same: removed, with an error about the image that was mounted in it.
+            if self.podman(&exists).await?.status.success() {
+                return Err(e);
+            }
+        }
+        if let Some(id) = earlier {
+            // The project's image before this save: nothing uses it any more. What it shares
+            // with the new one stays.
+            if let Err(e) = self.checked(&["rmi".into(), id]).await {
+                eprintln!("[{project}] its earlier image stays: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the project's own image, if it has one.
+    async fn remove_image(&self, project: &str) -> io::Result<()> {
+        if self.own_image(project).await.is_none() {
+            return Ok(());
+        }
+        self.checked(&["rmi".into(), image_name(project)]).await
+    }
+
+    /// Removes the project's container when it was created with other limits than it gets
+    /// now, or with another image of the box than the box has now (an update built one: Pi is
+    /// run from it). Its system is saved first, and the next start creates the container from
+    /// it: what was installed stays. Left alone when Podman does not answer or the system
+    /// cannot be saved: better old limits than a lost container.
+    async fn remove_if_outdated(&self, store: &Store, project: &str) -> bool {
+        let name = container_name(project);
+        let limits = match (
+            self.enforced(&store.settings(project)).await,
+            self.label(&name, LIMITS_LABEL).await,
+        ) {
+            (Some(now), Some(had)) if had != now.label() => Some((had, now)),
+            _ => None,
+        };
+        let base = match (self.base_id().await, self.label(&name, BASE_LABEL).await) {
+            (Some(now), Some(had)) => had != now,
+            _ => false,
+        };
+        if limits.is_none() && !base {
             return false;
         }
+        if let Err(e) = self.remove_container(project, true).await {
+            eprintln!("[{project}] its container stays as it is: {e}");
+            return false;
+        }
+        let Some((had, now)) = limits else {
+            eprintln!(
+                "[{project}] container removed, to be created again with the box's image of now"
+            );
+            return true;
+        };
         let what = match (had.is_empty(), now.is_empty()) {
             (_, true) => "without limits".to_string(),
             (true, false) => format!("now with limits ({})", now.describe()),
@@ -288,10 +572,27 @@ impl Podman {
         self.notes.remade.lock().unwrap().insert(
             project.to_string(),
             format!(
-                "The container of this project was made anew, {what}. What was installed in it outside the project folder is gone; the project's files and conversations are kept."
+                "The container of this project was made anew, {what}. What was installed in it is kept, and so are the project's files and conversations."
             ),
         );
         true
+    }
+
+    /// What the project's next container is created from: its own image when it has one.
+    async fn source(&self, project: &str) -> io::Result<Source> {
+        let base = self.base_id().await.ok_or_else(|| {
+            io::Error::other(format!(
+                "The box's image for the projects ({}) is not there: sudo llm-box web builds it.",
+                self.image
+            ))
+        })?;
+        let own = self.own_image(project).await.is_some();
+        let image = if own {
+            image_name(project)
+        } else {
+            self.image.clone()
+        };
+        Ok(Source { image, base, own })
     }
 
     /// Creates and starts the project's container, with its limits. If Podman refuses them
@@ -306,9 +607,10 @@ impl Podman {
                 .resolve(&settings.limits)
                 .enforced_with(&["memory", "cpu", "pids"].map(String::from)),
         };
+        let from = self.source(project).await?;
         std::fs::create_dir_all(store.agent_dir(project))?;
         let first = self
-            .checked(&self.run_args(store, project, &settings, &limits, true)?)
+            .checked(&self.run_args(store, project, &settings, &limits, true, &from)?)
             .await;
         let Err(e) = first else { return Ok(()) };
         if limits.is_empty() {
@@ -321,8 +623,78 @@ impl Podman {
         let _ = self
             .podman(&["rm", "-f", "-t", "3", &container_name(project)])
             .await;
-        self.checked(&self.run_args(store, project, &settings, &limits, false)?)
+        self.checked(&self.run_args(store, project, &settings, &limits, false, &from)?)
             .await
+    }
+
+    /// What the project has installed, see `System`.
+    async fn system(&self, project: &str) -> System {
+        let name = container_name(project);
+        let image = image_name(project);
+        let layers = "{{.Size}} {{json .RootFS.Layers}}";
+        let system_label = format!("{{{{index .Config.Labels \"{SYSTEM_LABEL}\"}}}}");
+        let saved = self.image(&image, layers).await;
+        // The size of what the container holds itself, and the image it was created from.
+        let from = self.image_of(&name).await;
+        let changed = match &from {
+            Some(_) => self.has_changes(&name).await.unwrap_or(false),
+            None => false,
+        };
+        if saved.is_none() && !changed {
+            return System::default();
+        }
+        // What the container holds itself, beyond its image.
+        let held = match self
+            .podman(&["container", "inspect", "--size", "-f", "{{.SizeRw}}", &name])
+            .await
+        {
+            Ok(o) if changed && o.status.success() => String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        // Where its system started: written on its image, else on its container, else (a
+        // container from before the label) the image the container was created from.
+        let started = match &saved {
+            Some(_) => self.image(&image, &system_label).await,
+            None => match self.label(&name, SYSTEM_LABEL).await {
+                Some(l) if !l.is_empty() => Some(l),
+                _ => from,
+            },
+        };
+        let split = |text: &str| -> Option<(u64, String)> {
+            let (size, layers) = text.split_once(' ')?;
+            Some((size.parse().ok()?, layers.trim().to_string()))
+        };
+        let mut bytes = 0;
+        if let Some((size, own_layers)) = saved.as_deref().and_then(split) {
+            // What the image shares with the one it started from is on the disk once: it
+            // counts only when that image is gone, or when the system was saved as one layer.
+            let shared = match &started {
+                Some(id) => self.image(id, layers).await,
+                None => None,
+            };
+            let shared = shared
+                .as_deref()
+                .and_then(split)
+                .filter(|(_, base_layers)| {
+                    let common = base_layers.trim_end_matches(']');
+                    common.len() > 1 && own_layers.starts_with(common)
+                })
+                .map_or(0, |(size, _)| size);
+            bytes += size.saturating_sub(shared);
+        }
+        bytes += held;
+        let older = match (self.base_id().await, &started) {
+            (Some(now), Some(started)) => now != *started,
+            _ => false,
+        };
+        System {
+            own: true,
+            bytes,
+            older,
+        }
     }
 
     /// The process id of a running container and its network mode (`none` or `pasta`).
@@ -445,22 +817,13 @@ impl Runtime {
     pub async fn is_running(&self, project: &str) -> bool {
         match self {
             Runtime::Local { .. } => true,
-            Runtime::Podman(p) => p
-                .podman(&[
-                    "container",
-                    "inspect",
-                    "-f",
-                    "{{.State.Running}}",
-                    &container_name(project),
-                ])
-                .await
-                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
-                .unwrap_or(false),
+            Runtime::Podman(p) => p.running(&container_name(project)).await,
         }
     }
 
     /// Starts the project's container if needed, creating it the first time, and again when
-    /// it was created with other limits than the project has now. A running container is left
+    /// it was created with other limits than the project has now or with an earlier image of
+    /// the box (what was installed in it is saved and stays). A running container is left
     /// as it is: someone may be working in it. Then its network rules are loaded, in a
     /// running one too (one started before the server, or by hand, has none): nothing is run
     /// in a container before this returns.
@@ -468,6 +831,7 @@ impl Runtime {
         let Runtime::Podman(p) = self else {
             return Ok(());
         };
+        let _one = p.gate(project).await;
         if !self.is_running(project).await {
             let name = container_name(project);
             let exists = p
@@ -475,7 +839,7 @@ impl Runtime {
                 .await?
                 .status
                 .success();
-            if exists && !p.remove_if_limits_changed(store, project).await {
+            if exists && !p.remove_if_outdated(store, project).await {
                 p.checked(&["start".into(), name]).await?
             } else {
                 p.create(store, project).await?
@@ -520,9 +884,10 @@ impl Runtime {
 
     /// When the server starts, nobody is at work in a container yet (agents and terminals
     /// are the server's own children): the moment to remove every container created with
-    /// other limits than its project has now, running or not. Each is created again at its
+    /// other limits than its project has now, or with an earlier image of the box, running or
+    /// not. What was installed in each is saved first; each is created again from that at its
     /// project's next start.
-    pub async fn remove_containers_with_other_limits(&self, store: &Store) {
+    pub async fn remove_outdated_containers(&self, store: &Store) {
         let Runtime::Podman(p) = self else {
             return;
         };
@@ -553,7 +918,8 @@ impl Runtime {
                 continue;
             };
             if store.project_dir(project).is_ok() {
-                p.remove_if_limits_changed(store, project).await;
+                let _one = p.gate(project).await;
+                p.remove_if_outdated(store, project).await;
             }
         }
     }
@@ -638,17 +1004,69 @@ impl Runtime {
         }
     }
 
-    /// Removes the container so the next start creates it with new settings. What the agent
-    /// installed outside /work is lost; the project folder stays.
+    /// Removes the container so the next start creates it with new settings. What was
+    /// installed in it is saved as the project's own image first, and the next container is
+    /// created from that; when it cannot be saved, the container stays (stopped) and this fails.
     pub async fn recreate_on_next_start(&self, project: &str) -> io::Result<()> {
         let Runtime::Podman(p) = self else {
             return Ok(());
         };
+        let _one = p.gate(project).await;
         // Asked for by the person (a setting changed, a new name): nothing more to tell them.
         p.notes.remade.lock().unwrap().remove(project);
-        p.podman(&["rm", "-f", "-t", "3", &container_name(project)])
+        p.remove_container(project, true).await
+    }
+
+    /// Takes the project's system back to the box's image: its container and its own image
+    /// go, with what was installed in them (also for a project that is deleted, and for the
+    /// old name of a renamed one).
+    pub async fn reset_system(&self, project: &str) -> io::Result<()> {
+        let Runtime::Podman(p) = self else {
+            return Ok(());
+        };
+        let _one = p.gate(project).await;
+        p.notes.remade.lock().unwrap().remove(project);
+        p.remove_container(project, false).await?;
+        p.remove_image(project).await
+    }
+
+    /// The project's own image follows its new name. Its container must be gone already
+    /// (`recreate_on_next_start`), and the project not renamed yet: when this fails, nothing
+    /// was renamed. `reset_system(from)` once the project has its new name.
+    pub async fn copy_system(&self, from: &str, to: &str) -> io::Result<()> {
+        let Runtime::Podman(p) = self else {
+            return Ok(());
+        };
+        if p.own_image(from).await.is_none() {
+            // Nothing to take along, and nothing an earlier project of that name left.
+            return p.remove_image(to).await;
+        }
+        p.checked(&["tag".into(), image_name(from), image_name(to)])
             .await
-            .map(|_| ())
+    }
+
+    /// The Pi command as it is run in a project. In a container, `pi` is the one of the box's
+    /// image with its own Node, mounted at `BASE_IN_CONTAINER`: a project that keeps its own
+    /// system does not keep an old Pi with it. A container from before the mount (one that
+    /// could not be made anew) runs the Pi it holds.
+    pub fn pi_command(&self, pi: &[String]) -> Vec<String> {
+        match self {
+            Runtime::Podman(_) if pi == ["pi"] => {
+                let script = format!(
+                    "b={BASE_IN_CONTAINER}/usr/local/bin; if [ -x \"$b/node\" ] && [ -e \"$b/pi\" ]; then exec \"$b/node\" \"$b/pi\" \"$@\"; fi; exec pi \"$@\""
+                );
+                ["sh", "-c", &script, "pi"].map(String::from).to_vec()
+            }
+            _ => pi.to_vec(),
+        }
+    }
+
+    /// What the project has installed in its system; nothing without containers.
+    pub async fn system(&self, project: &str) -> System {
+        match self {
+            Runtime::Local { .. } => System::default(),
+            Runtime::Podman(p) => p.system(project).await,
+        }
     }
 
     /// Deletes a folder the containers wrote in. Files a container's other users made belong
@@ -747,7 +1165,7 @@ impl Runtime {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn setup() -> (tempfile::TempDir, Store, Podman) {
@@ -800,61 +1218,116 @@ mod tests {
         }
     }
 
-    /// A stand-in Podman: writes each call in `log`, answers `info` with the controllers in
-    /// the file `controllers` (fails without it), `inspect -f {{index .Config.Labels ...}}`
-    /// with the file `label`, `ps` with `llmbox-demo`, says the container exists when `label`
-    /// does and is running when the file `running` does, and refuses `run` with `--memory`
-    /// when the file `refuse` exists.
-    fn fake_podman(t: &tempfile::TempDir, podman: &mut Podman) -> PathBuf {
-        let d = t.path().display();
-        let fake = t.path().join("podman.sh");
+    /// A stand-in Podman for one project (`demo`): writes each call in `log`, answers `info`
+    /// with the controllers in the file `controllers` (fails without it), `ps` with
+    /// `llmbox-demo`, and refuses `run` with `--memory` when the file `refuse` exists. The
+    /// container exists when the file `label` does (its limits label), runs when `running`
+    /// does, and has the labels in `base-label` and `system-label`, which `run` writes. The
+    /// box's image is `base1` (or what the file `base` says). `diff` gives the file `diff`
+    /// (without it, what a container shows in which nothing was installed); `commit` makes
+    /// the project's image `own1`, `own2`... (the file `image`), and fails when the file
+    /// `commit-fails` exists; with the file `complains`, `stop` and `rm` do their work and
+    /// fail all the same (Podman, once the image mounted in a container is gone); an image whose name starts with `gone` is not there. `unshare` runs what it is given.
+    pub fn fake_podman_script(dir: &std::path::Path) -> PathBuf {
+        let d = dir.display();
+        let fake = dir.join("podman.sh");
         write_script(
             &fake,
             format!(
                 r#"#!/bin/sh
 echo "$*" >> {d}/log
+there() {{ [ -e {d}/label ] || exit 125; }}
 case "$1 $2" in
   info*) cat {d}/controllers 2>/dev/null || exit 1 ;;
   "container exists") [ -e {d}/label ] ;;
-  "container inspect") case "$4" in *State.Pid*) n=none; case "$(cat {d}/runargs 2>/dev/null)" in *"--network pasta"*) n=pasta ;; esac; echo "4242 $n" ;; *Running*) r=false; [ ! -e {d}/running ] || r=true; f=; [ ! -e {d}/refused ] || f=yes; echo "$r $f" ;; *) cat {d}/label ;; esac ;;
+  "container inspect") case "$*" in
+      *State.Pid*) n=none; case "$(cat {d}/runargs 2>/dev/null)" in *"--network pasta"*) n=pasta ;; esac; echo "4242 $n" ;;
+      *Running*) r=false; [ ! -e {d}/running ] || r=true; f=; [ ! -e {d}/refused ] || f=yes; echo "$r $f" ;;
+      *SizeRw*) there; echo 3000 ;;
+      *"{{{{.Image}}}}"*) there; cat {d}/from 2>/dev/null || echo base1 ;;
+      *llm-box.base*) there; cat {d}/base-label 2>/dev/null ;;
+      *llm-box.system*) there; cat {d}/system-label 2>/dev/null || echo ;;
+      *) cat {d}/label ;;
+    esac ;;
+  "image inspect") case "$5" in
+      gone*) exit 125 ;;
+      *llm-box-project:demo) [ -e {d}/image ] || exit 125
+        case "$4" in *Size*) echo '700 ["l1","l2","mine"]' ;; *llm-box.system*) cat {d}/image-system 2>/dev/null || echo base1 ;; *) cat {d}/image ;; esac ;;
+      *llm-box-project:*) [ -e {d}/image-$5 ] || exit 125; cat {d}/image-$5 ;;
+      *) case "$4" in *len*) cat {d}/layers 2>/dev/null || echo 8 ;; *Size*) echo '600 ["l1","l2"]' ;; *) cat {d}/base 2>/dev/null || echo base1 ;; esac ;;
+    esac ;;
   ps*) echo llmbox-demo; echo llmbox-gone; echo other ;;
-  rm*) rm -f {d}/label {d}/running {d}/refused {d}/runargs ;;
-  stop*) rm -f {d}/running ;;
+  unshare*) shift; "$@" ;;
+  diff*) cat {d}/diff 2>/dev/null || printf 'C /etc\nA /work\nC /opt\nA /opt/llm-box\nA /run/llm-box\nC /tmp\nA /tmp/tmux-0\n' ;;
+  commit*) [ ! -e {d}/commit-fails ] || {{ echo 'Error: copying layers: no space left on device' >&2; exit 125; }}
+        n=$(( $(cat {d}/commits 2>/dev/null || echo 0) + 1 )); echo $n > {d}/commits; echo "own$n" > {d}/image ;;
+  rmi*) case "$2" in *llm-box-project:demo) rm -f {d}/image ;; *llm-box-project:*) rm -f {d}/image-$2 ;; esac ;;
+  tag*) mkdir -p {d}/image-localhost; cp {d}/image {d}/image-$3 ;;
+  rm*) rm -f {d}/label {d}/running {d}/refused {d}/runargs {d}/base-label {d}/system-label {d}/from
+        [ ! -e {d}/complains ] || {{ echo 'cleaning up container: image not known' >&2; exit 125; }} ;;
+  stop*) [ ! -e {d}/stop-fails ] || {{ echo 'cannot stop' >&2; exit 125; }}; rm -f {d}/running
+        [ ! -e {d}/complains ] || {{ echo 'image not known' >&2; exit 125; }} ;;
   run*) case "$*" in *--memory*) [ ! -e {d}/refuse ] || {{ echo 'crun: no memory controller' >&2; exit 126; }} ;; esac
         case "$*" in *limits-refused=yes*) touch {d}/refused ;; esac
-        echo "$*" > {d}/runargs; echo made > {d}/label; touch {d}/running ;;
+        echo made > {d}/label
+        for a; do case "$a" in
+          llm-box.limits=*) echo "${{a#*=}}" > {d}/label ;;
+          llm-box.base=*) echo "${{a#*=}}" > {d}/base-label ;;
+          llm-box.system=*) echo "${{a#*=}}" > {d}/system-label ;;
+          localhost/llm-box-project:*) cat {d}/image > {d}/from; cat {d}/image-system > {d}/system-label 2>/dev/null || echo base1 > {d}/system-label ;;
+        esac; done
+        echo "$*" > {d}/runargs; touch {d}/running ;;
   start*) touch {d}/running ;;
 esac
 "#
             ),
         );
-        podman.program = fake.display().to_string();
+        fake
+    }
+
+    fn fake_podman(t: &tempfile::TempDir, podman: &mut Podman) -> PathBuf {
+        podman.program = fake_podman_script(t.path()).display().to_string();
         t.path().join("log")
     }
 
-    /// The calls that change something: the first word of each, with the limits of a `run`.
-    fn changes(log: &std::path::Path) -> Vec<String> {
+    /// The calls that change something: the first word of each, with the limits of a `run`
+    /// and the project's image where it is named.
+    pub fn changes(log: &std::path::Path) -> Vec<String> {
+        let changing = ["run ", "rm ", "start ", "commit ", "rmi ", "tag "];
         std::fs::read_to_string(log)
             .unwrap_or_default()
             .lines()
-            .filter(|l| ["run ", "rm ", "start "].iter().any(|p| l.starts_with(p)))
+            .filter(|l| changing.iter().any(|p| l.starts_with(p)))
             .map(|l| {
                 let words: Vec<&str> = l.split(' ').collect();
                 let mut out = vec![words[0]];
-                if words[0] == "run" {
-                    out.extend(
-                        words
-                            .iter()
-                            .filter(|w| {
-                                ["--memory", "--cpus", "--pids-limit"].contains(w)
-                                    || w.starts_with(LIMITS_LABEL)
-                            })
-                            .copied(),
-                    );
+                for w in &words[1..] {
+                    let short = w.strip_prefix("localhost/").unwrap_or(w);
+                    let told = match words[0] {
+                        "run" => {
+                            ["--memory", "--cpus", "--pids-limit"].contains(w)
+                                || (w.starts_with(LIMITS_LABEL) && !w.ends_with("refused=no"))
+                                || w.starts_with(IMAGE_REPOSITORY)
+                        }
+                        "commit" | "rmi" | "tag" => *w != "-q" && *w != "llmbox-demo",
+                        _ => false,
+                    };
+                    if told {
+                        out.push(short);
+                    }
                 }
                 out.join(" ")
             })
             .collect()
+    }
+
+    /// The box's image, for a project without an image of its own.
+    fn base() -> Source {
+        Source {
+            image: "llm-box-agent".into(),
+            base: "base1".into(),
+            own: false,
+        }
     }
 
     const ALL: &str = r#"["cpuset","cpu","io","memory","pids"]"#;
@@ -864,7 +1337,14 @@ esac
     fn container_gets_its_limits_and_a_label_that_tells_them() {
         let (_t, store, podman) = setup();
         let args = podman
-            .run_args(&store, "demo", &Settings::default(), &limits(), true)
+            .run_args(
+                &store,
+                "demo",
+                &Settings::default(),
+                &limits(),
+                true,
+                &base(),
+            )
             .unwrap();
         assert_eq!(after(&args, "--memory"), vec!["4096m"]);
         assert_eq!(after(&args, "--memory-swap"), vec!["4096m"]);
@@ -874,7 +1354,10 @@ esac
             after(&args, "--label"),
             vec![
                 "llm-box=agent",
-                "llm-box.limits=memory=4096m,cpus=8,pids=512"
+                "llm-box.limits=memory=4096m,cpus=8,pids=512",
+                "llm-box.base=base1",
+                "llm-box.system=base1",
+                "llm-box.limits-refused=no"
             ]
         );
         let image = args.iter().position(|a| a == "llm-box-agent").unwrap();
@@ -887,7 +1370,7 @@ esac
             ..limits()
         };
         let args = podman
-            .run_args(&store, "demo", &Settings::default(), &no_cpu, true)
+            .run_args(&store, "demo", &Settings::default(), &no_cpu, true, &base())
             .unwrap();
         assert!(after(&args, "--cpus").is_empty());
         assert_eq!(after(&args, "--memory"), vec!["4096m"]);
@@ -898,7 +1381,14 @@ esac
 
         // The second try after Podman refused the limits: none, the label stays.
         let args = podman
-            .run_args(&store, "demo", &Settings::default(), &limits(), false)
+            .run_args(
+                &store,
+                "demo",
+                &Settings::default(),
+                &limits(),
+                false,
+                &base(),
+            )
             .unwrap();
         assert!(!args.iter().any(|a| {
             ["--memory", "--memory-swap", "--cpus", "--pids-limit"].contains(&a.as_str())
@@ -907,9 +1397,11 @@ esac
             after(&args, "--label")[1..],
             [
                 "llm-box.limits=memory=4096m,cpus=8,pids=512",
+                "llm-box.base=base1",
+                "llm-box.system=base1",
                 "llm-box.limits-refused=yes"
             ],
-            "and one more says that it runs without them"
+            "and the last says that it runs without them"
         );
     }
 
@@ -950,7 +1442,7 @@ esac
         let note = rt.remade_note("demo").unwrap();
         assert!(
             note.contains("now with limits (4 GB of memory, 8 cores, 512 processes)")
-                && note.contains("installed in it outside the project folder is gone"),
+                && note.contains("What was installed in it is kept"),
             "{note}"
         );
         assert_eq!(rt.remade_note("demo"), None, "said once");
@@ -1105,7 +1597,7 @@ esac
         let rt = Runtime::Podman(podman);
         rt.ensure_running(&store, "demo").await.unwrap();
         assert_eq!(changes(&log), ["start"]);
-        rt.remove_containers_with_other_limits(&store).await;
+        rt.remove_outdated_containers(&store).await;
         assert_eq!(changes(&log), ["start"]);
     }
 
@@ -1117,22 +1609,401 @@ esac
         std::fs::write(t.path().join("label"), "\n").unwrap();
         std::fs::write(t.path().join("running"), "").unwrap();
         let rt = Runtime::Podman(podman);
-        rt.remove_containers_with_other_limits(&store).await;
+        rt.remove_outdated_containers(&store).await;
         // llmbox-gone has no project and "other" is not ours: only llmbox-demo is looked at.
         assert_eq!(changes(&log), ["rm"]);
         assert!(rt.remade_note("demo").is_some());
 
         std::fs::write(t.path().join("label"), format!("{LABEL}\n")).unwrap();
-        rt.remove_containers_with_other_limits(&store).await;
+        rt.remove_outdated_containers(&store).await;
         assert_eq!(changes(&log), ["rm"], "the right limits: kept");
 
         let local = Runtime::Local {
             router: "http://r".into(),
         };
-        local.remove_containers_with_other_limits(&store).await;
+        local.remove_outdated_containers(&store).await;
         assert_eq!(local.limits(&Settings::default()), None);
         assert_eq!(local.remade_note("demo"), None);
         assert_eq!(rt.limits(&Settings::default()).unwrap().memory_mb, 4096);
+    }
+
+    /// A container of `demo` as this version makes them, stopped, with the limits `LABEL`.
+    fn existing(t: &tempfile::TempDir) {
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        std::fs::write(t.path().join("label"), format!("{LABEL}\n")).unwrap();
+        std::fs::write(t.path().join("base-label"), "base1\n").unwrap();
+        std::fs::write(t.path().join("system-label"), "base1\n").unwrap();
+    }
+
+    /// Something was installed in the container.
+    fn install(t: &tempfile::TempDir) {
+        let diff = "C /etc\nA /work\nC /usr\nC /usr/bin\nA /usr/bin/gcc\nA /tmp/x\n";
+        std::fs::write(t.path().join("diff"), diff).unwrap();
+    }
+
+    fn own_limits(store: &Store) {
+        let limits = Limits {
+            memory_mb: Some(1024),
+            ..Default::default()
+        };
+        let settings = Settings {
+            limits,
+            ..Default::default()
+        };
+        store.save_settings("demo", settings).unwrap();
+    }
+
+    const RUN_1024: &str =
+        "run llm-box.limits=memory=1024m,cpus=8,pids=512 --memory --cpus --pids-limit";
+
+    #[test]
+    fn what_counts_as_installed() {
+        for line in [
+            "A /usr/bin/gcc",
+            "C /etc/apt/sources.list",
+            "D /usr/bin/less",
+            "A /root/.gitconfig",
+            "A /opt/tool",
+            "C /var/lib/dpkg/status",
+        ] {
+            assert!(is_own_change(line), "{line}");
+        }
+        for line in [
+            "C /etc",
+            "A /work",
+            "C /opt",
+            "A /opt/llm-box",
+            "A /run/llm-box",
+            "C /tmp",
+            "A /tmp/node-compile-cache/v24/0e7b1bf0",
+            "A /var/tmp/x",
+            "C /var",
+            "C /root",
+            "A /root/.bash_history",
+            "A /root/.pi",
+            "A /root/.cache/pip/http",
+            "A /root/.npm/_logs/a.log",
+            "",
+        ] {
+            assert!(!is_own_change(line), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_installed_is_saved_before_the_container_is_made_anew() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        existing(&t);
+        install(&t);
+        own_limits(&store);
+        let rt = Runtime::Podman(podman);
+        // Other limits: saved as the project's image, and the new container is made from it,
+        // with the Pi of the box's image and without a word about where its system started
+        // (its image says it).
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log),
+            [
+                "commit llm-box-project:demo".to_string(),
+                "rm".to_string(),
+                format!("{RUN_1024} llm-box-project:demo")
+            ]
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+        assert!(
+            at("stop -t 3 llmbox-demo") < at("commit "),
+            "saved while nothing runs in it"
+        );
+        let run = std::fs::read_to_string(t.path().join("runargs")).unwrap();
+        assert!(
+            run.contains("--mount type=image,source=base1,destination=/opt/llm-box"),
+            "{run}"
+        );
+        assert!(
+            run.contains("--label llm-box.base=base1") && !run.contains("llm-box.system="),
+            "{run}"
+        );
+        assert!(
+            rt.remade_note("demo")
+                .unwrap()
+                .contains("What was installed in it is kept")
+        );
+
+        // Asked for by the person, with more installed since: saved again, and the image of
+        // the save before goes once the container that used it is gone.
+        rt.recreate_on_next_start("demo").await.unwrap();
+        assert_eq!(
+            changes(&log)[3..],
+            ["commit llm-box-project:demo", "rm", "rmi own1"]
+        );
+        assert!(!t.path().join("label").exists());
+        // No container: nothing to save, nothing fails.
+        rt.recreate_on_next_start("demo").await.unwrap();
+        assert_eq!(changes(&log).len(), 6);
+        // The next start is from the project's image.
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log)[6..],
+            [format!("{RUN_1024} llm-box-project:demo")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_nothing_was_installed_in_leaves_no_image() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        existing(&t);
+        let rt = Runtime::Podman(podman);
+        rt.recreate_on_next_start("demo").await.unwrap();
+        assert_eq!(changes(&log), ["rm"]);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(
+            changes(&log)[1..],
+            [format!(
+                "run {LIMITS_LABEL}={LABEL} --memory --cpus --pids-limit"
+            )]
+        );
+        let run = std::fs::read_to_string(t.path().join("runargs")).unwrap();
+        assert!(
+            run.contains("--label llm-box.system=base1") && run.contains(" llm-box-agent socat"),
+            "{run}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_system_that_cannot_be_saved_keeps_its_container() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        existing(&t);
+        install(&t);
+        std::fs::write(t.path().join("commit-fails"), "").unwrap();
+        let rt = Runtime::Podman(podman);
+        let e = rt.recreate_on_next_start("demo").await.unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("What is installed in this project could not be saved (podman commit failed: Error: copying layers: no space left on device), so nothing was changed."),
+            "{e}"
+        );
+        let tried = ["commit llm-box-project:demo"];
+        assert_eq!(changes(&log), tried);
+        assert!(t.path().join("label").exists(), "the container is there");
+        // Other limits, or a new image of the box: it is started as it is.
+        own_limits(&store);
+        std::fs::write(t.path().join("base"), "base2\n").unwrap();
+        rt.ensure_running(&store, "demo").await.unwrap();
+        rt.remove_outdated_containers(&store).await;
+        assert_eq!(changes(&log), [tried[0], tried[0], "start", tried[0]]);
+        assert_eq!(rt.remade_note("demo"), None);
+        // Neither when Podman cannot stop it or tell what changed in it.
+        std::fs::remove_file(t.path().join("commit-fails")).unwrap();
+        std::fs::write(t.path().join("stop-fails"), "").unwrap();
+        std::fs::write(t.path().join("running"), "").unwrap();
+        let e = rt.recreate_on_next_start("demo").await.unwrap_err();
+        assert!(e.to_string().contains("podman stop failed"), "{e}");
+        assert_eq!(changes(&log).len(), 4);
+        // Reset is what the person chose to lose: it goes all the same.
+        rt.reset_system("demo").await.unwrap();
+        assert_eq!(changes(&log)[4..], ["rm"]);
+    }
+
+    #[tokio::test]
+    async fn a_container_whose_mounted_image_is_gone_is_still_saved_and_removed() {
+        let (t, _store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        existing(&t);
+        install(&t);
+        std::fs::write(t.path().join("running"), "").unwrap();
+        std::fs::write(t.path().join("complains"), "").unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.recreate_on_next_start("demo").await.unwrap();
+        assert_eq!(changes(&log), ["commit llm-box-project:demo", "rm"]);
+        assert!(!t.path().join("label").exists());
+    }
+
+    #[tokio::test]
+    async fn a_new_image_of_the_box_makes_the_containers_anew_with_their_systems() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        existing(&t);
+        std::fs::write(t.path().join("base"), "base2\n").unwrap();
+        let rt = Runtime::Podman(podman);
+        // Nothing installed: simply a container of the new image.
+        rt.ensure_running(&store, "demo").await.unwrap();
+        let run = format!("run {LIMITS_LABEL}={LABEL} --memory --cpus --pids-limit");
+        assert_eq!(changes(&log), ["rm".to_string(), run.clone()]);
+        assert_eq!(rt.remade_note("demo"), None, "nothing to tell");
+        let args = std::fs::read_to_string(t.path().join("runargs")).unwrap();
+        assert!(
+            args.contains("source=base2,") && args.contains("llm-box.system=base2"),
+            "{args}"
+        );
+        rt.remove_outdated_containers(&store).await;
+        assert_eq!(changes(&log).len(), 2, "made with this image: kept");
+
+        // Something installed, and the box gets another image while it runs: at the
+        // server's start its system is saved, and the next container has it with the new Pi.
+        install(&t);
+        std::fs::write(t.path().join("base"), "base3\n").unwrap();
+        rt.remove_outdated_containers(&store).await;
+        assert_eq!(changes(&log)[2..], ["commit llm-box-project:demo", "rm"]);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(changes(&log)[4..], [format!("{run} llm-box-project:demo")]);
+        let args = std::fs::read_to_string(t.path().join("runargs")).unwrap();
+        assert!(args.contains("source=base3,"), "{args}");
+        assert!(args.contains("llm-box.base=base3"), "{args}");
+        assert_eq!(rt.remade_note("demo"), None);
+    }
+
+    #[tokio::test]
+    async fn a_container_from_before_this_version_is_saved_with_where_it_started() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        // No label tells its image: it is not of now. It was created from `old0`.
+        std::fs::write(t.path().join("label"), format!("{LABEL}\n")).unwrap();
+        std::fs::write(t.path().join("base-label"), "\n").unwrap();
+        std::fs::write(t.path().join("from"), "old0\n").unwrap();
+        std::fs::write(t.path().join("running"), "").unwrap();
+        install(&t);
+        let rt = Runtime::Podman(podman);
+        rt.remove_outdated_containers(&store).await;
+        assert_eq!(
+            changes(&log),
+            [
+                "commit --change LABEL llm-box.system=old0 llm-box-project:demo",
+                "rm"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_of_many_layers_is_saved_as_one() {
+        let (t, _store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        existing(&t);
+        install(&t);
+        std::fs::write(t.path().join("layers"), "49\n").unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.recreate_on_next_start("demo").await.unwrap();
+        assert_eq!(changes(&log), ["commit llm-box-project:demo", "rm"]);
+        existing(&t);
+        std::fs::write(t.path().join("layers"), "50\n").unwrap();
+        rt.recreate_on_next_start("demo").await.unwrap();
+        assert_eq!(
+            changes(&log)[2..],
+            ["commit --squash llm-box-project:demo", "rm", "rmi own1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_removes_the_container_and_the_image_and_a_rename_takes_the_image_along() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        existing(&t);
+        install(&t);
+        let rt = Runtime::Podman(podman);
+        // Renamed: saved, then its image gets the new name before the project does, and
+        // loses the old one after.
+        rt.recreate_on_next_start("demo").await.unwrap();
+        rt.copy_system("demo", "next").await.unwrap();
+        rt.reset_system("demo").await.unwrap();
+        assert_eq!(
+            changes(&log),
+            [
+                "commit llm-box-project:demo",
+                "rm",
+                "tag llm-box-project:demo llm-box-project:next",
+                "rmi llm-box-project:demo"
+            ]
+        );
+        // A project without an image: nothing to take along; what an earlier project of the
+        // new name left is removed.
+        rt.copy_system("demo", "next").await.unwrap();
+        assert_eq!(changes(&log)[4..], ["rmi llm-box-project:next"]);
+        rt.copy_system("demo", "next").await.unwrap();
+        assert_eq!(changes(&log).len(), 5);
+
+        // Reset: the container goes unsaved, with the project's image.
+        rt.ensure_running(&store, "demo").await.unwrap();
+        rt.recreate_on_next_start("demo").await.unwrap();
+        rt.ensure_running(&store, "demo").await.unwrap();
+        let before = changes(&log).len();
+        rt.reset_system("demo").await.unwrap();
+        assert_eq!(changes(&log)[before..], ["rm", "rmi llm-box-project:demo"]);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        let run = std::fs::read_to_string(t.path().join("runargs")).unwrap();
+        assert!(run.contains(" llm-box-agent socat"), "{run}");
+        let local = Runtime::Local {
+            router: "http://r".into(),
+        };
+        local.reset_system("demo").await.unwrap();
+        local.copy_system("demo", "next").await.unwrap();
+        assert_eq!(local.system("demo").await, System::default());
+    }
+
+    #[tokio::test]
+    async fn the_size_of_a_project_s_system() {
+        let (t, _store, mut podman) = setup();
+        fake_podman(&t, &mut podman);
+        let rt = Runtime::Podman(podman);
+        // No container yet, then one in which nothing was installed: the box's system.
+        assert_eq!(rt.system("demo").await, System::default());
+        existing(&t);
+        assert_eq!(rt.system("demo").await, System::default());
+        // Something installed: what the container holds.
+        install(&t);
+        let own = |bytes, older| System {
+            own: true,
+            bytes,
+            older,
+        };
+        assert_eq!(rt.system("demo").await, own(3000, false));
+        // Saved (700, of which 600 are the box's image), and more installed since.
+        std::fs::write(t.path().join("image"), "own1\n").unwrap();
+        assert_eq!(rt.system("demo").await, own(3100, false));
+        std::fs::remove_file(t.path().join("diff")).unwrap();
+        assert_eq!(rt.system("demo").await, own(100, false));
+        std::fs::remove_file(t.path().join("label")).unwrap();
+        assert_eq!(
+            rt.system("demo").await,
+            own(100, false),
+            "without container"
+        );
+        // The box got another image since: older, and it still shares the earlier one's layers.
+        std::fs::write(t.path().join("base"), "base2\n").unwrap();
+        assert_eq!(rt.system("demo").await, own(100, true));
+        // The image it started from is gone from the box: all of it is the project's.
+        std::fs::write(t.path().join("image-system"), "gone0\n").unwrap();
+        assert_eq!(rt.system("demo").await, own(700, true));
+        // A container from before the labels, of an earlier image, with something installed.
+        std::fs::remove_file(t.path().join("image")).unwrap();
+        std::fs::write(t.path().join("label"), "\n").unwrap();
+        std::fs::write(t.path().join("from"), "old0\n").unwrap();
+        install(&t);
+        assert_eq!(rt.system("demo").await, own(3000, true));
+    }
+
+    #[test]
+    fn pi_is_the_one_of_the_box_s_image() {
+        let (_t, _store, podman) = setup();
+        let pi = ["pi".to_string()];
+        let argv = Runtime::Podman(podman.clone()).pi_command(&pi);
+        assert_eq!(argv[..2], ["sh", "-c"]);
+        assert!(
+            argv[2].starts_with("b=/opt/llm-box/usr/local/bin; ")
+                && argv[2].ends_with("exec pi \"$@\""),
+            "{}",
+            argv[2]
+        );
+        assert_eq!(argv[3..], ["pi"]);
+        // Another command was asked for: run as it is. And without containers.
+        let other = ["sh".to_string(), "/x/pi.sh".to_string()];
+        assert_eq!(Runtime::Podman(podman).pi_command(&other), other);
+        let local = Runtime::Local {
+            router: "http://r".into(),
+        };
+        assert_eq!(local.pi_command(&pi), pi);
     }
 
     fn after<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
@@ -1146,7 +2017,14 @@ esac
     fn container_without_internet_has_no_network() {
         let (_t, store, podman) = setup();
         let args = podman
-            .run_args(&store, "demo", &Settings::default(), &limits(), true)
+            .run_args(
+                &store,
+                "demo",
+                &Settings::default(),
+                &limits(),
+                true,
+                &base(),
+            )
             .unwrap();
         assert_eq!(after(&args, "--network"), vec!["none"]);
         assert_eq!(after(&args, "--name"), vec!["llmbox-demo"]);
@@ -1177,6 +2055,7 @@ esac
                 },
                 &limits(),
                 true,
+                &base(),
             )
             .unwrap();
         assert_eq!(after(&args, "--network"), vec!["pasta"]);
@@ -1192,6 +2071,7 @@ esac
                 },
                 &limits(),
                 true,
+                &base(),
             )
             .unwrap();
         assert_eq!(after(&args, "--network"), vec!["pasta"]);
@@ -1348,7 +2228,14 @@ esac
         let (_t, store, podman) = setup();
         assert!(
             podman
-                .run_args(&store, "other", &Settings::default(), &limits(), true)
+                .run_args(
+                    &store,
+                    "other",
+                    &Settings::default(),
+                    &limits(),
+                    true,
+                    &base()
+                )
                 .is_err()
         );
     }

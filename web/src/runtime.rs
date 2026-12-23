@@ -947,6 +947,9 @@ esac
         assert!(mounts[0].ends_with("/p/demo:/work:Z"), "{mounts:?}");
         assert!(mounts[1].ends_with("/s/projects/demo/pi-agent:/root/.pi/agent:Z"));
         assert!(mounts[2].ends_with("/run:/run/llm-box:ro"));
+        // Nothing else of the machine: the agent cannot see /etc/llm-box (the permissions).
+        assert_eq!(mounts.len(), 3, "{mounts:?}");
+        assert!(!args.iter().any(|a| a.contains("/etc")), "{args:?}");
         assert!(
             args.iter()
                 .any(|a| a == "UNIX-CONNECT:/run/llm-box/router.sock")

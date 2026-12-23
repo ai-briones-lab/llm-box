@@ -37,7 +37,7 @@ check 'the install puts the scripts beside the commands and removes the old comm
 cp bin/llm-box "$mc/bin/llm-box"; printf '#!/bin/sh\necho "model $*"\n' > "$mc/lib/model"
 check 'llm-box list finds it there' 'model list' "$(LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none "$mc/bin/llm-box" list)"
 check 'llm-box get --help asks for the help on models' 'model help' "$(LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none "$mc/bin/llm-box" get --help)"
-check 'llm-box help lists every command' 'agent app ask get help key list load password reload report rm status unload update vpn web' \
+check 'llm-box help lists every command' 'agent app ask get help key list load password permissions reload report rm status unload update vpn web' \
   "$(bash bin/llm-box help | sed -n 's/^  llm-box \([a-z][a-z]*\).*/\1/p' | sort -u | paste -sd' ')"
 check 'an unknown command names the help' "llm-box: no command 'frobnicate'. Every command: llm-box help" "$(LLM_BOX_CONF=$mc/none bash bin/llm-box frobnicate 2>&1)"
 echo 'someone else' > "$mc/bin/model"; (BIN_DIR=$mc/bin SBIN_DIR=$mc/sbin LIB_DIR=$mc/lib; remove_old_commands)
@@ -183,7 +183,7 @@ check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-check 'web.sh builds its firewall and service' 'web tests: 55 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'web.sh builds its firewall and service' 'web tests: 62 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 gt=$(mktemp -d)
 check 'install.sh tells llm-box its folder and first model' "$PWD qwen4" "$( (CONF_DIR=$gt; BACKEND=cuda; install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "$CHECKOUT $FIRST_MODEL") )"

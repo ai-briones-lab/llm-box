@@ -15,6 +15,7 @@ WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
 WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
 APP_BUILT=${APP_BUILT:-/usr/local/share/llm-box-app/built-from}
+PERMISSIONS=${LLM_BOX_PERMISSIONS:-/etc/llm-box/permissions}
 OS_RELEASE=${OS_RELEASE:-/etc/os-release}
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
 VPN_ADDRESS=10.9.0.1
@@ -48,6 +49,9 @@ The agent
   llm-box password            set the name and password the page asks for
   llm-box app [remove]        the page in a window of its own, on this computer's desktop
   llm-box key                 the page server's own key (for scripts on the box)
+  llm-box permissions         what the people who use the page may do (create or delete
+                              projects, switch the Internet on, the terminal...)
+  llm-box permissions NAME on|off   allow one of them or not; applies at once
 
 VPN (WireGuard): the box from your phone, or from outside your home
   llm-box vpn                 install it, and say how to add a device
@@ -383,6 +387,113 @@ cmd_vpn() {
   elif ! web_on_vpn; then printf '   llm-box web         serves the agent'\''s page on the VPN too\n'; fi
 }
 
+# What the page's users can be kept from, one a line: its name, then what it lets them do. The
+# server refuses what is off; its own table (web/src/permissions.rs) must hold the same names,
+# which tests/llm-box.sh checks.
+permission_table() {
+  cat <<'EOF'
+internet  switch a project's Internet access on or off
+limits    change a project's limits (memory, cores, processes)
+create    create projects
+rename    rename projects
+delete    delete projects
+model     change the model (one for the whole box)
+terminal  use the terminal of a project
+EOF
+}
+permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }
+permission_meaning() { permission_table | sed -n "s/^$1  *//p"; }
+
+# permission_states -> "NAME on|off" for each permission, then "! PROBLEM" for each thing in the
+# file that is not understood. The server's rules (web/src/permissions.rs): no file or no line
+# means on; a known name with anything but on or off is off, and so is one given both; a line
+# that names no permission, or a file that cannot be read, turns everything off.
+permission_states() {
+  local name
+  if [ ! -e "$PERMISSIONS" ]; then
+    for name in $(permission_names); do echo "$name on"; done; return
+  fi
+  if [ ! -f "$PERMISSIONS" ] || [ ! -r "$PERMISSIONS" ] || ! iconv -f UTF-8 -t UTF-8 "$PERMISSIONS" >/dev/null 2>&1; then
+    for name in $(permission_names); do echo "$name off"; done
+    echo '! it cannot be read as text: everything is off'; return
+  fi
+  awk -v names="$(permission_names)" '
+    BEGIN { n = split(names, order, " "); for (i = 1; i <= n; i++) known[order[i]] = 1 }
+    { sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+    /^$/ || /^#/ { next }
+    {
+      eq = index($0, "="); name = substr($0, 1, eq - 1); value = substr($0, eq + 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", name); gsub(/^[ \t]+|[ \t]+$/, "", value)
+      if (!eq || !(name in known)) {
+        all_off = 1
+        if (!eq) why = "it is not NAME = on or NAME = off"
+        else why = "no permission is called \047" name "\047"
+        problems[++p] = "line " NR ": \047" $0 "\047: " why ": everything is off"
+      } else if (value == "on") on[name] = 1
+      else {
+        off[name] = 1
+        if (value != "off") problems[++p] = "line " NR ": \047" $0 "\047: neither on nor off: " name " is off"
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        name = order[i]
+        if ((name in on) && (name in off)) problems[++p] = name " is given more than once: it is off"
+        print name, (all_off || (name in off)) ? "off" : "on"
+      }
+      for (i = 1; i <= p; i++) print "! " problems[i]
+    }' "$PERMISSIONS"
+}
+
+# The list, or NAME on|off: writes the line of NAME in the file, which only root can change and
+# the page's server reads at each request.
+cmd_permissions() {
+  local name=${1:-} value=${2:-} states problems tmp
+  if [ $# = 0 ]; then
+    states=$(permission_states)
+    printf 'What the people who use the page may do (%s):\n\n' "$PERMISSIONS"
+    while read -r name value; do
+      printf '  %-9s %-4s %s\n' "$name" "$value" "$(permission_meaning "$name")"
+    done < <(grep -v '^!' <<<"$states")
+    printf '\nTo change one: llm-box permissions NAME on|off   (applies at once, nothing to restart)\n'
+    printf 'What is off is gone from the page, and its server refuses it.\n'
+    problems=$(sed -n 's/^! /  /p' <<<"$states")
+    [ -z "$problems" ] || {
+      printf '\nNot understood in %s:\n%s\n' "$PERMISSIONS" "$problems"
+      printf 'Correct these lines there, or set the names again: llm-box permissions NAME on|off\n'
+      return 1; } >&2
+    return 0
+  fi
+  if ! permission_names | tr ' ' '\n' | grep -qxF -- "$name"; then
+    echo "llm-box: no permission is called '$name'. The names: $(permission_names)" >&2; return 1
+  fi
+  if [ $# != 2 ] || { [ "$value" != on ] && [ "$value" != off ]; }; then
+    echo "llm-box: say on or off: llm-box permissions $name on, or llm-box permissions $name off" >&2; return 1
+  fi
+  # Reading needs no root; changing does.
+  as_root permissions "$@"
+  mkdir -p "$(dirname "$PERMISSIONS")"
+  tmp=$(mktemp "$PERMISSIONS.XXXXXX") || { echo "llm-box: $PERMISSIONS cannot be written" >&2; return 1; }
+  if [ -f "$PERMISSIONS" ]; then
+    # Its line, where it stands (a second one goes); the comments and the other lines stay.
+    awk -v name="$name" -v value="$value" '
+      { key = $0; sub(/=.*/, "", key); gsub(/[ \t\r]/, "", key) }
+      index($0, "=") && key == name { if (!done) print name " = " value; done = 1; next }
+      { print }
+      END { if (!done) print name " = " value }' "$PERMISSIONS" > "$tmp"
+  else
+    { echo '# llm-box: what the people who use the page may do. One "NAME = on" or "NAME = off" a line;'
+      echo '# a name that is not here is on. Change it with: sudo llm-box permissions NAME on|off'
+      echo "$name = $value"; } > "$tmp"
+  fi
+  # Readable by the page's server (user llmbox), changed by root only.
+  { chmod 644 "$tmp" && mv "$tmp" "$PERMISSIONS"; } ||
+    { rm -f "$tmp"; echo "llm-box: $PERMISSIONS cannot be written" >&2; return 1; }
+  echo "$name is $value: the people who use the page $([ "$value" = on ] && echo can || echo cannot) $(permission_meaning "$name")."
+  problems=$(permission_states | sed -n 's/^! /  /p')
+  [ -z "$problems" ] || { printf 'Still not understood in %s:\n%s\n' "$PERMISSIONS" "$problems" >&2; return 1; }
+}
+
 main() {
   local a h
   # COMMAND --help, but not inside the words of a question.
@@ -413,6 +524,7 @@ main() {
       need web.sh; as_root "$@"
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
       exec "$CHECKOUT/web.sh" password ;;
+    permissions) shift; cmd_permissions "$@" ;;
     key)
       [ -r "$WEB_KEY" ] || as_root "$@"
       [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }

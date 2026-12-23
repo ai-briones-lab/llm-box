@@ -292,5 +292,50 @@ rm -f "$t/asked"; out=$("$B" get --help 2>&1)
 ok 'get --help explains the model names and downloads nothing' 'grep -q "qwen4:SIZE" <<<"$out" && [ ! -e "$t/asked" ]'
 out=$(VPN_DIR=$t/novpn "$B" vpn list 2>&1)
 ok 'vpn list goes to the device manager' 'grep -q "^llm-box vpn: .*not installed (llm-box vpn)" <<<"$out"'
+# What the page's users may do: the file of the box, and the server's own list of names.
+export LLM_BOX_PERMISSIONS="$t/etc/llm-box/permissions"
+perms() { out=$("$B" permissions "$@" 2>&1); code=$?; }
+state() { "$B" permissions 2>/dev/null | awk -v n="$1" '$1 == n { print $2 }'; }
+names=$("$B" permissions | awk '$2 == "on" || $2 == "off" { print $1 }' | paste -sd' ' -)
+server=$(sed -n '/^permissions! {$/,/^}$/ s/^    [A-Za-z]* "\([a-z]*\)" ".*",$/\1/p' "$here/../web/src/permissions.rs" | paste -sd' ' -)
+ok "the command and the server know the same permissions ($names / $server)" '[ -n "$names" ] && [ "$names" = "$server" ]'
+perms
+ok 'without a file everything is on, and each line says what it means' '[ $code = 0 ] && [ "$(grep -c "^  [a-z]*  *on  *[a-z]" <<<"$out")" = "$(wc -w <<<"$names")" ] && ! grep -q "^  [a-z]*  *off " <<<"$out"'
+ok 'the list says how to change one' 'grep -q "llm-box permissions NAME on|off" <<<"$out"'
+ok 'looking writes nothing' '[ ! -e "$LLM_BOX_PERMISSIONS" ]'
+perms delete off
+ok 'one is switched off, in plain words' '[ $code = 0 ] && [ "$out" = "delete is off: the people who use the page cannot delete projects." ]'
+ok 'the file says how it is changed, and holds the line' 'grep -q "^# .*sudo llm-box permissions NAME on|off" "$LLM_BOX_PERMISSIONS" && grep -qx "delete = off" "$LLM_BOX_PERMISSIONS"'
+ok 'the server can read it, others cannot write it' '[ "$(stat -c %a "$LLM_BOX_PERMISSIONS")" = 644 ]'
+ok 'the list shows it off, the others on' '[ "$(state delete)" = off ] && [ "$(state create)" = on ] && [ "$(state terminal)" = on ]'
+printf '\n# no shell for the children\nterminal=off\n' >> "$LLM_BOX_PERMISSIONS"
+perms delete on; perms terminal on; perms model off
+ok 'a line is changed where it stands; comments and other lines stay' \
+  '[ "$(grep -v "^# llm-box\|^# a name" "$LLM_BOX_PERMISSIONS" | paste -sd"|")" = "delete = on||# no shell for the children|terminal = on|model = off" ]'
+ok 'no other file is left beside it' '[ "$(ls "$t/etc/llm-box")" = permissions ]'
+perms internt off
+ok 'an unknown name is refused, with the names' '[ $code = 1 ] && grep -q "no permission is called .internt.. The names: internet " <<<"$out" && ! grep -q internt "$LLM_BOX_PERMISSIONS"'
+for bad in 'delete' 'delete maybe' 'delete on off'; do
+  # shellcheck disable=SC2086  # the words of the command
+  perms $bad
+  ok "'permissions $bad' is refused" '[ $code = 1 ] && grep -q "say on or off" <<<"$out" && grep -qx "delete = on" "$LLM_BOX_PERMISSIONS"'
+done
+# A file changed by hand, read as the server reads it.
+printf 'internet = no\nrename = on\nrename = off\n' > "$LLM_BOX_PERMISSIONS"; perms
+ok 'a value that is neither on nor off turns that name off, and is shown' '[ $code = 1 ] && [ "$(state internet)" = off ] && grep -q "line 1: .internet = no.: neither on nor off: internet is off" <<<"$out"'
+ok 'a name given both ways is off' '[ "$(state rename)" = off ] && grep -q "rename is given more than once: it is off" <<<"$out" && [ "$(state delete)" = on ]'
+perms internet on; perms rename off
+ok 'setting them again repairs the file' '[ "$(paste -sd"|" "$LLM_BOX_PERMISSIONS")" = "internet = on|rename = off" ] && perms'
+printf 'internt = off\n' >> "$LLM_BOX_PERMISSIONS"; perms
+ok 'a line that names no permission turns everything off, and is shown' '[ $code = 1 ] && ! grep -q "^  [a-z]*  *on " <<<"$out" && grep -q "line 3: .internt = off.: no permission is called .internt.: everything is off" <<<"$out"'
+perms create on
+ok 'changing another name says it is still there' '[ $code = 1 ] && grep -q "^create is on" <<<"$out" && grep -q "Still not understood" <<<"$out"'
+printf 'create = on\nnot a line\n' > "$LLM_BOX_PERMISSIONS"; perms
+ok 'so does a line without =' '[ "$(state create)" = off ] && grep -q "line 2: .not a line.: it is not NAME = on or NAME = off" <<<"$out"'
+printf 'delete = off\n\xff\xfe\n' > "$LLM_BOX_PERMISSIONS"; perms
+ok 'a file that is not text turns everything off' '[ $code = 1 ] && [ "$(state create)" = off ] && grep -q "cannot be read as text" <<<"$out"'
+printf '  # spaces and Windows line ends\r\n\r\n  model =  off  \r\ncreate=on\r\n' > "$LLM_BOX_PERMISSIONS"; perms
+ok 'spaces and Windows line ends are understood' '[ $code = 0 ] && [ "$(state model)" = off ] && [ "$(state create)" = on ]'
+ok 'the help shows the command' '"$B" help | grep -q "llm-box permissions NAME on|off"'
 echo "llm-box tests: $pass passed, $fail failed"
 [ $fail = 0 ]

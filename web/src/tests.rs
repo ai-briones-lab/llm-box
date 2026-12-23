@@ -94,6 +94,9 @@ async fn env() -> Env {
         &router_url,
         "--pi",
         &format!("sh {}", fake_pi.display()),
+        // Not the machine's own file.
+        "--permissions",
+        dir.path().join("permissions").to_str().unwrap(),
     ]);
     let app = Arc::new(build_app(&args).await.unwrap());
     let key = std::fs::read_to_string(dir.path().join("state/key"))
@@ -1045,4 +1048,206 @@ async fn deleting_a_project_removes_its_folder_settings_and_conversations() {
         .unwrap();
     assert_eq!(call(&e.app, req).await.0, StatusCode::FORBIDDEN);
     assert!(e.app.store.root.join("keep").is_dir());
+}
+
+/// Writes the box's permissions file, as `llm-box permissions` does on the box.
+fn permit(e: &Env, text: &str) {
+    std::fs::write(e._dir.path().join("permissions"), text).unwrap();
+}
+
+async fn allowed_now(e: &Env) -> Value {
+    let (s, _, body) = call(&e.app, get("/api/permissions", Some(&e.key))).await;
+    assert_eq!(s, StatusCode::OK);
+    serde_json::from_str(&body).unwrap()
+}
+
+/// The request is refused while `name` is off, in words that name the permission.
+async fn assert_refused(e: &Env, name: &str, req: Request<Body>) {
+    let (s, _, body) = call(&e.app, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{name}: {body}");
+    assert!(
+        body.starts_with("This box does not let the page ")
+            && body.ends_with(&format!("sudo llm-box permissions {name} on")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn the_page_learns_what_is_allowed() {
+    let e = env().await;
+    let (s, _, _) = call(&e.app, get("/api/permissions", None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let all = |on: bool| {
+        json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
+               "model": on, "terminal": on})
+    };
+    assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
+    permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");
+    let mut want = all(true);
+    want["delete"] = json!(false);
+    assert_eq!(allowed_now(&e).await, want);
+    // A value that is neither on nor off: that permission is off.
+    permit(&e, "delete = on\nterminal = maybe\n");
+    let mut want = all(true);
+    want["terminal"] = json!(false);
+    assert_eq!(allowed_now(&e).await, want);
+    // A line that names no permission, or a file that is not text: everything is off.
+    permit(&e, "delete = on\ninternt = off\n");
+    assert_eq!(allowed_now(&e).await, all(false));
+    std::fs::write(e._dir.path().join("permissions"), [0xff, 0xfe, b'\n']).unwrap();
+    assert_eq!(allowed_now(&e).await, all(false));
+    let new = send_json("POST", "/api/projects", &e.key, json!({"name": "a"}));
+    assert_refused(&e, "create", new).await;
+    std::fs::remove_file(e._dir.path().join("permissions")).unwrap();
+    assert_eq!(allowed_now(&e).await, all(true));
+}
+
+#[tokio::test]
+async fn what_is_switched_off_is_refused_until_it_is_switched_on_again() {
+    let e = env().await;
+    let post = |uri: &str, body: Value| send_json("POST", uri, &e.key, body);
+    let patch = |body: Value| send_json("PATCH", "/api/projects/site", &e.key, body);
+
+    // create
+    permit(&e, "create = off\n");
+    assert_refused(&e, "create", post("/api/projects", json!({"name": "site"}))).await;
+    assert!(e.app.store.list().unwrap().is_empty());
+    // internet: a project made with it is the switch too; one made without is not.
+    permit(&e, "create = on\ninternet = off\n");
+    let with_net = json!({"name": "site", "internet": true});
+    assert_refused(&e, "internet", post("/api/projects", with_net.clone())).await;
+    assert!(e.app.store.list().unwrap().is_empty());
+    let (s, _, body) = call(&e.app, post("/api/projects", json!({"name": "site"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_refused(&e, "internet", patch(json!({"internet": true}))).await;
+    assert!(!e.app.store.settings("site").internet);
+    // Sending what it has already changes nothing, and the limits are another permission.
+    let (s, _, body) = call(
+        &e.app,
+        patch(json!({"internet": false, "limits": {"cpus": 1}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(e.app.store.settings("site").limits.cpus, Some(1));
+
+    // limits; the file changed between two requests, the server was not started again.
+    permit(&e, "limits = off\n");
+    assert_refused(&e, "limits", patch(json!({"limits": {"cpus": 2}}))).await;
+    assert_refused(&e, "limits", patch(json!({"limits": {}}))).await;
+    assert_refused(&e, "limits", patch(json!({"internet": true, "limits": {}}))).await;
+    // A project made with limits of its own is a change of limits too.
+    let with_limits = json!({"name": "other", "limits": {"cpus": 1}});
+    assert_refused(&e, "limits", post("/api/projects", with_limits)).await;
+    assert_eq!(e.app.store.list().unwrap().len(), 1);
+    let unchanged = e.app.store.settings("site");
+    assert_eq!(
+        (unchanged.internet, unchanged.limits.cpus),
+        (false, Some(1))
+    );
+    let (s, _, body) = call(&e.app, patch(json!({"internet": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(e.app.store.settings("site").internet);
+    let (s, _, body) = call(&e.app, patch(json!({"limits": {"cpus": 1}}))).await;
+    assert_eq!(s, StatusCode::OK, "what it has already: {body}");
+    permit(&e, "limits = on\n");
+    let (s, _, body) = call(&e.app, patch(json!({"limits": {}}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // With the Internet switch off, a project with Internet cannot be put off it either.
+    permit(&e, "internet = off\n");
+    assert_refused(&e, "internet", patch(json!({"internet": false}))).await;
+    assert!(e.app.store.settings("site").internet);
+
+    // rename
+    permit(&e, "rename = off\n");
+    let rename = || post("/api/projects/site/rename", json!({"name": "shop"}));
+    assert_refused(&e, "rename", rename()).await;
+    assert_eq!(e.app.store.list().unwrap(), ["site"]);
+    permit(&e, "rename = on\ndelete = off\n");
+    let (s, _, body) = call(&e.app, rename()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // delete
+    let delete = || send_json("DELETE", "/api/projects/shop", &e.key, json!(null));
+    assert_refused(&e, "delete", delete()).await;
+    assert_eq!(e.app.store.list().unwrap(), ["shop"]);
+    // Starting and stopping are never restricted.
+    permit(
+        &e,
+        "internet = off\nlimits = off\ncreate = off\nrename = off\ndelete = off\nmodel = off\nterminal = off\n",
+    );
+    for action in ["start", "stop"] {
+        let uri = format!("/api/projects/shop/{action}");
+        let (s, _, body) = call(&e.app, post(&uri, json!(null))).await;
+        assert_eq!(s, StatusCode::OK, "{action}: {body}");
+    }
+    let (s, _, _) = call(&e.app, get("/api/projects", Some(&e.key))).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // model
+    let model = || send_json("PUT", "/api/model", &e.key, json!({"model": "tiny"}));
+    assert_refused(&e, "model", model()).await;
+    let (s, _, _) = call(&e.app, get("/api/models", Some(&e.key))).await;
+    assert_eq!(s, StatusCode::OK, "the list of models is still shown");
+    permit(&e, "delete = on\n");
+    let (s, _, body) = call(&e.app, model()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, _, _) = call(&e.app, delete()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn the_terminal_is_refused_and_an_open_one_closes() {
+    let e = env().await;
+    e.app.store.create("permterm", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    permit(&e, "terminal = off\n");
+    let mut req = format!("ws://{addr}/api/projects/permterm/terminal")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", e.key).parse().unwrap(),
+    );
+    match tokio_tungstenite::connect_async(req).await {
+        Err(tungstenite::Error::Http(r)) => {
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            let body = String::from_utf8_lossy(r.body().as_deref().unwrap_or_default());
+            assert!(body.contains("permissions terminal on"), "{body}");
+        }
+        other => panic!("the terminal opened or failed otherwise: {:?}", other.err()),
+    }
+    // The agent's socket is not the terminal's.
+    let mut a = ws(&addr, "/api/projects/permterm/agent", &e.key).await;
+    next_text(&mut a, |v| v["type"] == "hello").await;
+
+    if std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        eprintln!("tmux missing: open terminal test skipped");
+        return;
+    }
+    permit(&e, "terminal = on\n");
+    let mut t = ws(&addr, "/api/projects/permterm/terminal", &e.key).await;
+    t.send(tungstenite::Message::Binary(b"echo open\r".to_vec().into()))
+        .await
+        .unwrap();
+    let said = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut said = false;
+        // Its shell answers: it is open. Then the permission goes.
+        t.next().await;
+        permit(&e, "terminal = off\n");
+        while let Some(Ok(m)) = t.next().await {
+            if let tungstenite::Message::Text(text) = m {
+                said |= text.contains("switched off on this box");
+            }
+        }
+        said
+    })
+    .await;
+    let _ = std::process::Command::new("tmux")
+        .args(["-L", "llmbox-permterm", "kill-server"])
+        .status();
+    assert_eq!(said, Ok(true), "the open terminal is told and closed");
 }

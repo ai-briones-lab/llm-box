@@ -337,5 +337,16 @@ ok 'a file that is not text turns everything off' '[ $code = 1 ] && [ "$(state c
 printf '  # spaces and Windows line ends\r\n\r\n  model =  off  \r\ncreate=on\r\n' > "$LLM_BOX_PERMISSIONS"; perms
 ok 'spaces and Windows line ends are understood' '[ $code = 0 ] && [ "$(state model)" = off ] && [ "$(state create)" = on ]'
 ok 'the help shows the command' '"$B" help | grep -q "llm-box permissions NAME on|off"'
+# The local addresses: the firewall is told at once, by root's helper of the page.
+printf '#!/bin/bash\necho run >> %s/helper-calls\n[ ! -e %s/helper.fails ]\n' "$t" "$t" > "$t/helper"; chmod +x "$t/helper"
+export LLM_BOX_ADDRESSES_HELPER="$t/helper"
+rm -f "$LLM_BOX_PERMISSIONS"; perms delete off
+ok 'another permission does not concern the firewall' '[ $code = 0 ] && [ ! -e "$t/helper-calls" ]'
+perms addresses off
+ok 'addresses off empties the firewall set at once' '[ $code = 0 ] && [ "$(cat "$t/helper-calls")" = run ] && grep -q "^addresses is off: the people who use the page cannot change the local addresses" <<<"$out"'
+touch "$t/helper.fails"; perms addresses on
+ok 'a helper that fails is said, the permission is written all the same' '[ "$(state addresses)" = on ] && grep -q "the firewall lets no local address through" <<<"$out"'
+export LLM_BOX_ADDRESSES_HELPER="$t/none"; perms addresses off
+ok 'without the page installed there is no helper to run' '[ $code = 0 ] && [ "$(state addresses)" = off ]'
 echo "llm-box tests: $pass passed, $fail failed"
 [ $fail = 0 ]

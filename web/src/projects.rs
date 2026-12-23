@@ -17,13 +17,24 @@ pub struct Store {
     pub state: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub internet: bool,
     /// The project's own limits; what is absent follows the machine (`limits::Machine`).
     #[serde(default, skip_serializing_if = "Limits::is_empty")]
     pub limits: Limits,
+    /// The local addresses the project may reach, each `ADDRESS:PORT` (see `addresses`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+}
+
+impl Settings {
+    /// Whether the project's container gets a network at all: for the Internet, or for its
+    /// local addresses only (then the rules loaded in it refuse everything else).
+    pub fn has_network(&self) -> bool {
+        self.internet || !self.addresses.is_empty()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -255,16 +266,19 @@ mod tests {
         let set = Settings {
             internet: true,
             limits: own,
+            addresses: vec!["192.168.1.40:631".into()],
         };
-        s.save_settings("web", set).unwrap();
+        s.save_settings("web", set.clone()).unwrap();
         assert_eq!(s.settings("web"), set);
+        assert!(set.has_network() && !Settings::default().has_network());
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
             text.contains("memory_mb") && !text.contains("cpus"),
             "{text}"
         );
         s.save_settings("web", Settings::default()).unwrap();
-        assert!(!std::fs::read_to_string(&file).unwrap().contains("limits"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("limits") && !text.contains("addresses"));
     }
 
     #[test]

@@ -16,6 +16,8 @@ EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
 WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
 WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
 WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
+# What root's helper last did with the local addresses the projects may reach (web-addresses.sh).
+WEB_ADDRESSES=${WEB_ADDRESSES:-/run/llm-box-web-addresses}
 SPEED=''
 PROBLEMS=()
 
@@ -127,8 +129,29 @@ web_part() {
     fi
     line access "$on, private addresses only"
   fi
+  local_addresses_part
   if [ -s "$WEB_ACCOUNT" ]; then line account "$(cut -f1 "$WEB_ACCOUNT")"
   else line account "none"; problem "nobody can sign in to the web page: llm-box password"; fi
+}
+
+# The local addresses the firewall lets the projects reach: what the helper said, and (as root)
+# what the set of the table really holds.
+local_addresses_part() {
+  local first list said set
+  [ -r "$WEB_ADDRESSES" ] || return 0
+  first=$(head -1 "$WEB_ADDRESSES")
+  list=$(tail -n +2 "$WEB_ADDRESSES" | grep -x '[0-9.]*:[0-9]*' | head -4 | paste -sd' ')
+  case $first in
+    'ok 0'*) line local "the projects reach no local address${first#ok 0}" ;;
+    'ok '*) said=${first#ok }; line local "the projects reach $said local address(es): $list$([ "${said%% *}" -le 4 ] 2>/dev/null || echo ' ...')" ;;
+    *) line local "the projects reach no local address: ${first:0:90}"
+       problem 'the local addresses given to projects are refused (line local): correct them in the page, in the options of the projects' ;;
+  esac
+  if set=$(nft list set inet llm_box_web allowed_local 2>/dev/null); then
+    set=$(tr -d '\n' <<<"$set" | grep -o '[0-9.]\+ \. [0-9]\+' | wc -l)
+    case $first in 'ok '*) said=${first#ok }; said=${said%% *} ;; *) said=0 ;; esac
+    [ "$set" = "$said" ] || problem "the firewall set holds $set local address(es), not $said: sudo systemctl restart llm-box-web-firewall"
+  fi
 }
 
 network_part() {

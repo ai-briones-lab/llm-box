@@ -97,6 +97,8 @@ async fn env() -> Env {
         // Not the machine's own file.
         "--permissions",
         dir.path().join("permissions").to_str().unwrap(),
+        "--addresses-status",
+        dir.path().join("addresses-status").to_str().unwrap(),
     ]);
     let app = Arc::new(build_app(&args).await.unwrap());
     let key = std::fs::read_to_string(dir.path().join("state/key"))
@@ -310,7 +312,7 @@ async fn projects_are_created_listed_and_changed() {
     let list: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         list,
-        json!([{"name": "site", "internet": true, "limits": null, "own_limits": {}, "limits_in_force": null, "limits_refused": false, "running": true}]),
+        json!([{"name": "site", "internet": true, "limits": null, "own_limits": {}, "limits_in_force": null, "limits_refused": false, "addresses": [], "addresses_refused": null, "running": true}]),
         "without containers there are no limits"
     );
 
@@ -1079,7 +1081,7 @@ async fn the_page_learns_what_is_allowed() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let all = |on: bool| {
         json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
-               "model": on, "terminal": on})
+               "model": on, "terminal": on, "addresses": on})
     };
     assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
     permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");
@@ -1173,7 +1175,7 @@ async fn what_is_switched_off_is_refused_until_it_is_switched_on_again() {
     // Starting and stopping are never restricted.
     permit(
         &e,
-        "internet = off\nlimits = off\ncreate = off\nrename = off\ndelete = off\nmodel = off\nterminal = off\n",
+        "internet = off\nlimits = off\ncreate = off\nrename = off\ndelete = off\nmodel = off\nterminal = off\naddresses = off\n",
     );
     for action in ["start", "stop"] {
         let uri = format!("/api/projects/shop/{action}");
@@ -1193,6 +1195,177 @@ async fn what_is_switched_off_is_refused_until_it_is_switched_on_again() {
     assert_eq!(s, StatusCode::OK, "{body}");
     let (s, _, _) = call(&e.app, delete()).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// The lines of the file root's helper reads, without its comment.
+fn for_the_helper(e: &Env) -> Vec<String> {
+    std::fs::read_to_string(e._dir.path().join("state/addresses"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_project_s_local_addresses_are_checked_kept_and_written_for_the_helper() {
+    let e = env().await;
+    assert!(for_the_helper(&e).is_empty(), "written at the start, empty");
+    e.app.store.create("site", Settings::default()).unwrap();
+    e.app.store.create("other", Settings::default()).unwrap();
+    let patch = |name: &str, body: Value| {
+        send_json("PATCH", &format!("/api/projects/{name}"), &e.key, body)
+    };
+    let (s, _, body) = call(
+        &e.app,
+        patch(
+            "site",
+            json!({"addresses": ["192.168.1.40:631", "10.1.2.3:22", "192.168.1.40:631"]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let p: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p["addresses"], json!(["192.168.1.40:631", "10.1.2.3:22"]));
+    assert_eq!(p["addresses_refused"], json!(null));
+    assert_eq!(p["internet"], false, "the rest stays");
+    assert_eq!(
+        e.app.store.settings("site").addresses,
+        ["192.168.1.40:631", "10.1.2.3:22"]
+    );
+    assert_eq!(for_the_helper(&e), ["10.1.2.3:22", "192.168.1.40:631"]);
+
+    // What is not a private address and a port is refused in words, and nothing changes.
+    for (bad, why) in [
+        (json!(["192.168.1.40"]), "has no port"),
+        (json!(["8.8.8.8:53"]), "not an address of a local network"),
+        (
+            json!(["127.0.0.1:9931"]),
+            "not an address of a local network",
+        ),
+        (
+            json!(["169.254.1.2:9931"]),
+            "not an address of a local network",
+        ),
+        (json!(["10.0.0.0/8:22"]), "is not an address"),
+        (json!(["10.1.2.3:22-80"]), "is not a port"),
+        (json!(["10.1.2.3:22", "x"]), "has no port"),
+        (
+            json!(
+                (1..=17)
+                    .map(|n| format!("10.1.2.3:{n}"))
+                    .collect::<Vec<_>>()
+            ),
+            "at most 16",
+        ),
+    ] {
+        let (s, _, body) = call(&e.app, patch("site", json!({"addresses": bad}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(
+            body.starts_with("local addresses: ") && body.contains(why),
+            "{bad}: {body}"
+        );
+    }
+    let (s, _, _) = call(&e.app, patch("site", json!({"addresses": "10.1.2.3:22"}))).await;
+    assert!(s.is_client_error(), "a list, not a text: {s}");
+    assert_eq!(e.app.store.settings("site").addresses.len(), 2);
+    assert_eq!(for_the_helper(&e).len(), 2);
+
+    // A second project's entries join the first one's, each once.
+    let (s, _, body) = call(
+        &e.app,
+        patch(
+            "other",
+            json!({"addresses": ["10.1.2.3:22", "172.16.5.5:8080"]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        for_the_helper(&e),
+        ["10.1.2.3:22", "172.16.5.5:8080", "192.168.1.40:631"]
+    );
+
+    // What the helper refused is told with the project, as long as it has addresses.
+    std::fs::write(
+        e._dir.path().join("addresses-status"),
+        "refused 10.1.2.3 is an address of this box\n",
+    )
+    .unwrap();
+    let (_, _, body) = call(&e.app, get("/api/projects", Some(&e.key))).await;
+    let list: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        list[1]["addresses_refused"],
+        "10.1.2.3 is an address of this box"
+    );
+
+    // The box no longer lets the page change them: refused, and what is there stays; sending
+    // the same list, or none, is no change.
+    permit(&e, "addresses = off\n");
+    assert_refused(&e, "addresses", patch("site", json!({"addresses": []}))).await;
+    assert_refused(
+        &e,
+        "addresses",
+        patch("site", json!({"addresses": ["10.9.9.9:22"]})),
+    )
+    .await;
+    assert_eq!(e.app.store.settings("site").addresses.len(), 2);
+    assert_eq!(for_the_helper(&e).len(), 3);
+    let same = json!({"addresses": ["192.168.1.40:631", "10.1.2.3:22"], "internet": true});
+    let (s, _, body) = call(&e.app, patch("site", same)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(e.app.store.settings("site").internet);
+    permit(&e, "addresses = on\n");
+
+    // Emptied, and a deleted project's entries go too.
+    let (s, _, body) = call(&e.app, patch("site", json!({"addresses": []}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(for_the_helper(&e), ["10.1.2.3:22", "172.16.5.5:8080"]);
+    let (s, _, _) = call(
+        &e.app,
+        send_json("DELETE", "/api/projects/other", &e.key, json!(null)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(for_the_helper(&e).is_empty());
+
+    // Creating takes no addresses: they are set on a project that exists.
+    let new = json!({"name": "new", "addresses": ["10.1.2.3:22"]});
+    let (s, _, body) = call(&e.app, send_json("POST", "/api/projects", &e.key, new)).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert!(e.app.store.settings("new").addresses.is_empty());
+}
+
+#[tokio::test]
+async fn all_projects_together_hold_a_limited_number_of_addresses() {
+    let e = env().await;
+    for n in 0..8 {
+        let name = format!("p{n}");
+        let list: Vec<String> = (1..=16).map(|i| format!("10.1.{n}.{i}:22")).collect();
+        e.app
+            .store
+            .create(
+                &name,
+                Settings {
+                    addresses: list,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    e.app.store.create("more", Settings::default()).unwrap();
+    let patch = |body: Value| send_json("PATCH", "/api/projects/more", &e.key, body);
+    // One that another project holds already is no new entry.
+    let (s, _, body) = call(&e.app, patch(json!({"addresses": ["10.1.0.1:22"]}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, _, body) = call(&e.app, patch(json!({"addresses": ["10.9.9.9:22"]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("all projects together take at most 128"),
+        "{body}"
+    );
+    assert_eq!(e.app.store.settings("more").addresses, ["10.1.0.1:22"]);
+    assert_eq!(for_the_helper(&e).len(), 128);
 }
 
 #[tokio::test]

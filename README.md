@@ -164,8 +164,10 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   files and conversations to a new name (not while the agent works) and "Delete" removes
   the project for good, files and conversations included, once its name is typed. Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch in the project's options);
-  even with Internet, a firewall table keeps the containers off your local network. (only
-  them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched).
+  even with Internet, a firewall table keeps the containers off your local network (only
+  them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched),
+  except for the addresses you give a project yourself: see
+  [below](#local-addresses-a-project-may-reach).
   Each container may use only a part of the machine, so that a project cannot take what the model
   needs: a quarter of the memory (at least 2 GB), half the cores and 512 processes, sized by the
   server; a project that fills its memory has its processes stopped by the kernel. A project can hold
@@ -226,6 +228,7 @@ llm-box permissions delete on     # allowed again
 | `delete` | delete projects |
 | `model` | change the model (one for the whole box) |
 | `terminal` | use the terminal of a project |
+| `addresses` | change the local addresses a project may reach; off, no project reaches any |
 
 A change applies at once, with nothing to restart: what is off goes from the page (an open page
 follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
@@ -244,10 +247,63 @@ off; a line that names no permission (a typing mistake in a name) or a file that
 turns everything in the list off. `llm-box permissions` shows such lines, and the server writes
 them in its log (`journalctl -u llm-box-web`).
 
+## Local addresses a project may reach
+
+A project's container is kept off your local network. When its agent has to reach one thing there
+(a printer, a machine it works on through ssh), give the project that address: the gear next to
+the project, "Local addresses", then an address and a port such as `192.168.1.40:631`, "Add" and
+"Save". Each entry is one IPv4 address of a private network (`10.x.x.x`, `172.16.x.x` to
+`172.31.x.x`, `192.168.x.x`) and one TCP port: no names, no ranges, no whole networks, never the
+box itself, at most 16 a project and 128 in all. Everything else on your network stays closed to
+the project. For scripts: `"addresses": ["192.168.1.40:631"]` in `PATCH /api/projects/NAME`
+replaces the list; the project's entry in `GET /api/projects` shows it.
+
+- A change applies when it is saved, and nothing restarts. One exception: a project without
+  Internet has no network at all as long as it has no address, so its container is made anew when
+  it gets its first address or loses its last one (what was installed in it outside the project
+  folder is lost, as when the Internet switch changes; the dialog says so before you save).
+- A project without Internet that has addresses reaches those addresses and nothing else: no
+  Internet, no name lookup.
+- `llm-box permissions addresses off` takes the section from the page and closes every address
+  for every project: from that moment no new connection passes (one that is open lasts until it
+  closes or the project's container stops). The lists are kept and work again with `on`.
+- `llm-box report` shows, on its line `local`, the addresses the firewall lets through, or why it
+  lets none through.
+
+How it is enforced, in two layers:
+
+1. In each container's own network, rules that the page's server loads at every start of the
+   container and before anything runs in it: this project's entries pass, the rest of the private
+   addresses are refused. Root inside the container cannot change them. If they cannot be loaded,
+   the container is stopped and the page says why.
+2. On the box, the firewall table (root's) that drops what the user `llmbox` sends to private
+   addresses lets through the entries of a set. The server, which runs without root, only writes
+   the list (`/var/lib/llm-box-web/addresses`); a small program of root's,
+   `/usr/local/sbin/llm-box-web-addresses`, started by systemd when that list or the permissions
+   change (`llm-box-web-addresses.path`) and each time the table is loaded, checks every line
+   itself and fills the set. Anything it does not accept, in any line, and it lets no address
+   through at all until the list is right again.
+
+The limits, said plainly:
+
+- The box's table cannot tell one project from another: it lets through every entry of every
+  project, for all of them. Only the first layer keeps a project off the entries of the others.
+  That layer holds as long as nothing breaks out of a container or takes over the page's server:
+  whoever did would reach every address that any project was given, and nothing more of your
+  network.
+- An entry opens that address and port to everything the project's agent runs, and so to
+  whatever a web page it read talks it into. Give a project only what it needs: what answers on
+  that port (a printer's web page, an ssh server) is then protected by its own password or key
+  only.
+- Only TCP, only IPv4. A connection that is open when an entry is taken away is cut for the
+  project at once.
+- The addresses are those of your network as the box sees it: if a device changes its address
+  (DHCP), the entry points at whatever has that address then.
+
 ## Tests
 
-`tests/test.sh` checks the quant choice, the VPN device manager, `report.sh`, `llm-box` and `web.sh`
-(with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
+`tests/test.sh` checks the quant choice, the VPN device manager, `report.sh`, `llm-box`, `web.sh`
+and its helper for the local addresses (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
 there (`cd web && cargo test`: the server with a stand-in router and agent, no container). The app has
 one of its own (`cd app && cargo test`, with `libwebkitgtk-6.0-dev`).
 With `LLAMA_BIN=/path/to/llama` it also drives `bin/model` and `report.sh --speed` against

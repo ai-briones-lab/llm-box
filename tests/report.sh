@@ -42,6 +42,22 @@ stub ss 'echo "LISTEN 0 4096 127.0.0.1:9932 0.0.0.0:*"; echo "LISTEN 0 4096 10.9
 out=$("$R" 2>&1)
 ok 'the web page, its firewall and its addresses are shown' 'grep -q "web *llm-box-web active, its firewall active, page on 10.9.0.1:9932 127.0.0.1:9932" <<<"$out"'
 ok 'a running web page is not a problem' '! grep -q "web page down\|firewall is off" <<<"$out"'
+ok 'without the helper'"'"'s word, nothing is said of local addresses' '! grep -q "^local " <<<"$out"'
+export WEB_ADDRESSES="$t/addresses-status"
+printf 'ok 2\n10.1.2.3:22\n192.168.1.40:631\n' > "$WEB_ADDRESSES"; out=$("$R" 2>&1)
+ok 'the local addresses the projects reach are shown' 'grep -q "^local  *the projects reach 2 local address(es): 10.1.2.3:22 192.168.1.40:631$" <<<"$out" && ! grep -q "are refused\|firewall set holds" <<<"$out"'
+printf 'table inet llm_box_web {\n\tset allowed_local {\n\t\ttype ipv4_addr . inet_service\n\t\telements = { 10.1.2.3 . 22,\n\t\t\t     192.168.1.40 . 631 }\n\t}\n}\n' > "$t/set"
+stub nft "cat $t/set"
+out=$("$R" 2>&1)
+ok 'as root, a set that holds the same is no problem' '! grep -q "firewall set holds" <<<"$out"'
+printf 'ok 1\n10.1.2.3:22\n' > "$WEB_ADDRESSES"; out=$("$R" 2>&1)
+ok 'a set that holds something else is a problem' 'grep -q "the firewall set holds 2 local address(es), not 1: sudo systemctl restart llm-box-web-firewall" <<<"$out"'
+rm "$t/bin/nft"
+printf 'ok 0 (the permission addresses is off)\n' > "$WEB_ADDRESSES"; out=$("$R" 2>&1)
+ok 'none allowed, and why' 'grep -q "^local  *the projects reach no local address (the permission addresses is off)$" <<<"$out"'
+printf 'refused 192.168.1.5 is an address of this box\n' > "$WEB_ADDRESSES"; out=$("$R" 2>&1)
+ok 'what the helper refused is shown, and is a problem' 'grep -q "^local  *the projects reach no local address: refused 192.168.1.5 is an address of this box$" <<<"$out" && grep -q "local addresses given to projects are refused" <<<"$out"'
+rm "$WEB_ADDRESSES"
 export WEB_ACCOUNT="$t/account" WEB_FW="$t/fw"
 printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 0.0.0.0:9932 --projects /srv\n' > "$t/web.service"
 stub ss 'case "$*" in *":80"*) echo "LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"apache2\",pid=812,fd=4))" ;; *) echo "LISTEN 0 4096 0.0.0.0:9932 0.0.0.0:*" ;; esac'

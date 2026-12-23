@@ -16,6 +16,8 @@ WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
 APP_BUILT=${APP_BUILT:-/usr/local/share/llm-box-app/built-from}
 PERMISSIONS=${LLM_BOX_PERMISSIONS:-/etc/llm-box/permissions}
+# Root's helper of the page (web.sh installs it): lets the projects' local addresses through the firewall.
+ADDRESSES_HELPER=${LLM_BOX_ADDRESSES_HELPER:-/usr/local/sbin/llm-box-web-addresses}
 OS_RELEASE=${OS_RELEASE:-/etc/os-release}
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
 VPN_ADDRESS=10.9.0.1
@@ -399,6 +401,7 @@ rename    rename projects
 delete    delete projects
 model     change the model (one for the whole box)
 terminal  use the terminal of a project
+addresses change the local addresses a project may reach (printer, another machine)
 EOF
 }
 permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }
@@ -490,6 +493,11 @@ cmd_permissions() {
   { chmod 644 "$tmp" && mv "$tmp" "$PERMISSIONS"; } ||
     { rm -f "$tmp"; echo "llm-box: $PERMISSIONS cannot be written" >&2; return 1; }
   echo "$name is $value: the people who use the page $([ "$value" = on ] && echo can || echo cannot) $(permission_meaning "$name")."
+  # Off, no project reaches a local address any more: the firewall is told now (systemd, which
+  # watches the file, does the same a moment later).
+  if [ "$name" = addresses ] && [ -x "$ADDRESSES_HELPER" ]; then
+    "$ADDRESSES_HELPER" || echo "llm-box: the firewall lets no local address through (see above). Look at: llm-box report" >&2
+  fi
   problems=$(permission_states | sed -n 's/^! /  /p')
   [ -z "$problems" ] || { printf 'Still not understood in %s:\n%s\n' "$PERMISSIONS" "$problems" >&2; return 1; }
 }

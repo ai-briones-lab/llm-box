@@ -222,6 +222,20 @@
         </div>
       </section>
 
+      <section class="set only-existing" data-perm="addresses">
+        <h3 id="opt-addr-label">Local addresses</h3>
+        <p class="hint" id="opt-addr-hint"></p>
+        <div id="opt-addr-fields">
+          <ul class="addr-list" id="opt-addr-list" aria-labelledby="opt-addr-label"></ul>
+          <div class="row">
+            <input id="opt-addr-new" class="field grow" placeholder="192.168.1.40:631" aria-label="Address and port to add, like 192.168.1.40:631" aria-describedby="opt-addr-error" maxlength="21" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn" id="opt-addr-add">Add</button>
+          </div>
+          <p class="error" id="opt-addr-error" role="alert" hidden></p>
+          <p class="hint note" id="opt-addr-note" hidden></p>
+        </div>
+      </section>
+
       <section class="set danger only-existing" data-perm="delete">
         <div class="line">
           <div class="txt"><h3>Delete the project</h3><p class="hint">Its files, its conversations and its container, for good.</p></div>

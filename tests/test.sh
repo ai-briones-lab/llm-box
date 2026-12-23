@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# tests/test.sh            choices of install.sh and bin/model, report.sh, llm-box, vpn, web.sh; the web server with cargo (no root)
+# tests/test.sh            choices of install.sh and bin/model, report.sh, llm-box, vpn, web.sh and its helper; the web server with cargo (no root)
 # LLAMA_BIN=/path/to/llama tests/test.sh
 #                          also drives llm-box get, load, ask... against a real router with a 0.5 GB model
 set -euo pipefail
@@ -183,7 +183,8 @@ check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-check 'web.sh builds its firewall and service' 'web tests: 62 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'web.sh builds its firewall and service' 'web tests: 78 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'the helper for the projects'"'"' local addresses refuses what it should' 'web-addresses tests: 95 passed, 0 failed' "$(bash tests/web-addresses.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 gt=$(mktemp -d)
 check 'install.sh tells llm-box its folder and first model' "$PWD qwen4" "$( (CONF_DIR=$gt; BACKEND=cuda; install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "$CHECKOUT $FIRST_MODEL") )"

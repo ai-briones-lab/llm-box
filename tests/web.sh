@@ -29,6 +29,16 @@ check 'the model rule comes before the loopback drop' 'yes' \
 check 'the drops are for the llmbox user only' "$(grep -c 'drop$' <<<"$rules")" "$(grep -c '^ *meta skuid 990 ip6\? daddr { .* } drop$' <<<"$rules")"
 check 'both address families are dropped' 2 "$(grep -c 'drop$' <<<"$rules")"
 
+# The local addresses the projects were given: a set, empty in the file (root's helper fills
+# it), accepted for the user only, before the drops, and never for an address of the box itself.
+check 'the set of allowed local addresses is declared empty' 'set allowed_local {|type ipv4_addr . inet_service|}' \
+  "$(sed -n '/set allowed_local {/,/}/p' <<<"$rules" | sed 's/^ *//' | paste -sd'|')"
+check 'its entries pass for the llmbox user, unless the address is the box itself' 1 \
+  "$(grep -c '^ *meta skuid 990 fib daddr type != local ip daddr \. tcp dport @allowed_local accept$' <<<"$rules")"
+check 'that rule comes before the drops and is the only one to use the set' 'yes 1' \
+  "$([ "$(grep -n '@allowed_local' <<<"$rules" | cut -d: -f1)" -lt "$(grep -n 'drop$' <<<"$rules" | head -1 | cut -d: -f1)" ] && echo yes) $(grep -c '@allowed_local' <<<"$rules")"
+check 'it is the one accept more than before' 5 "$(grep -c 'accept$' <<<"$rules")"
+
 # The same with the kernel's filter, where a network of its own can be made (no root needed):
 # the rules are for the user of this test, who stands for llmbox.
 ns_run() { export -f ns_sent; unshare -Urn bash -c '. "$1"; set +e; shift; "$@"' _ "$here/../web.sh" "$@" 2>/dev/null; }
@@ -43,8 +53,23 @@ ns_sent() { # ns_sent UID -> what gets out under the rules for UID: the kernel's
   ! (echo x > /dev/udp/127.0.0.1/53) 2>/dev/null || dns=yes
   echo "kernel=$kernel user=$user loopback=$loopback dns=$dns"
 }
+ns_allowed() { # ns_allowed -> which TCP connections get out once 10.77.0.2:631 and the box's own 10.77.0.1:9932 are in the set, then with the set emptied
+  ip link set lo up; nft_rules 0 | nft -f - || return 1
+  ip link add v0 type veth peer name v1; ip addr add 10.77.0.1/24 dev v0; ip link set v1 up; ip link set v0 up
+  # Out: the machine asks who has the address (a neighbour entry). To itself: refused at once
+  # when the packet passes (nothing listens), no answer when it is dropped.
+  out() { ip neigh flush dev v0; timeout 0.5 bash -c "echo > /dev/tcp/$1/$2" 2>/dev/null; ip neigh show "$1" | grep -q . && echo -n "$3=yes " || echo -n "$3=no "; }
+  out 10.77.0.2 631 before
+  nft add element inet llm_box_web allowed_local '{ 10.77.0.2 . 631, 10.77.0.1 . 9932 }' || return 1
+  out 10.77.0.2 631 entry; out 10.77.0.2 632 next-port; out 10.77.0.3 631 other-address
+  timeout 0.5 bash -c 'echo > /dev/tcp/10.77.0.1/9932' 2>/dev/null; [ $? = 124 ] && echo -n 'itself=no ' || echo -n 'itself=yes '
+  nft flush set inet llm_box_web allowed_local; out 10.77.0.2 631 emptied; echo
+}
 if [ "$(ns_run ns_sent 990)" = 'kernel=yes user=yes loopback=yes dns=yes' ]; then
   check 'kernel: packets without an owner pass, the user is kept off private addresses, DNS stays' 'kernel=yes user=no loopback=no dns=yes' "$(ns_run ns_sent 0)"
+  export -f ns_allowed
+  check 'kernel: an entry of the set passes, not its next port, another address, the box itself, nor anything once emptied' \
+    'before=no entry=yes next-port=no other-address=no itself=no emptied=no ' "$(ns_run ns_allowed)"
 else
   echo 'skip kernel firewall checks: no network namespace or nft here'
 fi
@@ -58,20 +83,60 @@ check 'and keeps port 80' 'lan port80' "$(fw_mode "$t/fw-80")"
 # shellcheck disable=SC2046
 check 'rewriting changes only what the version changes' "$(cat "$t/fw-80")" "$(nft_rules 990 $(fw_mode "$t/fw-80"))"
 
-# cmd_firewall with stand-ins for the system: an installed file from before the fix.
-(
-  FW_FILE=$t/fw-old; sed 's/meta skuid 990 ip/ip/' "$t/fw-lan" > "$FW_FILE"
+# cmd_firewall with stand-ins for the system: an installed file from before the fix, and
+# nothing yet of the helper for the projects' local addresses.
+fw_env() { # the stand-ins, for the subshells below
+  FW_FILE=$t/fw-old FW_UNIT=$t/sys/llm-box-web-firewall.service
+  ADDR_BIN=$t/sys/sbin/llm-box-web-addresses ADDR_UNIT=$t/sys/llm-box-web-addresses.service
+  ADDR_PATH_UNIT=$t/sys/llm-box-web-addresses.path ADDR_STATUS=$t/sys/status
   id() { [ "$1" != -u ] || echo 990; }; etckeeper() { :; }
   systemctl() { echo "systemctl $*" >> "$t/fwcalls"; }
   nft() { { echo "nft $*"; [ "${*: -1}" != - ] || cat; } >> "$t/fwcalls"; }
+  install() { local a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done; command install "${a[@]}"; }
+  run_addresses() { echo "helper $ADDR_BIN" >> "$t/fwcalls"; }
+}
+(
+  fw_env; sed 's/meta skuid 990 ip/ip/' "$t/fw-lan" > "$FW_FILE"
   cmd_firewall >/dev/null; cmp -s "$FW_FILE" "$t/fw-lan" && echo same > "$t/fw-result"
-  cp "$t/fwcalls" "$t/fwcalls1"; cmd_firewall > "$t/fw-again"; cmp -s "$t/fwcalls" "$t/fwcalls1" && echo quiet >> "$t/fw-result"
+  cp "$t/fwcalls" "$t/fwcalls1"; cmd_firewall > "$t/fw-again"; grep -v is-active "$t/fwcalls" | cmp -s - <(grep -v is-active "$t/fwcalls1") && echo quiet >> "$t/fw-result"
 )
 check 'an installed table from before gets the corrected rules, and a second run changes nothing' 'same quiet' "$(paste -sd' ' "$t/fw-result")"
 check 'it is checked, then replaced in one step while the service runs' \
   'nft -c -f|systemctl is-active --quiet llm-box-web-firewall.service|nft -f -|table inet llm_box_web|delete table inet llm_box_web|table inet llm_box_web {' \
-  "$(head -6 "$t/fwcalls" | sed 's/ \/.*//' | paste -sd'|')"
+  "$(head -6 "$t/fwcalls1" | sed 's/ \/.*//' | paste -sd'|')"
 check 'nothing to do says nothing' '' "$(cat "$t/fw-again")"
+check 'then the helper for the local addresses is installed, watched for, and fills the set of the new table' \
+  "systemctl daemon-reload|systemctl enable --now llm-box-web-addresses.path|helper $t/sys/sbin/llm-box-web-addresses" \
+  "$(sed -n '/^}$/,$p' "$t/fwcalls1" | tail -n +2 | paste -sd'|')"
+check 'the helper installed is the one of this version, to run' "yes" "$(cmp -s "$t/sys/sbin/llm-box-web-addresses" "$here/../web-addresses.sh" && [ -x "$t/sys/sbin/llm-box-web-addresses" ] && echo yes)"
+check 'its service runs it after the firewall' "After=llm-box-web-firewall.service|Type=oneshot|ExecStart=$t/sys/sbin/llm-box-web-addresses" \
+  "$(grep '^After=\|^Type=\|^ExecStart=' "$t/sys/llm-box-web-addresses.service" | paste -sd'|')"
+check 'systemd starts it when the list of the server or the permissions change' \
+  'PathChanged=/var/lib/llm-box-web/addresses|PathChanged=/etc/llm-box/permissions|Unit=llm-box-web-addresses.service' \
+  "$(grep '^PathChanged=\|^Unit=' "$t/sys/llm-box-web-addresses.path" | paste -sd'|')"
+check 'and after each load of the table, whose set is empty then; a helper that fails leaves the table' \
+  "ExecStart=/usr/sbin/nft -f $t/fw-old|ExecStartPost=-$t/sys/sbin/llm-box-web-addresses" \
+  "$(grep -A1 '^ExecStart=' "$t/sys/llm-box-web-firewall.service" | paste -sd'|')"
+# A table that is right already, and a helper from another version: only the helper is brought.
+(
+  fw_env; echo old > "$ADDR_BIN"; : > "$t/fwcalls"
+  cmd_firewall >/dev/null
+)
+check 'a helper of another version is replaced without touching the table' \
+  "systemctl is-active --quiet llm-box-web-firewall.service|systemctl daemon-reload|systemctl enable --now llm-box-web-addresses.path|helper $t/sys/sbin/llm-box-web-addresses" \
+  "$(paste -sd'|' "$t/fwcalls")"
+check 'and is this version again' yes "$(cmp -s "$t/sys/sbin/llm-box-web-addresses" "$here/../web-addresses.sh" && echo yes)"
+# The firewall service is not running (stopped by hand): nothing is loaded, the helper not run.
+(
+  fw_env; echo old > "$ADDR_BIN"; : > "$t/fwcalls"
+  systemctl() { echo "systemctl $*" >> "$t/fwcalls"; [ "$1" != is-active ]; }
+  cmd_firewall >/dev/null
+)
+check 'with the firewall service stopped nothing is loaded' 0 "$(grep -c '^nft\|^helper' "$t/fwcalls")"
+check 'the install brings the helper with the table' 1 "$(declare -f install_firewall | grep -c '^ *install_addresses')"
+check 'and starts watching' 1 "$(declare -f install_service | grep -c 'systemctl restart llm-box-web-addresses.path')"
+check 'remove takes the helper, its units and what it said away' 'yes yes' \
+  "$(declare -f cmd_remove | grep -q 'rm -f \$ADDR_BIN \$ADDR_UNIT \$ADDR_PATH_UNIT \$ADDR_STATUS' && echo yes) $(declare -f cmd_remove | grep -q 'disable --now llm-box-web-addresses.path' && echo yes)"
 check 'without a page there is no table to refresh' 1 "$(FW_FILE=$t/none; cmd_firewall | grep -c 'not installed')"
 
 check 'local only: no input or port 80 rule' 0 "$(grep -c 'hook input\|hook prerouting' <<<"$rules")"

@@ -2,6 +2,7 @@
 //! llm-box-web: a light web page to work with the Pi coding agent on a local model, one
 //! container per project, with a terminal and a frame that shows the pages the agent writes.
 
+mod addresses;
 mod agent;
 mod auth;
 mod boxmodel;
@@ -69,6 +70,14 @@ pub struct Args {
     /// What the page's users may do: written by root (`llm-box permissions`), read at each request.
     #[arg(long, default_value = "/etc/llm-box/permissions")]
     permissions: PathBuf,
+    /// With these two the server loads each project's network rules in its container.
+    #[arg(long, default_value = "nsenter")]
+    nsenter: String,
+    #[arg(long, default_value = "/usr/sbin/nft")]
+    nft: String,
+    /// Where root's helper says what it did with the projects' local addresses.
+    #[arg(long, default_value = "/run/llm-box-web-addresses")]
+    addresses_status: PathBuf,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -91,12 +100,16 @@ pub struct App {
     /// One sign-in at a time, each failure held for `login_delay`: about one guess a second.
     pub login_gate: tokio::sync::Mutex<()>,
     pub login_delay: std::time::Duration,
+    /// One change of a project's settings at a time: the file of all projects' local
+    /// addresses is written from what is saved.
+    pub settings_gate: tokio::sync::Mutex<()>,
     pub router: String,
     pub pi: Vec<String>,
     pub default_model: Option<String>,
     pub agents: Agents,
     pub model: Arc<boxmodel::BoxModel>,
-    pub permissions: Permissions,
+    pub permissions: Arc<Permissions>,
+    pub addresses_status: PathBuf,
 }
 
 #[tokio::main]
@@ -156,6 +169,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         root: args.projects.clone(),
         state: args.state.clone(),
     };
+    let permissions = Arc::new(Permissions::new(args.permissions.clone()));
     let runtime = if args.runtime == "local" {
         Runtime::Local {
             router: args.router.clone(),
@@ -175,9 +189,16 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
             machine,
             cgroup_root: "/sys/fs/cgroup".into(),
             notes: Default::default(),
+            nsenter: args.nsenter.clone(),
+            nft: args.nft.clone(),
+            permissions: permissions.clone(),
         })
     };
     runtime.remove_containers_with_other_limits(&store).await;
+    runtime.secure_running_containers(&store).await;
+    if let Err(e) = addresses::write_union(&store) {
+        eprintln!("llm-box-web: the projects' local addresses were not written: {e}");
+    }
     Ok(App {
         store,
         runtime,
@@ -186,12 +207,14 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         account_file: args.state.join("account"),
         login_gate: tokio::sync::Mutex::new(()),
         login_delay: std::time::Duration::from_secs(1),
+        settings_gate: tokio::sync::Mutex::new(()),
         router: args.router.clone(),
         pi: args.pi.split_whitespace().map(String::from).collect(),
         default_model: args.default_model.clone(),
         agents: Agents::default(),
         model,
-        permissions: Permissions::new(args.permissions.clone()),
+        permissions,
+        addresses_status: args.addresses_status.clone(),
     })
 }
 
@@ -433,13 +456,19 @@ async fn static_file(Path(file): Path<String>) -> Response {
 /// those of them the project holds itself, the others follow the machine; `limits_in_force`:
 /// those of `limits` its container really runs with (null without containers), less where a
 /// cgroup controller is missing, none when `limits_refused`: Podman refused to create the
-/// container with them and it runs without.
+/// container with them and it runs without. `addresses`: the local addresses it may reach;
+/// `addresses_refused`: why the box's firewall lets none of them through now, when it does not.
 async fn project_json(app: &App, name: &str) -> serde_json::Value {
     let settings = app.store.settings(name);
     let (running, refused) = app.runtime.state(name).await;
     let in_force = match app.runtime.enforceable(&settings).await {
         Some(_) if refused => Some(limits::Limits::default()),
         l => l,
+    };
+    let addresses_refused = if settings.addresses.is_empty() {
+        None
+    } else {
+        addresses::refusal(&app.addresses_status)
     };
     json!({
         "name": name,
@@ -448,6 +477,8 @@ async fn project_json(app: &App, name: &str) -> serde_json::Value {
         "own_limits": settings.limits,
         "limits_in_force": in_force,
         "limits_refused": refused,
+        "addresses": settings.addresses,
+        "addresses_refused": addresses_refused,
         "running": running,
     })
 }
@@ -501,6 +532,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
     let settings = Settings {
         internet: p.internet,
         limits: p.limits.map(Into::into).unwrap_or_default(),
+        addresses: Vec::new(),
     };
     // A project made with Internet is the Internet switch too, and one with limits of its
     // own is a change of limits.
@@ -525,10 +557,12 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
 
 /// What is absent stays as it is. `limits` replaces the project's own limits as a whole:
 /// a value left out of it follows the machine again, `{}` gives all three back to the machine.
+/// `addresses` replaces the local addresses the project may reach, each `"ADDRESS:PORT"`.
 #[derive(Deserialize)]
 struct ProjectUpdate {
     internet: Option<bool>,
     limits: Option<limits::LimitsRequest>,
+    addresses: Option<Vec<String>>,
 }
 
 async fn update_project(
@@ -539,14 +573,25 @@ async fn update_project(
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
+    let _writing = app.settings_gate.lock().await;
     let before = app.store.settings(&name);
+    let addresses = match &u.addresses {
+        // What it has already is not checked again: it changes nothing.
+        Some(list) if *list != before.addresses => match addresses::checked(list) {
+            Ok(list) => list,
+            Err(e) => return text(StatusCode::BAD_REQUEST, format!("local addresses: {e}")),
+        },
+        _ => before.addresses.clone(),
+    };
     let after = Settings {
         internet: u.internet.unwrap_or(before.internet),
         limits: u.limits.map_or(before.limits, Into::into),
+        addresses,
     };
     let changes = [
         (after.internet != before.internet, Permission::Internet),
         (after.limits != before.limits, Permission::Limits),
+        (after.addresses != before.addresses, Permission::Addresses),
     ];
     for (changed, permission) in changes {
         if let (true, Some(no)) = (changed, refused(&app, permission)) {
@@ -557,25 +602,58 @@ async fn update_project(
         return text(StatusCode::BAD_REQUEST, format!("limits: {e}"));
     }
     if before != after {
-        if let Err(e) = app.store.save_settings(&name, after) {
+        if after.addresses != before.addresses {
+            // All projects together must fit what the box's firewall takes.
+            match addresses::union_with(&app.store, Some((&name, &after.addresses))) {
+                Ok(all) if all.len() <= addresses::MAX_TOTAL => {}
+                Ok(_) => {
+                    return text(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "local addresses: all projects together take at most {}",
+                            addresses::MAX_TOTAL
+                        ),
+                    );
+                }
+                Err(e) => return io_error(e),
+            }
+        }
+        if let Err(e) = app.store.save_settings(&name, after.clone()) {
             return io_error(e);
         }
-        // The network and the limits are fixed when a container is created: make a new one.
-        // What the agent installed in it outside the project folder is lost.
-        let was_running = app.runtime.is_running(&name).await;
-        let why = match (before.internet, after.internet) {
-            (false, true) => "internet turned on, restarting",
-            (true, false) => "internet turned off, restarting",
-            _ => "limits changed, restarting",
-        };
-        app.agents.restart(&name, why);
-        if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
-            return io_error(e);
-        }
-        if was_running {
-            if let Err(e) = app.runtime.ensure_running(&app.store, &name).await {
+        if after.addresses != before.addresses {
+            // For root's helper, which lets them through the box's firewall.
+            if let Err(e) = addresses::write_union(&app.store) {
                 return io_error(e);
             }
+        }
+        // The network and the limits are fixed when a container is created: make a new one.
+        // What the agent installed in it outside the project folder is lost. The local
+        // addresses alone are rules loaded in the running container: nothing restarts.
+        let remake = after.internet != before.internet
+            || after.limits != before.limits
+            || after.has_network() != before.has_network();
+        if remake {
+            let was_running = app.runtime.is_running(&name).await;
+            let why = match (before.internet, after.internet) {
+                (false, true) => "internet turned on, restarting",
+                (true, false) => "internet turned off, restarting",
+                _ if after.limits != before.limits => "limits changed, restarting",
+                _ => "local addresses changed, restarting",
+            };
+            app.agents.restart(&name, why);
+            if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
+                return io_error(e);
+            }
+            if was_running {
+                if let Err(e) = app.runtime.ensure_running(&app.store, &name).await {
+                    return io_error(e);
+                }
+            }
+        } else if let Err(e) = app.runtime.reload_rules(&app.store, &name).await {
+            // Its container was stopped: the agent in it is gone with it.
+            app.agents.restart(&name, "network rules not loaded");
+            return io_error(e);
         }
     }
     Json(project_json(&app, &name).await).into_response()
@@ -671,6 +749,10 @@ async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -
         if let Err(e) = app.runtime.remove_tree(&path).await {
             return io_error(e);
         }
+    }
+    // Its local addresses leave the box's firewall with it.
+    if let Err(e) = addresses::write_union(&app.store) {
+        eprintln!("[{name}] deleted, but the projects' local addresses were not written: {e}");
     }
     StatusCode::NO_CONTENT.into_response()
 }

@@ -444,6 +444,12 @@ body.resizing iframe, body.resizing .term { pointer-events: none; }
 .unit > span { padding-right: 10px; white-space: nowrap; }
 .set .hint.note { margin-top: 10px; color: var(--text); background: var(--accent-soft); border-radius: var(--r-s); padding: 6px 10px; }
 .set .hint.note.bad { background: var(--danger-soft); color: var(--danger); }
+.addr-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
+.addr-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; padding: 2px 4px 2px 10px; border: 1px solid var(--border); border-radius: var(--r-s); font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+.addr-list li.none { border-style: dashed; color: var(--muted); font-family: inherit; }
+.addr-list .ghost { min-width: 28px; min-height: 28px; padding: 4px; }
+#opt-addr-new { font-family: var(--mono); font-size: 13px; }
+.set p.error { margin: 6px 0 0; }
 .set.danger h3 { color: var(--danger); }
 .set #opt-delete-confirm { margin-top: 10px; }
 .dialog.new .only-existing { display: none; }

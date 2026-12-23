@@ -12,7 +12,9 @@ use std::{
 use tokio::process::Command;
 
 use crate::{
+    addresses,
     limits::{Limits, Machine, Resolved},
+    permissions::{Permission, Permissions},
     projects::{Settings, Store},
 };
 
@@ -44,6 +46,12 @@ pub struct Podman {
     /// /sys/fs/cgroup: where the controllers handed to this user's systemd are read.
     pub cgroup_root: PathBuf,
     pub notes: Arc<Notes>,
+    /// `nsenter` and `nft`: with them the server loads a project's network rules in the network
+    /// namespace of its container, from outside (see `Podman::secure`).
+    pub nsenter: String,
+    pub nft: String,
+    /// Whether projects may reach their local addresses now (`Permission::Addresses`).
+    pub permissions: Arc<Permissions>,
 }
 
 /// What the server has to say once, shared by every copy of the runtime.
@@ -90,13 +98,19 @@ impl Podman {
         &self,
         store: &Store,
         project: &str,
-        settings: Settings,
+        settings: &Settings,
         limits: &Limits,
         enforce: bool,
     ) -> io::Result<Vec<String>> {
         let work = store.project_dir(project)?;
         let agent = store.agent_dir(project);
-        let network = if settings.internet { "pasta" } else { "none" };
+        // A network (pasta) for the Internet or for the project's local addresses; what it
+        // reaches through it is decided by the rules `secure` loads after the start.
+        let network = if settings.has_network() {
+            "pasta"
+        } else {
+            "none"
+        };
         let mut a: Vec<String> = vec!["run".into(), "-d".into()];
         a.extend(["--name".into(), container_name(project)]);
         a.extend(["--hostname".into(), project.to_string()]);
@@ -266,7 +280,7 @@ impl Podman {
         };
         std::fs::create_dir_all(store.agent_dir(project))?;
         let first = self
-            .checked(&self.run_args(store, project, settings, &limits, true)?)
+            .checked(&self.run_args(store, project, &settings, &limits, true)?)
             .await;
         let Err(e) = first else { return Ok(()) };
         if limits.is_empty() {
@@ -279,8 +293,103 @@ impl Podman {
         let _ = self
             .podman(&["rm", "-f", "-t", "3", &container_name(project)])
             .await;
-        self.checked(&self.run_args(store, project, settings, &limits, false)?)
+        self.checked(&self.run_args(store, project, &settings, &limits, false)?)
             .await
+    }
+
+    /// The process id of a running container and its network mode (`none` or `pasta`).
+    async fn pid_and_network(&self, name: &str) -> io::Result<(u32, String)> {
+        let out = self
+            .podman(&[
+                "container",
+                "inspect",
+                "-f",
+                "{{.State.Pid}} {{.HostConfig.NetworkMode}}",
+                name,
+            ])
+            .await?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut words = text.split_whitespace();
+        let pid = words.next().and_then(|p| p.parse::<u32>().ok());
+        match (out.status.success(), pid, words.next()) {
+            (true, Some(pid), Some(mode)) if pid > 0 => Ok((pid, mode.to_string())),
+            _ => Err(io::Error::other(format!(
+                "podman does not say where the container runs: {} {}",
+                text.trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    }
+
+    /// Loads the rules of `addresses::rules` in the network namespace of the project's running
+    /// container: `nsenter -U -n -t PID nft -f -`, as the owner of the container's user
+    /// namespace, without root. Nothing to load in a container without network.
+    async fn load_rules(&self, project: &str, settings: &Settings) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let name = container_name(project);
+        let (pid, mode) = self.pid_and_network(&name).await?;
+        if mode == "none" {
+            return Ok(());
+        }
+        let entries: &[String] = if self.permissions.allows(Permission::Addresses) {
+            &settings.addresses
+        } else {
+            &[]
+        };
+        let rules = addresses::rules(entries, settings.internet).map_err(io::Error::other)?;
+        let mut child = Command::new(&self.nsenter)
+            .args(["-U", "-n", "-t", &pid.to_string(), &self.nft, "-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.nsenter)))?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let fed = async {
+            stdin.write_all(rules.as_bytes()).await?;
+            drop(stdin);
+            child.wait_with_output().await
+        };
+        let out = tokio::time::timeout(std::time::Duration::from_secs(20), fed)
+            .await
+            .map_err(|_| io::Error::other("nft did not answer in 20 seconds"))??;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "{} ({}): {}",
+                self.nft,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        // The rules went where the process `pid` was: it must still be this container.
+        match self.pid_and_network(&name).await {
+            Ok((now, _)) if now == pid => Ok(()),
+            _ => Err(io::Error::other("the container went away meanwhile")),
+        }
+    }
+
+    /// Puts the project's running container behind its network rules, at each start and when
+    /// its addresses change (the rules are gone when a container stops; loading replaces them
+    /// in one step). A container whose rules cannot be loaded is stopped: it must not run
+    /// with a network and without them.
+    pub async fn secure(&self, store: &Store, project: &str) -> io::Result<()> {
+        let Err(e) = self.load_rules(project, &store.settings(project)).await else {
+            return Ok(());
+        };
+        let name = container_name(project);
+        let stopped = match self.podman(&["stop", "-t", "3", &name]).await {
+            Ok(o) if o.status.success() => "its container was stopped".to_string(),
+            Ok(o) => format!(
+                "and its container could not be stopped ({})",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => format!("and its container could not be stopped ({e})"),
+        };
+        eprintln!("[{project}] network rules not loaded: {e}; {stopped}");
+        Err(io::Error::other(format!(
+            "The network rules of this project could not be loaded, so {stopped}: {e}"
+        )))
     }
 
     async fn checked(&self, args: &[String]) -> io::Result<()> {
@@ -324,24 +433,60 @@ impl Runtime {
 
     /// Starts the project's container if needed, creating it the first time, and again when
     /// it was created with other limits than the project has now. A running container is left
-    /// as it is: someone may be working in it.
+    /// as it is: someone may be working in it. Then its network rules are loaded, in a
+    /// running one too (one started before the server, or by hand, has none): nothing is run
+    /// in a container before this returns.
     pub async fn ensure_running(&self, store: &Store, project: &str) -> io::Result<()> {
         let Runtime::Podman(p) = self else {
             return Ok(());
         };
-        if self.is_running(project).await {
-            return Ok(());
+        if !self.is_running(project).await {
+            let name = container_name(project);
+            let exists = p
+                .podman(&["container", "exists", &name])
+                .await?
+                .status
+                .success();
+            if exists && !p.remove_if_limits_changed(store, project).await {
+                p.checked(&["start".into(), name]).await?
+            } else {
+                p.create(store, project).await?
+            }
         }
-        let name = container_name(project);
-        let exists = p
-            .podman(&["container", "exists", &name])
-            .await?
-            .status
-            .success();
-        if exists && !p.remove_if_limits_changed(store, project).await {
-            p.checked(&["start".into(), name]).await
-        } else {
-            p.create(store, project).await
+        p.secure(store, project).await
+    }
+
+    /// Loads the project's network rules again when its container runs: its addresses changed.
+    pub async fn reload_rules(&self, store: &Store, project: &str) -> io::Result<()> {
+        match self {
+            Runtime::Podman(p) if self.is_running(project).await => p.secure(store, project).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// When the server starts: every running container gets the rules of this version (one
+    /// from before there were rules has none), and is stopped when they do not load.
+    pub async fn secure_running_containers(&self, store: &Store) {
+        let Runtime::Podman(p) = self else {
+            return;
+        };
+        let out = p
+            .podman(&[
+                "ps",
+                "--filter",
+                "label=llm-box=agent",
+                "--format",
+                "{{.Names}}",
+            ])
+            .await;
+        let Ok(out) = out else { return };
+        for name in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some(project) = name.trim().strip_prefix(CONTAINER_PREFIX) else {
+                continue;
+            };
+            if store.project_dir(project).is_ok() {
+                let _ = p.secure(store, project).await;
+            }
         }
     }
 
@@ -578,8 +723,26 @@ mod tests {
             // No user manager there: the stand-in Podman is asked.
             cgroup_root: t.path().join("cgroup"),
             notes: Default::default(),
+            nsenter: "nsenter".into(),
+            nft: "nft".into(),
+            permissions: Arc::new(Permissions::new(t.path().join("permissions"))),
         };
         (t, store, podman)
+    }
+
+    /// Writes a script to run. Another process writes it: were the file open for writing in
+    /// this one, a test that starts a program at that moment would hand the open file to it,
+    /// and running the script would fail meanwhile ("Text file busy").
+    fn write_script(path: &std::path::Path, text: String) {
+        use std::io::Write;
+        let mut sh = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
     }
 
     /// What the machine of `setup` gives a project by default, every controller delegated.
@@ -599,7 +762,7 @@ mod tests {
     fn fake_podman(t: &tempfile::TempDir, podman: &mut Podman) -> PathBuf {
         let d = t.path().display();
         let fake = t.path().join("podman.sh");
-        std::fs::write(
+        write_script(
             &fake,
             format!(
                 r#"#!/bin/sh
@@ -607,20 +770,18 @@ echo "$*" >> {d}/log
 case "$1 $2" in
   info*) cat {d}/controllers 2>/dev/null || exit 1 ;;
   "container exists") [ -e {d}/label ] ;;
-  "container inspect") case "$4" in *Running*) r=false; [ ! -e {d}/running ] || r=true; f=; [ ! -e {d}/refused ] || f=yes; echo "$r $f" ;; *) cat {d}/label ;; esac ;;
+  "container inspect") case "$4" in *State.Pid*) n=none; case "$(cat {d}/runargs 2>/dev/null)" in *"--network pasta"*) n=pasta ;; esac; echo "4242 $n" ;; *Running*) r=false; [ ! -e {d}/running ] || r=true; f=; [ ! -e {d}/refused ] || f=yes; echo "$r $f" ;; *) cat {d}/label ;; esac ;;
   ps*) echo llmbox-demo; echo llmbox-gone; echo other ;;
-  rm*) rm -f {d}/label {d}/running {d}/refused ;;
+  rm*) rm -f {d}/label {d}/running {d}/refused {d}/runargs ;;
+  stop*) rm -f {d}/running ;;
   run*) case "$*" in *--memory*) [ ! -e {d}/refuse ] || {{ echo 'crun: no memory controller' >&2; exit 126; }} ;; esac
         case "$*" in *limits-refused=yes*) touch {d}/refused ;; esac
-        echo made > {d}/label; touch {d}/running ;;
+        echo "$*" > {d}/runargs; echo made > {d}/label; touch {d}/running ;;
   start*) touch {d}/running ;;
 esac
 "#
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         podman.program = fake.display().to_string();
         t.path().join("log")
     }
@@ -657,7 +818,7 @@ esac
     fn container_gets_its_limits_and_a_label_that_tells_them() {
         let (_t, store, podman) = setup();
         let args = podman
-            .run_args(&store, "demo", Settings::default(), &limits(), true)
+            .run_args(&store, "demo", &Settings::default(), &limits(), true)
             .unwrap();
         assert_eq!(after(&args, "--memory"), vec!["4096m"]);
         assert_eq!(after(&args, "--memory-swap"), vec!["4096m"]);
@@ -680,7 +841,7 @@ esac
             ..limits()
         };
         let args = podman
-            .run_args(&store, "demo", Settings::default(), &no_cpu, true)
+            .run_args(&store, "demo", &Settings::default(), &no_cpu, true)
             .unwrap();
         assert!(after(&args, "--cpus").is_empty());
         assert_eq!(after(&args, "--memory"), vec!["4096m"]);
@@ -691,7 +852,7 @@ esac
 
         // The second try after Podman refused the limits: none, the label stays.
         let args = podman
-            .run_args(&store, "demo", Settings::default(), &limits(), false)
+            .run_args(&store, "demo", &Settings::default(), &limits(), false)
             .unwrap();
         assert!(!args.iter().any(|a| {
             ["--memory", "--memory-swap", "--cpus", "--pids-limit"].contains(&a.as_str())
@@ -770,8 +931,8 @@ esac
             .save_settings(
                 "demo",
                 Settings {
-                    internet: false,
                     limits: own,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -939,7 +1100,7 @@ esac
     fn container_without_internet_has_no_network() {
         let (_t, store, podman) = setup();
         let args = podman
-            .run_args(&store, "demo", Settings::default(), &limits(), true)
+            .run_args(&store, "demo", &Settings::default(), &limits(), true)
             .unwrap();
         assert_eq!(after(&args, "--network"), vec!["none"]);
         assert_eq!(after(&args, "--name"), vec!["llmbox-demo"]);
@@ -964,7 +1125,7 @@ esac
             .run_args(
                 &store,
                 "demo",
-                Settings {
+                &Settings {
                     internet: true,
                     ..Default::default()
                 },
@@ -973,6 +1134,167 @@ esac
             )
             .unwrap();
         assert_eq!(after(&args, "--network"), vec!["pasta"]);
+        // Without Internet but with a local address to reach: a network too, which the rules
+        // loaded after the start close to everything else.
+        let args = podman
+            .run_args(
+                &store,
+                "demo",
+                &Settings {
+                    addresses: vec!["192.168.1.40:631".into()],
+                    ..Default::default()
+                },
+                &limits(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(after(&args, "--network"), vec!["pasta"]);
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("NET_ADMIN") || a == "--privileged" || a == "--cap-add"),
+            "root in the container must not be able to change its rules"
+        );
+    }
+
+    /// A stand-in `nsenter`: writes its arguments and what it is fed in `rules`, and fails
+    /// when the file `nft-fails` exists.
+    fn fake_nsenter(t: &tempfile::TempDir, podman: &mut Podman) -> PathBuf {
+        let d = t.path().display();
+        let fake = t.path().join("nsenter.sh");
+        write_script(
+            &fake,
+            format!(
+                "#!/bin/sh\n{{ echo \"nsenter $*\"; cat; }} >> {d}/rules\n[ ! -e {d}/nft-fails ] || {{ echo 'Operation not permitted' >&2; exit 1; }}\n"
+            ),
+        );
+        podman.nsenter = fake.display().to_string();
+        t.path().join("rules")
+    }
+
+    fn with_addresses(store: &Store, internet: bool, list: &[&str]) {
+        let settings = Settings {
+            internet,
+            addresses: list.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        store.save_settings("demo", settings).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_container_without_network_gets_no_rules() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        let rules = fake_nsenter(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert!(!rules.exists());
+        assert_eq!(changes(&log).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_rules_are_loaded_at_each_start_and_in_a_running_container() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        let rules = fake_nsenter(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        with_addresses(&store, true, &["192.168.1.40:631"]);
+        let rt = Runtime::Podman(podman);
+        // Created: the rules follow the run, in the container's network namespace.
+        rt.ensure_running(&store, "demo").await.unwrap();
+        let text = std::fs::read_to_string(&rules).unwrap();
+        assert!(
+            text.starts_with("nsenter -U -n -t 4242 nft -f -\ntable inet llm_box_project\n"),
+            "{text}"
+        );
+        assert!(text.contains("elements = { 192.168.1.40 . 631 }"), "{text}");
+        assert!(text.contains("169.254.0.0/16"), "{text}");
+        let loads = || {
+            std::fs::read_to_string(&rules)
+                .unwrap()
+                .matches("nsenter ")
+                .count()
+        };
+        // Running already (started before the server, or by hand): loaded again all the same.
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(loads(), 2);
+        // Stopped and started: its rules went with the stop.
+        std::fs::write(t.path().join("label"), format!("{LABEL}\n")).unwrap();
+        std::fs::remove_file(t.path().join("running")).unwrap();
+        rt.ensure_running(&store, "demo").await.unwrap();
+        assert_eq!(changes(&log)[1..], ["start"]);
+        assert_eq!(loads(), 3);
+        // The server starts while it runs.
+        rt.secure_running_containers(&store).await;
+        assert_eq!(loads(), 4);
+        // Its addresses change: loaded again without a restart.
+        with_addresses(&store, true, &["10.1.2.3:22"]);
+        rt.reload_rules(&store, "demo").await.unwrap();
+        assert_eq!(loads(), 5);
+        let text = std::fs::read_to_string(&rules).unwrap();
+        assert!(text.ends_with("}\n") && text.contains("elements = { 10.1.2.3 . 22 }"));
+        assert_eq!(changes(&log).len(), 2, "nothing restarted");
+        // The box no longer lets projects reach local addresses: the rules hold none.
+        std::fs::write(t.path().join("permissions"), "addresses = off\n").unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        rt.reload_rules(&store, "demo").await.unwrap();
+        let text = std::fs::read_to_string(&rules).unwrap();
+        assert!(!text.contains("elements"), "{text}");
+        // Not running: nothing to reload.
+        std::fs::remove_file(t.path().join("running")).unwrap();
+        rt.reload_rules(&store, "demo").await.unwrap();
+        assert_eq!(loads(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_internet_the_rules_refuse_all_but_the_addresses() {
+        let (t, store, mut podman) = setup();
+        fake_podman(&t, &mut podman);
+        let rules = fake_nsenter(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        with_addresses(&store, false, &["192.168.1.40:631"]);
+        let rt = Runtime::Podman(podman);
+        rt.ensure_running(&store, "demo").await.unwrap();
+        let text = std::fs::read_to_string(&rules).unwrap();
+        assert!(
+            text.contains("@allowed accept\n    reject with icmpx admin-prohibited\n  }"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_whose_rules_do_not_load_is_stopped() {
+        let (t, store, mut podman) = setup();
+        let log = fake_podman(&t, &mut podman);
+        fake_nsenter(&t, &mut podman);
+        std::fs::write(t.path().join("controllers"), ALL).unwrap();
+        std::fs::write(t.path().join("nft-fails"), "").unwrap();
+        with_addresses(&store, true, &[]);
+        let rt = Runtime::Podman(podman.clone());
+        let e = rt.ensure_running(&store, "demo").await.unwrap_err();
+        assert!(
+            e.to_string().contains("its container was stopped")
+                && e.to_string().contains("Operation not permitted"),
+            "{e}"
+        );
+        assert_eq!(changes(&log).len(), 1);
+        assert!(!rt.is_running("demo").await);
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("stop -t 3 llmbox-demo")
+        );
+        // The same when the program is not there at all.
+        std::fs::remove_file(t.path().join("nft-fails")).unwrap();
+        podman.nsenter = t.path().join("none").display().to_string();
+        let rt = Runtime::Podman(podman);
+        assert!(rt.ensure_running(&store, "demo").await.is_err());
+        assert!(!rt.is_running("demo").await);
+        // And when what is saved is not an address the rules can hold.
+        with_addresses(&store, true, &["10.0.0.1:22 }; flush ruleset"]);
+        assert!(rt.ensure_running(&store, "demo").await.is_err());
+        assert!(!rt.is_running("demo").await);
     }
 
     #[test]
@@ -980,7 +1302,7 @@ esac
         let (_t, store, podman) = setup();
         assert!(
             podman
-                .run_args(&store, "other", Settings::default(), &limits(), true)
+                .run_args(&store, "other", &Settings::default(), &limits(), true)
                 .is_err()
         );
     }
@@ -1027,13 +1349,10 @@ esac
         let (t, store, mut podman) = setup();
         let log = t.path().join("log");
         let fake = t.path().join("podman.sh");
-        std::fs::write(
+        write_script(
             &fake,
             format!("#!/bin/sh\necho \"$*\" >> {}\n", log.display()),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         podman.program = fake.display().to_string();
         let dir = store.project_dir("demo").unwrap();
         Runtime::Podman(podman.clone())

@@ -362,6 +362,7 @@ const options = {
   info: null,      // /api/limits: the range and the defaults on this machine
   limBase: null,   // the limits the fields were filled with, and how they were written
   limShown: null,
+  addresses: [],   // the local addresses in the dialog, saved with Save
 
   open(name) {
     const p = name ? projectOf(name) : null;
@@ -376,6 +377,9 @@ const options = {
     this.askDelete(false);
     this.error('');
     this.fillLimits();
+    this.addresses = p && p.addresses ? [...p.addresses] : [];
+    $('opt-addr-new').value = '';
+    this.addressError('');
     this.fill();
     $('options').hidden = false;
     if (!this.info) this.loadLimits();
@@ -416,6 +420,88 @@ const options = {
     if (p && this.internet !== !!p.internet) hint += ' Saving this restarts the agent in a new container: what it installed outside the project\'s folder is lost.';
     $('opt-net-hint').textContent = hint;
     this.limitsNote();
+    this.fillAddresses();
+  },
+
+  // ----- Local addresses: what the project may reach on the person's own network -----
+  maxAddresses: 16,
+  addressError(text) {
+    $('opt-addr-error').textContent = text;
+    $('opt-addr-error').hidden = !text;
+  },
+  // The entry as the server keeps it, or { error } in plain words. The server checks again.
+  readAddress(text) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\s*:\s*(\d{1,5})$/.exec(text.trim());
+    if (!m) {
+      if (/^[\d.]+$/.test(text.trim())) return { error: 'Add the port after the address, like 192.168.1.40:631 (631 is a printer, 22 is ssh).' };
+      return { error: 'Write one address of your network and one port, like 192.168.1.40:631: no name, no range, no whole network.' };
+    }
+    const [a, b, c, d, port] = m.slice(1).map(Number);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return { error: 'This is not an address: each of its four numbers goes from 0 to 255.' };
+    if (port < 1 || port > 65535) return { error: 'The port is a number from 1 to 65535.' };
+    if (!(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) {
+      return { error: 'Only addresses of a local network are taken: 10.x.x.x, 172.16.x.x to 172.31.x.x, or 192.168.x.x.' };
+    }
+    return { entry: `${a}.${b}.${c}.${d}:${port}` };
+  },
+  // Takes what is typed into the list. False when it is not an entry (said under the field).
+  addAddress() {
+    const field = $('opt-addr-new');
+    if (!field.value.trim()) { this.addressError(''); return true; }
+    const read = this.readAddress(field.value);
+    let error = read.error;
+    if (!error && this.addresses.includes(read.entry)) error = read.entry + ' is in the list already.';
+    if (!error && this.addresses.length >= this.maxAddresses) error = `A project takes at most ${this.maxAddresses} local addresses.`;
+    if (error) { this.addressError(error); field.focus(); return false; }
+    this.addresses.push(read.entry);
+    field.value = '';
+    this.addressError('');
+    this.fillAddresses();
+    return true;
+  },
+  addressesChanged(p) {
+    const had = (p && p.addresses) || [];
+    return had.length !== this.addresses.length || had.some((a, i) => a !== this.addresses[i]);
+  },
+  fillAddresses() {
+    const p = this.project && projectOf(this.project), i = this.info;
+    const none = !!(i && !i.applies);
+    $('opt-addr-fields').hidden = none;
+    $('opt-addr-hint').textContent = none
+      ? 'This server runs the projects without containers (for development): nothing keeps them off your network.'
+      : 'This project may reach these addresses on your network, each with one port: a printer, a machine reached with ssh. Everything else on your network stays closed to it.';
+    const list = $('opt-addr-list');
+    list.replaceChildren();
+    if (!this.addresses.length) list.append(el('li', 'none', 'None: this project reaches nothing on your network.'));
+    for (const entry of this.addresses) {
+      const li = el('li', null, entry), x = el('button', 'ghost');
+      x.type = 'button';
+      x.setAttribute('aria-label', 'Remove ' + entry);
+      x.title = 'Remove';
+      x.append(icon('x', true));
+      x.addEventListener('click', () => {
+        this.addresses = this.addresses.filter((a) => a !== entry);
+        this.fillAddresses();
+        $('opt-addr-new').focus();
+      });
+      li.append(x);
+      list.append(li);
+    }
+    const note = $('opt-addr-note');
+    let text = '', bad = false;
+    if (p && this.addressesChanged(p)) {
+      // Without Internet, a project has a network only while it has addresses to reach.
+      const remade = !this.internet && !p.internet && !(p.addresses || []).length !== !this.addresses.length;
+      text = remade
+        ? 'Saving this makes the project\'s system anew, ' + (this.addresses.length ? 'with a network that reaches only these addresses' : 'without any network') + ': tools installed in it are lost. Its files and conversations stay.'
+        : 'Saving applies this at once: nothing is restarted.';
+    } else if (p && p.addresses_refused) {
+      text = 'The firewall of the box lets none of these through now: ' + p.addresses_refused + '.';
+      bad = true;
+    }
+    note.textContent = text;
+    note.hidden = !text;
+    note.classList.toggle('bad', bad);
   },
 
   // ----- Limits: memory in GB on the page, in MB for the server -----
@@ -424,7 +510,7 @@ const options = {
   limitText(key, value) { return String(key === 'memory_mb' ? Math.floor(value / 1024 * 100) / 100 : value); },
   async loadLimits() {
     try { this.info = await api('/api/limits'); } catch (e) { console.error(e); return; }
-    if (!$('options').hidden && !this.limBase) { this.fillLimits(); this.limitsNote(); }
+    if (!$('options').hidden && !this.limBase) { this.fillLimits(); this.limitsNote(); this.fillAddresses(); }
   },
   fillLimits() {
     const i = this.info, p = this.project && projectOf(this.project);
@@ -566,12 +652,15 @@ const options = {
       return;
     }
     if (lim.error) { this.error(lim.error); lim.field.focus(); return; }
+    // An address typed but not added yet is kept too, when the page may change them.
+    if (can('addresses') && !this.addAddress()) return;
     // A new name typed but not renamed yet is kept too.
     if (!await this.rename(button)) return;
     const p = projectOf(this.project);
     const change = {};
     if (p && this.internet !== !!p.internet) change.internet = this.internet;
     if (p && lim.changed) change.limits = lim.own;
+    if (p && can('addresses') && this.addressesChanged(p)) change.addresses = this.addresses;
     if (Object.keys(change).length) {
       const here = p.name === state.current;
       if (here) chat.hold = true;
@@ -593,6 +682,12 @@ $('opt-run').addEventListener('click', () => options.startStop());
 $('opt-net').addEventListener('click', () => { options.internet = !options.internet; options.fill(); });
 for (const [, id] of options.limitFields) $(id).addEventListener('input', () => options.limitsNote());
 $('opt-lim-defaults').addEventListener('click', () => options.defaultLimits());
+$('opt-addr-add').addEventListener('click', () => { if (options.addAddress()) $('opt-addr-new').focus(); });
+$('opt-addr-new').addEventListener('keydown', (ev) => {
+  // Enter adds the address; it does not save the dialog.
+  if (ev.key === 'Enter') { ev.preventDefault(); options.addAddress(); }
+});
+$('opt-addr-new').addEventListener('input', () => options.addressError(''));
 $('opt-delete').addEventListener('click', () => options.askDelete($('opt-delete-confirm').hidden));
 $('opt-delete-name').addEventListener('input', () => {
   $('opt-delete-go').disabled = $('opt-delete-name').value.trim() !== options.project;

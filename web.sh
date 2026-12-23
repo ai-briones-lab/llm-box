@@ -21,7 +21,10 @@
 # 80 sent to it when nothing else uses port 80; one account (a name and a password) shared by
 # everyone. The connection is not encrypted: fine on your own network, not on one you do not
 # trust. The same firewall table keeps the user llmbox, and so every container, off the local
-# network: a project with Internet reaches the outside only. Each container is limited in memory,
+# network: a project with Internet reaches the outside only, and the local addresses it was given
+# on the page (an ADDRESS:PORT each, when the permission 'addresses' is on): a helper of root,
+# /usr/local/sbin/llm-box-web-addresses, started by systemd when the server's list changes,
+# checks them and puts them in a set of the table. Each container is limited in memory,
 # cores and processes (sized by the server from the machine), so that a project cannot take what
 # the model service needs; a file /etc/llm-box/permissions, which only root can change, says what
 # the page's users may do (sudo llm-box permissions); where the system does not let a user's services set such limits, a
@@ -39,6 +42,14 @@ BIN=/usr/local/bin/llm-box-web
 UNIT=/etc/systemd/system/llm-box-web.service
 FW_UNIT=/etc/systemd/system/llm-box-web-firewall.service
 FW_FILE=/etc/llm-box/web-firewall.nft
+# The local addresses the projects may reach: root's helper (web-addresses.sh) fills the set
+# 'allowed_local' of the firewall table from the list the server writes; systemd starts it when
+# that list or the permissions change (the path unit) and after the table is loaded.
+ADDR_BIN=/usr/local/sbin/llm-box-web-addresses
+ADDR_UNIT=/etc/systemd/system/llm-box-web-addresses.service
+ADDR_PATH_UNIT=/etc/systemd/system/llm-box-web-addresses.path
+ADDR_LIST=$STATE/addresses
+ADDR_STATUS=/run/llm-box-web-addresses
 # What the page's users may do: the server reads it at each request, 'llm-box permissions' writes it.
 PERM_FILE=/etc/llm-box/permissions
 DELEGATE_FILE=/etc/systemd/system/user@.service.d/llm-box-delegate.conf
@@ -69,7 +80,9 @@ next_subid_range() {
 
 # nft_rules UID [lan|local] [port80|no-port80] -> the firewall table. Packets of that user (the
 # page and, through pasta, every container) may answer connections, reach the model service and
-# DNS, and go to the Internet; never to private, loopback or link-local addresses. With lan, the
+# DNS, and go to the Internet; never to private, loopback or link-local addresses, except to
+# the ADDRESS . PORT of the set allowed_local (empty when the table is loaded; root's helper
+# fills it), and even those never when the address is this box's own. With lan, the
 # page's port takes connections from private addresses only, and port80 sends port 80 to it.
 # The drops name the user: a packet the kernel makes itself (WireGuard's handshake to an endpoint
 # with a private address) has no owner, and 'meta skuid != UID' does not match it either.
@@ -91,12 +104,16 @@ EOF
 EOF
   fi
   cat <<EOF
+  set allowed_local {
+    type ipv4_addr . inet_service
+  }
   chain output {
     type filter hook output priority filter; policy accept;
     meta skuid != $1 accept
     ct state established,related accept
     ip daddr 127.0.0.1 tcp dport $LLAMA_PORT accept
     meta l4proto { tcp, udp } th dport 53 accept
+    meta skuid $1 fib daddr type != local ip daddr . tcp dport @allowed_local accept
     meta skuid $1 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
     meta skuid $1 ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } drop
   }
@@ -227,16 +244,11 @@ lan_address() {
   ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'
 }
 
-install_firewall() {
-  local mode=lan port80=no-port80
-  install -d -m 755 /etc/llm-box
-  if [ -n "$LOCAL_ONLY" ]; then mode=local
-  elif [ -z "$(port80_user)" ]; then port80=port80
-  fi
-  nft_rules "$(id -u $USER_NAME)" $mode $port80 > $FW_FILE
-  nft -c -f $FW_FILE || fail "the firewall rules do not load (see above)"
-  # PartOf: reloading nftables.conf (which often starts with 'flush ruleset') reloads this too.
-  cat > $FW_UNIT <<EOF
+# fw_unit -> the service that loads the table. PartOf: reloading nftables.conf (which often
+# starts with 'flush ruleset') reloads this too. A table just loaded has an empty set: the
+# helper fills it again ('-': the table stays when the helper fails, with the set empty).
+fw_unit() {
+  cat <<EOF
 [Unit]
 Description=llm-box-web: the page's port for private addresses only, the containers off the local network
 After=nftables.service
@@ -247,11 +259,75 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=-/usr/sbin/nft delete table inet llm_box_web
 ExecStart=/usr/sbin/nft -f $FW_FILE
+ExecStartPost=-$ADDR_BIN
 ExecStop=/usr/sbin/nft delete table inet llm_box_web
 
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+# addr_unit, addr_path_unit -> the helper as a service, and what starts it: a change of the
+# server's list or of the permissions (both are replaced by a new file each time).
+addr_unit() {
+  cat <<EOF
+[Unit]
+Description=llm-box-web: the local addresses the projects may reach, into the firewall
+After=llm-box-web-firewall.service
+
+[Service]
+Type=oneshot
+ExecStart=$ADDR_BIN
+EOF
+}
+addr_path_unit() {
+  cat <<EOF
+[Unit]
+Description=llm-box-web: watches the local addresses the projects may reach
+
+[Path]
+PathChanged=$ADDR_LIST
+PathChanged=$PERM_FILE
+Unit=llm-box-web-addresses.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# put_file MODE FILE: writes what it reads to FILE (root's, MODE) when FILE does not hold it
+# already. 0 when it wrote.
+put_file() {
+  local tmp; tmp=$(mktemp)
+  cat > "$tmp"
+  if cmp -s "$tmp" "$2"; then rm -f "$tmp"; return 1; fi
+  install -d -m 755 "$(dirname "$2")"
+  install -o root -g root -m "$1" "$tmp" "$2" || { rm -f "$tmp"; fail "$2 cannot be written"; }
+  rm -f "$tmp"
+}
+
+# install_addresses -> the helper and its units, as this version has them. 0 when one changed.
+install_addresses() {
+  local changed=1
+  ! put_file 755 $ADDR_BIN < "$HERE/web-addresses.sh" || changed=0
+  ! addr_unit | put_file 644 $ADDR_UNIT || changed=0
+  ! addr_path_unit | put_file 644 $ADDR_PATH_UNIT || changed=0
+  ! fw_unit | put_file 644 $FW_UNIT || changed=0
+  return $changed
+}
+
+# Fills the set of the loaded table now. The helper says itself what it refused.
+run_addresses() { $ADDR_BIN || true; }
+
+install_firewall() {
+  local mode=lan port80=no-port80
+  install -d -m 755 /etc/llm-box
+  if [ -n "$LOCAL_ONLY" ]; then mode=local
+  elif [ -z "$(port80_user)" ]; then port80=port80
+  fi
+  nft_rules "$(id -u $USER_NAME)" $mode $port80 > $FW_FILE
+  nft -c -f $FW_FILE || fail "the firewall rules do not load (see above)"
+  install_addresses || true
 }
 
 # What the people who use the page may do. A first install allows everything; a file that is
@@ -279,19 +355,33 @@ fw_mode() {
 # Rewrites the firewall file of an installed page with the rules of this version, same choices
 # (local network, port 80), and loads it in one step: the page and its containers keep running,
 # and are at no moment without the rules. install.sh runs it, so llm-box update brings a
-# corrected table without rebuilding the page.
+# corrected table without rebuilding the page. The helper for the projects' local addresses and
+# its units come with it; a table loaded anew has an empty set, which the helper fills again.
 cmd_firewall() {
   [ -e $FW_FILE ] && id $USER_NAME >/dev/null 2>&1 || { echo 'The page is not installed: no firewall table to refresh.'; return 0; }
-  local new; new=$(mktemp)
+  local new table='' helper='' active=''
+  new=$(mktemp)
   # shellcheck disable=SC2046  # two words: the mode and the port 80 choice
   nft_rules "$(id -u $USER_NAME)" $(fw_mode $FW_FILE) > "$new"
-  if cmp -s "$new" $FW_FILE; then rm -f "$new"; return 0; fi
-  nft -c -f "$new" || { rm -f "$new"; fail "the new firewall rules do not load (see above); $FW_FILE is unchanged"; }
-  install -m 644 "$new" $FW_FILE; rm -f "$new"
-  if systemctl is-active --quiet llm-box-web-firewall.service; then
+  if cmp -s "$new" $FW_FILE; then rm -f "$new"
+  else
+    nft -c -f "$new" || { rm -f "$new"; fail "the new firewall rules do not load (see above); $FW_FILE is unchanged"; }
+    install -m 644 "$new" $FW_FILE; rm -f "$new"
+    table=1
+  fi
+  ! systemctl is-active --quiet llm-box-web-firewall.service || active=1
+  if [ -n "$table" ] && [ -n "$active" ]; then
     { printf 'table inet llm_box_web\ndelete table inet llm_box_web\n'; cat $FW_FILE; } | nft -f - ||
       fail "the new firewall rules were written but not loaded: systemctl restart llm-box-web-firewall"
   fi
+  if install_addresses; then
+    helper=1
+    systemctl daemon-reload
+    systemctl enable --now llm-box-web-addresses.path ||
+      echo 'Warning: llm-box-web-addresses.path did not start: the local addresses of the projects are not let through.'
+  fi
+  [ -n "$table$helper" ] || return 0
+  [ -z "$active" ] || run_addresses
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web firewall' >/dev/null || true
   echo "The page's firewall table was brought up to date ($FW_FILE)."
 }
@@ -331,6 +421,10 @@ EOF
   # Restart, not start: the rules may have changed (local network, port 80).
   systemctl enable llm-box-web-firewall.service
   systemctl restart llm-box-web-firewall.service
+  # Restart: its unit may have changed. It watches for the server's list from now on.
+  systemctl enable llm-box-web-addresses.path
+  systemctl restart llm-box-web-addresses.path ||
+    echo 'Warning: llm-box-web-addresses.path did not start: the local addresses of the projects are not let through.'
   systemctl enable llm-box-web.service
   systemctl restart llm-box-web.service
 }
@@ -479,11 +573,13 @@ cmd_key() {
 }
 
 cmd_remove() {
-  systemctl disable --now llm-box-web.service llm-box-web-firewall.service 2>/dev/null || true
+  systemctl disable --now llm-box-web-addresses.path llm-box-web.service llm-box-web-firewall.service 2>/dev/null || true
+  systemctl stop llm-box-web-addresses.service 2>/dev/null || true
   if id $USER_NAME >/dev/null 2>&1; then
     as_user podman rm -a -f >/dev/null 2>&1 || true
   fi
   rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT $DELEGATE_FILE
+  rm -f $ADDR_BIN $ADDR_UNIT $ADDR_PATH_UNIT $ADDR_STATUS $ADDR_STATUS.lock
   rmdir "$(dirname $DELEGATE_FILE)" 2>/dev/null || true
   remove_app
   systemctl daemon-reload

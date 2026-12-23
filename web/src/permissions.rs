@@ -46,6 +46,7 @@ permissions! {
     Delete "delete" "delete projects",
     Model "model" "change the model",
     Terminal "terminal" "use the terminal",
+    Addresses "addresses" "change the local addresses a project may reach",
 }
 
 /// What the file says, as read at one moment.
@@ -118,6 +119,7 @@ pub fn parse(text: &str) -> Read {
     read
 }
 
+#[derive(Debug)]
 pub struct Permissions {
     file: PathBuf,
     /// The problems last written to the log: said once, not at each request.

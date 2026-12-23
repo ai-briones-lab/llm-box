@@ -174,7 +174,16 @@ Settings per model (context size, sampling, thinking) go in `/etc/llm-box/models
   or open in a page has an agent process of its own in the project's container (four at most, about
   130 MB each); one that nobody used for 30 minutes is stopped when the project has several, and
   starts again when you come back to its page. The page's address holds the conversation, so a
-  reload, or the address opened on a phone, comes back to it. Each project runs in its own Podman
+  reload, or the address opened on a phone, comes back to it. A `Chat | Code` switch above the list
+  chooses between these projects (Code) and plain conversations with the model (Chat): no project,
+  no files, no terminal. In Chat the model gets a short instruction and no tools at all, so it
+  answers from what it knows and cannot look online, open files or run commands; a model marked
+  "chat only" works there like any other. The chats are listed by day, and each can be renamed or
+  deleted from its row. They all run in one container of their own, which never has a network
+  (there is no Internet switch for it, whatever the permissions allow) and may take 2 GB of
+  memory and 2 cores, and they are kept with the server's own files
+  (`/var/lib/llm-box-web/projects/_chat`), not in a project: no backup holds them. As in a
+  project, two chats may answer at the same time and four may be open. Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch in the project's options);
   even with Internet, a firewall table keeps the containers off your local network (only
   them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched),

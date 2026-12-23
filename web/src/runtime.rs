@@ -15,7 +15,7 @@ use crate::{
     addresses,
     limits::{Limits, Machine, Resolved},
     permissions::{Permission, Permissions},
-    projects::{Settings, Store},
+    projects::{CHAT, Settings, Store},
 };
 
 /// The router's address seen from inside a container: the container's own relay to the
@@ -182,18 +182,21 @@ impl Podman {
         enforce: bool,
         from: &Source,
     ) -> io::Result<Vec<String>> {
-        let work = store.project_dir(project)?;
+        let work = store.space_dir(project)?;
         let agent = store.agent_dir(project);
         // A network (pasta) for the Internet or for the project's local addresses; what it
         // reaches through it is decided by the rules `secure` loads after the start.
-        let network = if settings.has_network() {
+        // The chat space never has one, whatever it is given here.
+        let network = if project != CHAT && settings.has_network() {
             "pasta"
         } else {
             "none"
         };
         let mut a: Vec<String> = vec!["run".into(), "-d".into()];
         a.extend(["--name".into(), container_name(project)]);
-        a.extend(["--hostname".into(), project.to_string()]);
+        // The chat space's name is no host name.
+        let host = if project == CHAT { "chat" } else { project };
+        a.extend(["--hostname".into(), host.to_string()]);
         a.extend(["--network".into(), network.into()]);
         a.extend(["--label".into(), "llm-box=agent".into()]);
         a.extend([
@@ -876,7 +879,7 @@ impl Runtime {
             let Some(project) = name.trim().strip_prefix(CONTAINER_PREFIX) else {
                 continue;
             };
-            if store.project_dir(project).is_ok() {
+            if store.space_dir(project).is_ok() {
                 let _ = p.secure(store, project).await;
             }
         }
@@ -917,7 +920,7 @@ impl Runtime {
             let Some(project) = name.trim().strip_prefix(CONTAINER_PREFIX) else {
                 continue;
             };
-            if store.project_dir(project).is_ok() {
+            if store.space_dir(project).is_ok() {
                 let _one = p.gate(project).await;
                 p.remove_if_outdated(store, project).await;
             }
@@ -1118,7 +1121,7 @@ impl Runtime {
     /// The project's folder as Pi sees it, which Pi records in each session file.
     pub fn work_dir(&self, store: &Store, project: &str) -> io::Result<String> {
         match self {
-            Runtime::Local { .. } => Ok(store.project_dir(project)?.display().to_string()),
+            Runtime::Local { .. } => Ok(store.space_dir(project)?.display().to_string()),
             Runtime::Podman(_) => Ok(WORK_DIR_IN_CONTAINER.into()),
         }
     }
@@ -1137,7 +1140,7 @@ impl Runtime {
                 program: argv[0].clone(),
                 args: argv[1..].to_vec(),
                 env: env.to_vec(),
-                cwd: Some(store.project_dir(project)?),
+                cwd: Some(store.space_dir(project)?),
             }),
             Runtime::Podman(p) => {
                 let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
@@ -2040,6 +2043,35 @@ esac
                 .any(|a| a == "UNIX-CONNECT:/run/llm-box/router.sock")
         );
         assert!(!args.iter().any(|a| a == "--privileged"));
+    }
+
+    #[test]
+    fn the_chat_space_s_container_never_has_a_network() {
+        let (_t, store, podman) = setup();
+        let open = Settings {
+            internet: true,
+            limits: Limits::default(),
+            addresses: vec!["192.168.1.40:631".into()],
+        };
+        for settings in [store.settings(CHAT), open] {
+            let args = podman
+                .run_args(&store, CHAT, &settings, &limits(), true, &base())
+                .unwrap();
+            assert_eq!(after(&args, "--network"), vec!["none"]);
+            assert_eq!(after(&args, "--name"), vec!["llmbox-_chat"]);
+            assert_eq!(after(&args, "--hostname"), vec!["chat"]);
+            let mounts = after(&args, "-v");
+            // Its own empty folder and its conversations, under the server's state: no project.
+            assert!(
+                mounts[0].ends_with("/s/projects/_chat/work:/work:Z"),
+                "{mounts:?}"
+            );
+            assert!(mounts[1].ends_with("/s/projects/_chat/pi-agent:/root/.pi/agent:Z"));
+            assert_eq!(mounts.len(), 3, "{mounts:?}");
+        }
+        // Small limits of its own, not the machine's share for a project.
+        let own = podman.machine.resolve(&store.settings(CHAT).limits);
+        assert_eq!((own.memory_mb, own.cpus, own.pids), (2048, 2, 256));
     }
 
     #[test]

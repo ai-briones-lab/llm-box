@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// llm-box web page: projects, chat with Pi (RPC records over a WebSocket), files, preview, terminal.
+// llm-box web page. Code: projects, each with an agent (Pi, RPC records over a WebSocket), files,
+// preview, terminal. Chat: plain conversations with the model, the same Pi without tools.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -33,9 +34,17 @@ const prefs = {
   },
 };
 
+// The chat space's name on the server, which no project can have. Here it stands where a
+// project's name does (state.current, chat.project, the address after #), so that a chat is
+// opened, followed and listed by the code that does it for a project's conversation.
+const CHAT = '_chat';
+// Where the server answers for a project, or for the chat space.
+const spaceUrl = (name) => (name === CHAT ? '/api/chat' : `/api/projects/${encodeURIComponent(name)}`);
+
 const state = {
+  mode: 'code',      // 'code': the projects; 'chat': plain conversations, state.current is CHAT
   projects: [],
-  current: null,     // project name
+  current: null,     // project name, or CHAT
   viewBase: null,    // "/view/<token>/<name>/"
   filesPath: '',
   busy: false,
@@ -130,9 +139,10 @@ async function loadProjects() {
     setBox(true);
   } catch (e) { console.error(e); setBox(false); return; }
   // Deleted or renamed from another page.
-  if (state.current && !state.projects.some((p) => p.name === state.current)) { leaveProject(); return; }
+  if (state.current && state.current !== CHAT && !state.projects.some((p) => p.name === state.current)) { leaveProject(); return; }
   renderProjects();
   for (const name of state.unfolded) loadSessions(name);
+  if (state.mode === 'chat') loadSessions(CHAT);
 }
 function setBox(ok) {
   $('box-pip').className = ok ? 'pip on' : 'pip bad';
@@ -142,7 +152,7 @@ function setBox(ok) {
 // Pi keeps each conversation of a project in a file; the server lists them.
 async function loadSessions(name) {
   let items;
-  try { items = await api(`/api/projects/${encodeURIComponent(name)}/sessions`); }
+  try { items = await api(`${spaceUrl(name)}/sessions`); }
   catch (e) { console.error(e); return; }
   state.sessions[name] = items;
   renderProjects();
@@ -175,6 +185,7 @@ function shortDate(secs) {
 let drawnProjects = '';
 function renderProjects() {
   renderTitle();
+  renderChats();
   if (!state.current && !chat.project) renderWelcome();
   const now = JSON.stringify([state.projects, state.current, state.sessionFile, state.busy, state.working, state.chats, [...state.unfolded], state.sessions]);
   if (now === drawnProjects) return;
@@ -285,13 +296,16 @@ function openConversation(name, file) {
 }
 
 function renderTitle() {
-  const name = state.current;
+  // A chat has no project in front of its name.
+  const name = state.current === CHAT ? null : state.current;
   $('current-project').textContent = name || '';
   $('title-sep').hidden = !name;
-  const conv = currentConv();
+  // A chat not listed yet (its first answer is being written) goes by its first words.
+  const conv = currentConv() || (state.current === CHAT && unlistedChats([]).find((it) => it.file === state.sessionFile)) || null;
   // Without a project the top bar only names the page, and only where the sidebar is a drawer.
-  $('current-conv').textContent = !name ? 'llm-box' : conv ? convTitle(conv) : 'New conversation';
-  $('current-conv').classList.toggle('phone-only', !name);
+  $('current-conv').textContent = state.current === CHAT ? (conv ? convTitle(conv) : 'New chat')
+    : !name ? 'llm-box' : conv ? convTitle(conv) : 'New conversation';
+  $('current-conv').classList.toggle('phone-only', !state.current);
   const p = name && projectOf(name);
   $('net-chip').hidden = !(p && p.internet);
 }
@@ -333,6 +347,211 @@ function renderWelcome() {
   messagesEl.replaceChildren(box);
 }
 
+// ---------- Chat and Code ----------
+// Code is the page of the projects. Chat is a plain conversation with the model: the list of
+// chats where the projects are, and neither project nor side panel. The browser remembers the
+// mode; the address says it too (#_chat/<conversation>), so a reload comes back to the chat.
+// The project and the conversation that were open when the page went to Chat, kept so that Code
+// comes back to them, after a reload too: "name" or "name/file".
+const lastProject = {
+  get() {
+    const [name, file] = (prefs.get('llmbox-project') || '').split('/');
+    return name && projectOf(name) ? { name, file: file || null } : null;
+  },
+  keep() {
+    if (state.current && state.current !== CHAT) prefs.set('llmbox-project', state.current + (state.sessionFile ? '/' + state.sessionFile : ''));
+  },
+};
+function showMode(mode) {
+  state.mode = mode;
+  document.body.dataset.mode = mode;
+  prefs.set('llmbox-mode', mode === 'chat' ? 'chat' : null);
+  for (const b of document.querySelectorAll('[data-mode-btn]')) b.setAttribute('aria-pressed', String(b.dataset.modeBtn === mode));
+  $('under-hint').textContent = mode === 'chat'
+    ? 'Enter to send, Shift+Enter for a new line. Answers come from the model on your box.'
+    : 'Enter to send, Shift+Enter for a new line. While the agent works, a message waits its turn.';
+  $('stop-btn').setAttribute('aria-label', mode === 'chat' ? 'Stop the answer' : 'Stop the agent');
+  $('queued').setAttribute('aria-label', mode === 'chat' ? 'Messages waiting for the model' : 'Messages waiting for the agent');
+  placeholder();
+  drawModels();
+}
+// want: the chat to open ({ file }); none: a new one.
+function enterChat(want) {
+  if (state.mode === 'chat') return;
+  // The side panel belongs to a project: closed here, and how it was is kept for the projects.
+  lastProject.keep();
+  const kept = prefs.get('llmbox-panel');
+  showPanel(false);
+  prefs.set('llmbox-panel', kept);
+  showMode('chat');
+  chatList.acting = null;
+  selectProject(CHAT, want || { file: null });
+}
+// Back to the projects: the one that was open before, if it is still there.
+function enterCode() {
+  if (state.mode === 'code') return;
+  showMode('code');
+  chat.close();
+  state.current = null;
+  state.sessionFile = null;
+  state.chats = [];
+  $('panel-btn').hidden = true;
+  try { history.replaceState(null, '', location.pathname); } catch (_) { /* ignore */ }
+  drawnWelcome = null;
+  renderProjects();
+  const last = lastProject.get();
+  if (last) selectProject(last.name, last.file ? { file: last.file } : null);
+  loadProjects();
+}
+$('mode-chat').addEventListener('click', () => enterChat(null));
+$('mode-code').addEventListener('click', () => enterCode());
+$('new-chat').addEventListener('click', () => openConversation(CHAT, null));
+
+// The chats, the most recent first, under the day they last changed. Each can be renamed and
+// deleted from its row: `acting` is the one being renamed or asked about, { file, what }.
+const chatList = { acting: null };
+let drawnChats = '';
+function chatGroup(secs) {
+  const d = new Date(secs * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return 'Today';
+  return now - d < 7 * 86400000 ? 'This week' : 'Earlier';
+}
+// The server lists a chat once its first answer is written. Until then it is a row made here:
+// the open one by its first words, one at work elsewhere as a new chat. No renaming or deleting
+// of what is not on the disk yet.
+function unlistedChats(listed) {
+  const known = (file) => listed.some((it) => it.file === file);
+  const out = [];
+  const first = messagesEl.querySelector('.user');
+  if (state.sessionFile && !known(state.sessionFile) && first) {
+    out.push({ file: state.sessionFile, first: first.textContent.replace(/\s+/g, ' ').trim().slice(0, 120), unlisted: true });
+  }
+  for (const c of state.chats) {
+    if (c.working && c.file !== state.sessionFile && !known(c.file)) out.push({ file: c.file, first: 'New chat', unlisted: true });
+  }
+  const now = Date.now() / 1000;
+  return out.map((it) => ({ ...it, modified: now }));
+}
+function renderChats(force) {
+  if (state.mode !== 'chat') return;
+  const listed = state.sessions[CHAT];
+  const items = listed && [...unlistedChats(listed), ...listed];
+  const act = chatList.acting;
+  // A name being typed is not drawn over when the list changes under it.
+  if (!force && act && act.what === 'rename' && $('chat-list').querySelector('input')) return;
+  const now = JSON.stringify([items && items.map((it) => ({ ...it, modified: it.unlisted ? 0 : it.modified })), state.sessionFile, state.busy, state.chats, act, new Date().toDateString()]);
+  if (now === drawnChats) return;
+  drawnChats = now;
+  const list = $('chat-list');
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  const out = [];
+  if (!items) out.push(el('p', 'side-note', 'Loading…'));
+  else if (!items.length) out.push(el('p', 'side-note', 'No chat yet. What you ask here stays on your box.'));
+  let group = null, ul = null;
+  for (const it of items || []) {
+    const g = chatGroup(it.modified);
+    if (g !== group) {
+      group = g;
+      ul = el('ul', 'tree');
+      out.push(el('div', 'side-label', g), ul);
+    }
+    ul.append(chatItem(it, act && act.file === it.file ? act.what : null));
+  }
+  list.replaceChildren(...out);
+  const again = focused && [...list.querySelectorAll('[data-key]')].find((e) => e.dataset.key === focused);
+  if (again) again.focus();
+}
+function chatAct(file, what) {
+  chatList.acting = what ? { file, what } : null;
+  renderChats(true);
+  const list = $('chat-list');
+  const to = what === 'rename' ? list.querySelector('input')
+    : [...list.querySelectorAll('[data-key]')].find((e) => e.dataset.key === (what ? 'n:' : 'c:') + file);
+  if (to) { to.focus(); if (to.select) to.select(); }
+}
+function chatItem(it, what) {
+  const current = it.file === state.sessionFile;
+  const li = el('li', 'chat-row' + (current ? ' current' : ''));
+  const button = (cls, key, label, text) => {
+    const b = el('button', cls, text);
+    b.type = 'button';
+    b.dataset.key = key + it.file;
+    if (label) { b.title = label; b.setAttribute('aria-label', `${label}: ${convTitle(it)}`); }
+    return b;
+  };
+  if (what === 'rename') {
+    const input = el('input', 'field');
+    input.value = convTitle(it);
+    input.maxLength = 120;
+    input.dataset.key = 'r:' + it.file;
+    input.setAttribute('aria-label', 'Name of the chat (Enter to keep it, Esc to leave it as it was)');
+    let done = false;
+    const end = async (keep) => {
+      if (done) return;
+      done = true;
+      const name = input.value.trim();
+      if (keep && name && name !== convTitle(it)) {
+        try {
+          await api(`${spaceUrl(CHAT)}/sessions/${encodeURIComponent(it.file)}`, { method: 'PATCH', json: { name } });
+          // Shown at once; the server's list says the same a moment later.
+          it.name = name;
+        } catch (e) { sysLine(`The chat was not renamed: ${e.message}`, true); }
+      }
+      chatAct(it.file, null);
+      loadSessions(CHAT);
+    };
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); end(true); }
+      // Not the drawer's Esc too.
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); end(false); }
+    });
+    input.addEventListener('blur', () => end(true));
+    li.append(input);
+    return li;
+  }
+  if (what === 'delete') {
+    const yes = button('btn small danger', 'y:', null, 'Delete');
+    const no = button('btn small', 'n:', null, 'Keep');
+    yes.addEventListener('click', async () => {
+      yes.disabled = true;
+      try { await api(`${spaceUrl(CHAT)}/sessions/${encodeURIComponent(it.file)}`, { method: 'DELETE' }); }
+      catch (e) { sysLine(`The chat was not deleted: ${e.message}`, true); }
+      chatList.acting = null;
+      await loadSessions(CHAT);
+      renderChats(true);
+    });
+    no.addEventListener('click', () => chatAct(it.file, null));
+    li.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); chatAct(it.file, null); }
+    });
+    const ask = el('span', 'ask', 'Delete this chat?');
+    ask.title = convTitle(it);
+    li.append(ask, yes, no);
+    return li;
+  }
+  const working = (current && state.busy) || state.chats.some((c) => c.working && c.file === it.file);
+  const open = button('conv', 'c:');
+  open.append(el('span', 't', convTitle(it)));
+  open.title = convTitle(it);
+  if (current) open.setAttribute('aria-current', 'true');
+  if (working) {
+    const mark = workingMark();
+    mark.setAttribute('aria-label', 'The model is answering');
+    open.append(mark);
+  }
+  open.addEventListener('click', () => openConversation(CHAT, it.file));
+  li.append(open);
+  if (it.unlisted) return li;
+  const pen = button('ghost', 'e:', 'Rename');
+  pen.append(icon('pen', true));
+  pen.addEventListener('click', () => chatAct(it.file, 'rename'));
+  const bin = button('ghost', 'd:', 'Delete');
+  bin.append(icon('trash', true));
+  bin.addEventListener('click', () => chatAct(it.file, 'delete'));
+  li.append(pen, bin);
+  return li;
+}
+
 // want: the conversation to open in it ({ file }, null in it for a new one); none: the one its
 // first agent holds, the most recent when none runs.
 async function selectProject(name, want) {
@@ -342,14 +561,21 @@ async function selectProject(name, want) {
   state.viewBase = null;
   state.filesPath = '';
   state.sessionFile = null;
-  state.unfolded.add(name);
+  if (name !== CHAT) state.unfolded.add(name);
   setQueue([], []);
   $('panel-btn').hidden = false;
   renderProjects();
   try { location.hash = encodeURIComponent(name); } catch (_) { /* ignore */ }
   chat.connect(name, want);
   loadSessions(name);
-  try { state.viewBase = (await api(`/api/projects/${encodeURIComponent(name)}/view`)).base; }
+  // The chat space has no files, no preview and no terminal: what a project left there goes.
+  if (name === CHAT) {
+    closeFile();
+    clearPreview();
+    term.reset();
+    return;
+  }
+  try { state.viewBase = (await api(`${spaceUrl(name)}/view`)).base; }
   catch (e) { console.error(e); }
   closeFile();
   clearPreview();
@@ -906,9 +1132,15 @@ async function loadModels() {
     if (box.model) state.boxModel = box.model;
   } catch (e) { console.error(e); }
   state.models = Object.fromEntries(models.map((m) => [m.id, m]));
+  drawModels();
+}
+// The menu of the models. "chat only" marks one that cannot use tools: said among the
+// projects, where it matters; in Chat every model is as good as the next.
+function drawModels() {
+  const sel = $('model-select');
   sel.replaceChildren();
-  for (const m of models) {
-    const note = (m.chat_only ? ' · chat only' : '')
+  for (const m of Object.values(state.models)) {
+    const note = (m.chat_only && state.mode !== 'chat' ? ' · chat only' : '')
       + (m.loaded ? ' (loaded)' : m.status === 'loading' ? ' (loading…)' : '');
     const o = el('option', null, m.id + note);
     o.value = m.id;
@@ -923,7 +1155,7 @@ function setModelSelect(id) {
   }
   sel.value = id;
   $('model-name').textContent = id;
-  const only = !!(state.models[id] && state.models[id].chat_only);
+  const only = state.mode !== 'chat' && !!(state.models[id] && state.models[id].chat_only);
   $('model-note').hidden = !only;
   if (only) $('model-note').textContent = `${id} can only chat: it cannot read files, run commands or look online.`;
 }
@@ -943,7 +1175,7 @@ function followLoading() {
 }
 function boxModelChanged(id) {
   state.boxModel = id;
-  sysLine(`Model for every project: ${id}`);
+  sysLine(state.mode === 'chat' ? `Model: ${id}, for the chats and for every project` : `Model for every project: ${id}`);
   loadModels();
   followLoading();
   chat.send({ type: 'get_state' });
@@ -1269,7 +1501,7 @@ const chat = {
     setConn('Connecting…');
     // The conversation asked for, or after a lost link the one that was open; none: the project's first agent.
     const which = this.want || state.sessionFile;
-    const ws = new WebSocket(wsUrl(`/api/projects/${encodeURIComponent(project)}/agent` + (which ? `?chat=${encodeURIComponent(which)}` : '')));
+    const ws = new WebSocket(wsUrl(`${spaceUrl(project)}/agent` + (which ? `?chat=${encodeURIComponent(which)}` : '')));
     this.ws = ws;
     ws.onopen = () => {
       this.noAgent = false;
@@ -1298,7 +1530,7 @@ const chat = {
       // The internet switch is restarting the agent: wake() reconnects once it is done.
       if (this.hold) { this.ws = null; setConn('Restarting the agent…'); return; }
       // Stopped because nobody used it: it starts again at the person's next move on the page.
-      if (this.asleep) { this.ws = null; setConn('The agent of this conversation was stopped after a while without use.', true); return; }
+      if (this.asleep) { this.ws = null; setConn(project === CHAT ? 'This chat was stopped after a while without use.' : 'The agent of this conversation was stopped after a while without use.', true); return; }
       // Reconnecting would start a stopped project again: wait for its Start button.
       await loadProjects();
       if (this.ws !== ws || this.project !== project) return;
@@ -1461,11 +1693,14 @@ const chat = {
   },
 
   onStatus(rec) {
-    const text = `Agent ${rec.pi}${rec.detail ? ': ' + rec.detail : ''}`;
+    // A chat has no agent to speak of: only what the person has to know is said there.
+    const text = this.project !== CHAT ? `Agent ${rec.pi}${rec.detail ? ': ' + rec.detail : ''}`
+      : rec.pi === 'exited' ? `The chat stopped${rec.detail ? ': ' + rec.detail : ''}`
+        : rec.pi === 'starting' ? 'Starting…' : rec.detail || '';
     // Stopped or restarted on purpose (Stop, the Internet switch, another model): no error.
     const meant = /^project stopped$|restarting|without use/.test(rec.detail || '');
     if (rec.pi === 'exited' && /without use/.test(rec.detail || '')) this.asleep = true;
-    sysLine(text, rec.pi === 'exited' && !meant);
+    if (text) sysLine(text, rec.pi === 'exited' && !meant);
     // Comes with every status while that agent lives: shown once here, and once more under the
     // conversation, whose loading clears these lines.
     if (rec.note && rec.note !== this.note && !this.noted.has(this.project + '\n' + rec.note)) {
@@ -1482,8 +1717,10 @@ const chat = {
     this.tools = {};
     this.empty = !messages.length;
     if (this.empty) {
-      messagesEl.append(emptyState('New conversation',
-        `The agent works in the folder of ${this.project}: it reads and writes the files there and runs commands. Say what you want done.`));
+      messagesEl.append(this.project === CHAT
+        ? emptyState('New chat', 'Ask anything. The model on your box answers from what it knows: here it cannot look online, open files or run commands.')
+        : emptyState('New conversation',
+          `The agent works in the folder of ${this.project}: it reads and writes the files there and runs commands. Say what you want done.`));
     }
     for (const m of messages) {
       if (m.role === 'user') this.addUser(messageText(m.content));
@@ -1575,7 +1812,7 @@ const chat = {
 
   onMessageStart(m) {
     if (!m) return;
-    if (m.role === 'user') { this.addUser(messageText(m.content)); scrollDown(true); return; }
+    if (m.role === 'user') { this.addUser(messageText(m.content)); scrollDown(true); renderProjects(); return; }
     if (m.role === 'assistant') {
       clearEmpty();
       const box = el('div', 'agent');
@@ -2086,6 +2323,7 @@ function setComposer(on) {
 }
 // What the empty box says: why nothing can be written, when it cannot.
 function placeholder() {
+  if (state.mode === 'chat') { $('input').placeholder = $('input').disabled ? 'The model is not connected' : 'Ask anything'; return; }
   $('input').placeholder = !$('input').disabled ? 'Message the agent'
     : !state.current ? 'Open a project to write to its agent'
       : 'The agent of this project is not connected';
@@ -2106,12 +2344,16 @@ $('composer').addEventListener('submit', (ev) => {
   if (state.busy) cmd.streamingBehavior = 'followUp';
   // As many conversations of the project work as may at a time: said here, the text stays.
   const others = state.chats.filter((c) => c.working && c.file !== state.sessionFile).length;
+  const inChat = state.current === CHAT;
   if (!state.busy && others >= state.maxWorking) {
-    sysLine(`${others === 1 ? 'One conversation of this project is' : `${others} conversations of this project are`} already working, the most at a time: this message was not sent. Wait until one has finished, or stop one, then send it again.`);
+    const which = inChat ? (others === 1 ? 'One chat is' : `${others} chats are`)
+      : others === 1 ? 'One conversation of this project is' : `${others} conversations of this project are`;
+    sysLine(`${which} already working, the most at a time: this message was not sent. Wait until one has finished, or stop one, then send it again.`);
     return;
   }
   // A second conversation of the project starts to work: said once a project, where it happens.
-  const shared = !state.busy && !chat.warned.has(state.current)
+  // Chats share no files, so there is nothing to say.
+  const shared = !inChat && !state.busy && !chat.warned.has(state.current)
     && state.chats.some((c) => c.working && c.file !== state.sessionFile);
   const sentId = chat.send(cmd);
   if (sentId) {
@@ -2399,13 +2641,14 @@ const live = {
   async ask() {
     if (this.asking || !this.seen()) return;
     this.asking = true;
-    const project = state.current;
+    // The chat space has no numbers of its own to show: its side panel is never open.
+    const project = state.current === CHAT ? null : state.current;
     let wait = 4000;
     try {
       const res = await fetch(project ? `/api/projects/${encodeURIComponent(project)}/use` : '/api/use', { credentials: 'same-origin' });
       if (!res.ok) throw new Error(String(res.status));
       const use = await res.json();
-      if (project !== state.current) wait = 0;
+      if (project !== (state.current === CHAT ? null : state.current)) wait = 0;
       else {
         this.draw(this.groups(use));
         const c = use.container;
@@ -2531,16 +2774,23 @@ const wakeAsleep = () => { if (chat.asleep && chat.project && !document.hidden) 
 for (const ev of ['focus', 'pointerdown', 'keydown']) window.addEventListener(ev, wakeAsleep);
 document.addEventListener('visibilitychange', wakeAsleep);
 
+// Chat is shown as Chat from the first moment, not once the server has answered.
+if (location.hash.slice(1).split('/')[0] === CHAT || (location.hash.length < 2 && prefs.get('llmbox-mode') === 'chat')) document.body.dataset.mode = 'chat';
+
 (async function start() {
   theme.show();
   setComposer(false);
   await loadPermissions();
   await Promise.all([loadProjects(), loadModels(), options.loadLimits()]);
   // #project, or #project/conversation (its file) as the page writes it once one is open.
+  // #_chat or #_chat/conversation is a chat (no project has that name). Without an address,
+  // the mode this browser was in last.
   let wanted = '';
   const [hashProject, hashFile] = location.hash.slice(1).split('/');
   try { wanted = decodeURIComponent(hashProject); } catch (_) { /* not a project's name */ }
-  if (wanted && projectOf(wanted)) selectProject(wanted, hashFile ? { file: hashFile } : null);
+  if (wanted === CHAT) enterChat(hashFile ? { file: hashFile } : null);
+  else if (wanted && projectOf(wanted)) selectProject(wanted, hashFile ? { file: hashFile } : null);
+  else if (prefs.get('llmbox-mode') === 'chat') enterChat(null);
   setInterval(() => { loadProjects(); loadPermissions(); }, 15000);
   // From now on the drawer slides; before, it would slide away while the page loads.
   document.body.classList.add('ready');

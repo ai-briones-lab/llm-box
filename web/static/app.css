@@ -163,6 +163,15 @@ p.error {
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; font-size: 16px; letter-spacing: -.01em; }
 .brand .mark { width: 22px; height: 22px; color: var(--accent); flex: none; }
 .brand .close-drawer { margin-left: auto; display: none; }
+/* Chat | Code: what belongs to one mode only is not shown in the other. */
+body[data-mode=chat] .code-only { display: none !important; }
+body[data-mode=code] .chat-only { display: none !important; }
+.seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--hover); border-radius: 10px; padding: 3px; }
+.seg button {
+  background: none; border: 0; border-radius: 8px; padding: 5px 0; font-size: 14px; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+.seg button[aria-pressed=true] { background: var(--surface); color: var(--text); font-weight: 550; box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
 .new-btn {
   display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
   background: none; border: 1px solid var(--border-strong); border-radius: var(--r-s); padding: 7px 10px; font-size: 14px;
@@ -198,6 +207,19 @@ p.error {
 .conv .when { font-size: 12px; color: var(--muted); flex: none; font-weight: 400; }
 .conv.add { color: var(--muted); }
 .convs .side-note { padding: 4px 8px; }
+/* A chat in the list: its name, and to its right what can be done with it (rename, delete),
+   shown under the pointer, with the keyboard in the row, and always on the open chat. */
+.chat-row { display: flex; align-items: center; border-radius: var(--r-s); min-height: 32px; }
+.chat-row:hover, .chat-row:focus-within { background: var(--hover); }
+.chat-row.current { background: var(--accent-soft); }
+.chat-row .conv { flex: 1; min-width: 0; padding: 6px 8px; }
+.chat-row .conv:hover:not(:disabled), .chat-row .conv[aria-current=true] { background: none; }
+.chat-row .ghost { min-width: 28px; min-height: 28px; padding: 4px; display: none; }
+.chat-row:hover .ghost, .chat-row:focus-within .ghost, .chat-row.current .ghost { display: inline-flex; }
+.chat-row .ghost:last-child { margin-right: 2px; }
+.chat-row .field { flex: 1; margin: 1px 2px; padding: 4px 7px; }
+.chat-row .ask { flex: 1; min-width: 0; padding: 0 8px; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-row .btn { margin-right: 4px; flex: none; }
 .working { width: 12px; height: 12px; flex: none; border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .working { animation: none; border-right-color: var(--accent); background: var(--accent); } }
@@ -551,6 +573,10 @@ a.btn { color: var(--text); text-decoration: none; }
   .chip select { max-width: 120px; }
   .under { margin-top: 4px; min-height: 0; }
   .under .hint-line { display: none; }
+  /* Chat: the context meter leaves its room to the model and Thinking. */
+  body[data-mode=chat] .usage { display: none; }
+  .chat-row { min-height: 40px; }
+  .chat-row .ghost { min-width: 36px; min-height: 36px; }
   .scrim { padding: 0; align-items: stretch; }
   .dialog { border-radius: 0; border: 0; width: 100%; }
   .limits { grid-template-columns: 1fr 1fr; }

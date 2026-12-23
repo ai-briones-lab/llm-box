@@ -22,7 +22,7 @@ use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
 };
 
-use crate::{App, llama, sessions};
+use crate::{App, llama, projects::CHAT, sessions};
 
 /// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused;
 /// the model is the box's, changed through PUT /api/model.
@@ -84,6 +84,41 @@ pub fn check(text: &str, sessions_dir: &str) -> Result<Value, String> {
 
 /// The Pi processes one project may have at a time: each takes memory in its container.
 pub const MAX_CHATS: usize = 4;
+
+/// What Pi is told in the chat space, in place of its long instructions for work on code.
+/// No double quote in it: the tests read it back from a command line.
+pub const CHAT_PROMPT: &str = "You are a helpful assistant running on the user's own computer. Answer clearly and to the point, in the language the user writes in. You cannot look anything up online and cannot open files: say so when it matters.";
+
+/// Pi's options for the chat space: a plain conversation with the model. No tools at all (so
+/// nothing is run, read or written, and the model gets no tool definitions), none of what Pi
+/// would find and load by itself (extensions, MCP servers, skills, prompt templates, AGENTS.md
+/// and CLAUDE.md), and the short instructions above.
+pub fn chat_flags() -> Vec<String> {
+    [
+        "--no-tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-approve",
+        "--system-prompt",
+        CHAT_PROMPT,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// "One conversation of this project is", "3 chats are": the start of what is said about
+/// the conversations of a space that are open or at work.
+fn conversations(space: &str, n: usize) -> String {
+    match (space == CHAT, n) {
+        (true, 1) => "One chat is".to_string(),
+        (true, n) => format!("{n} chats are"),
+        (false, 1) => "One conversation of this project is".to_string(),
+        (false, n) => format!("{n} conversations of this project are"),
+    }
+}
 
 /// What a new Pi opens.
 enum Start {
@@ -459,6 +494,17 @@ impl Agent {
         let _ = self.input.try_send(cmd.to_string());
     }
 
+    /// Names the conversation it holds (a command of the server's own; Pi tells the pages).
+    pub fn name(&self, name: &str) {
+        let cmd = json!({"id": NAME_CMD_ID, "type": "set_session_name", "name": name});
+        let _ = self.input.try_send(cmd.to_string());
+    }
+
+    /// Leaves the conversation it holds for a new one: its pages follow it there.
+    pub fn leave(&self) {
+        self.take(None);
+    }
+
     /// Keeps track of what Pi does, from one of its records, before the pages get it.
     fn watch(&self, line: &str, app: &App) {
         self.watch_take(line);
@@ -554,6 +600,7 @@ pub const MODEL_CMD_ID: &str = "llmbox-model";
 /// The server's own questions about the conversation a Pi holds, and its own switches.
 pub const STATE_CMD_ID: &str = "llmbox-state";
 pub const SWITCH_CMD_ID: &str = "llmbox-switch";
+pub const NAME_CMD_ID: &str = "llmbox-name";
 
 #[derive(Debug, PartialEq)]
 enum Watched {
@@ -692,7 +739,8 @@ impl Agents {
         }
         if seats.len() >= MAX_CHATS {
             return Err(format!(
-                "{MAX_CHATS} conversations of this project are open or at work, the most at a time: close one in another window, or wait until one has finished."
+                "{} open or at work, the most at a time: close one in another window, or wait until one has finished.",
+                conversations(project, MAX_CHATS)
             ));
         }
         // A conversation that is not on the disk (never written to, or deleted) is a new one.
@@ -791,10 +839,7 @@ impl Agents {
         if others >= app.working_chats {
             return Err(format!(
                 "{} already working, the most at a time: this message was not sent. Wait until one has finished, or stop one, then send it again.",
-                match others {
-                    1 => "One conversation of this project is".to_string(),
-                    n => format!("{n} conversations of this project are"),
-                }
+                conversations(project, others)
             ));
         }
         *agent.claimed.lock().unwrap() = Some(Instant::now());
@@ -841,6 +886,16 @@ impl Agents {
             .into_iter()
             .flatten()
             .any(|a| !Arc::ptr_eq(a, but) && a.file().as_deref() == Some(file))
+    }
+
+    /// The agent of the project that holds this conversation, if one does.
+    pub fn holder(&self, project: &str, file: &str) -> Option<Arc<Agent>> {
+        let map = self.running.lock().unwrap();
+        map.get(project)
+            .into_iter()
+            .flatten()
+            .find(|a| a.file().as_deref() == Some(file))
+            .cloned()
     }
 
     /// Keeps one agent that nobody looks at and that does nothing (the next conversation
@@ -947,6 +1002,9 @@ async fn run_pi(
         }
     }
     argv.extend(["--session-dir".into(), format!("{agent_dir}/sessions")]);
+    if project == CHAT {
+        argv.extend(chat_flags());
+    }
     let env = vec![
         ("PI_CODING_AGENT_DIR".to_string(), agent_dir),
         ("PI_OFFLINE".to_string(), "1".to_string()),

@@ -44,6 +44,21 @@ pub struct Entry {
     pub size: u64,
 }
 
+/// The chat space: plain conversations with the model, beside the projects and none of them.
+/// `valid_name` refuses this name, so no project can be created with it, renamed to it or
+/// restored as it, the list of projects never holds it, and every address of a project
+/// (`/api/projects/NAME/...`) answers "no such project" for it. The chat space has its own
+/// addresses (`/api/chat/...`), a folder of its own under the server's state, and a container
+/// that never has a network (`Store::settings`).
+pub const CHAT: &str = "_chat";
+
+/// What the chat space's container may use: a few Pi and nothing else run in it.
+const CHAT_LIMITS: Limits = Limits {
+    memory_mb: Some(2048),
+    cpus: Some(2),
+    pids: Some(256),
+};
+
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
     !b.is_empty()
@@ -68,6 +83,18 @@ impl Store {
         } else {
             Err(not_found())
         }
+    }
+
+    /// The folder the agents of a space work in: a project's folder, or the chat space's own
+    /// (empty: its agent has no tools to read or write files with), made when it is not there.
+    /// Only for what runs an agent; what a page asks of a project goes by `project_dir`.
+    pub fn space_dir(&self, name: &str) -> io::Result<PathBuf> {
+        if name != CHAT {
+            return self.project_dir(name);
+        }
+        let dir = self.state_dir(CHAT).join("work");
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// The server's own folder for a project: settings and Pi's agent folder.
@@ -143,7 +170,15 @@ impl Store {
         Ok(())
     }
 
+    /// The chat space has no settings to change: never a network, small fixed limits.
     pub fn settings(&self, name: &str) -> Settings {
+        if name == CHAT {
+            return Settings {
+                internet: false,
+                limits: CHAT_LIMITS,
+                addresses: Vec::new(),
+            };
+        }
         std::fs::read_to_string(self.state_dir(name).join("settings.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -151,6 +186,9 @@ impl Store {
     }
 
     pub fn save_settings(&self, name: &str, settings: Settings) -> io::Result<()> {
+        if name == CHAT {
+            return Err(not_found());
+        }
         let dir = self.state_dir(name);
         std::fs::create_dir_all(&dir)?;
         let tmp = dir.join("settings.json.tmp");
@@ -215,9 +253,51 @@ mod tests {
     fn names() {
         assert!(valid_name("a"));
         assert!(valid_name("my-site-2"));
-        for bad in ["", "-a", "A", "a b", "a/b", "..", "a.b", &"x".repeat(41)] {
+        for bad in [
+            "",
+            "-a",
+            "A",
+            "a b",
+            "a/b",
+            "..",
+            "a.b",
+            &"x".repeat(41),
+            CHAT,
+        ] {
             assert!(!valid_name(bad), "{bad:?} should be refused");
         }
+    }
+
+    #[test]
+    fn the_chat_space_is_no_project_and_its_settings_are_fixed() {
+        let (_t, s) = store();
+        s.create("web", Settings::default()).unwrap();
+        assert!(s.create(CHAT, Settings::default()).is_err());
+        assert!(s.free_name(CHAT).is_err());
+        assert!(s.check_rename("web", CHAT).is_err());
+        let work = s.space_dir(CHAT).unwrap();
+        assert!(work.is_dir() && work.starts_with(&s.state) && !work.starts_with(&s.root));
+        assert_eq!(s.space_dir("web").unwrap(), s.root.join("web"));
+        assert!(s.space_dir("nope").is_err());
+        // Its folder is there now, and it is still no project.
+        assert!(s.project_dir(CHAT).is_err());
+        assert!(s.resolve(CHAT, "").is_err() && s.list_dir(CHAT, "").is_err());
+        assert_eq!(s.list().unwrap(), vec!["web"]);
+        let open = Settings {
+            internet: true,
+            limits: Limits::default(),
+            addresses: vec!["192.168.1.40:631".into()],
+        };
+        assert!(s.save_settings(CHAT, open.clone()).is_err());
+        // Even a settings file put there by hand gives it no network.
+        std::fs::write(
+            s.state_dir(CHAT).join("settings.json"),
+            serde_json::to_vec(&open).unwrap(),
+        )
+        .unwrap();
+        let fixed = s.settings(CHAT);
+        assert!(!fixed.has_network());
+        assert_eq!(fixed.limits, CHAT_LIMITS);
     }
 
     #[test]

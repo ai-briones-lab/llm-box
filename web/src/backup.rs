@@ -85,7 +85,7 @@ pub struct Caps {
 // ---------- Backup ----------
 
 /// `2026-12-23` (UTC) for seconds since 1970.
-fn date(secs: u64) -> String {
+pub fn date(secs: u64) -> String {
     // Howard Hinnant's days-to-civil.
     let z = (secs / 86400) as i64 + 719_468;
     let era = z.div_euclid(146_097);

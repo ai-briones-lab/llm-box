@@ -9,7 +9,7 @@
 <link rel="stylesheet" href="/static/xterm.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
-<body data-panel="closed">
+<body data-panel="closed" data-mode="code">
 
 <!-- Icons: drawn once here, used by reference (app.js: icon()). -->
 <svg class="sprite" aria-hidden="true">
@@ -38,27 +38,36 @@
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v3.5H16"/></symbol>
     <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12M10 11v5.5M14 11v5.5"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.2"/></symbol>
   </defs>
 </svg>
 
 <div class="app">
-  <!-- Projects, and under each its conversations. A drawer on a phone. -->
-  <aside class="sidebar" id="sidebar" aria-label="Projects and conversations">
+  <!-- Code: the projects, and under each its conversations. Chat: plain conversations with
+       the model, no project. A drawer on a phone. -->
+  <aside class="sidebar" id="sidebar" aria-label="Chats, projects and conversations">
     <div class="side-head">
       <div class="brand">
         <svg class="mark" aria-hidden="true"><use href="#i-logo"/></svg>
         <span>llm-box</span>
         <button type="button" class="ghost close-drawer" id="drawer-close" aria-label="Close the menu"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
-      <!-- A Chat | Code switch belongs here once the server has a chat mode. -->
-      <button type="button" class="new-btn" id="new-project" data-perm="create"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg>New project</button>
+      <div class="seg" role="group" aria-label="Mode">
+        <button type="button" id="mode-chat" data-mode-btn="chat" aria-pressed="false" title="Talk with the model: no project, no files, no tools"><svg class="i s" aria-hidden="true"><use href="#i-chat"/></svg>Chat</button>
+        <button type="button" id="mode-code" data-mode-btn="code" aria-pressed="true" title="Projects: an agent that reads and writes files and runs commands"><svg class="i s" aria-hidden="true"><use href="#i-code"/></svg>Code</button>
+      </div>
+      <button type="button" class="new-btn code-only" id="new-project" data-perm="create"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg>New project</button>
+      <button type="button" class="new-btn chat-only" id="new-chat"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
     </div>
-    <nav class="side-scroll" aria-label="Projects">
+    <nav class="side-scroll code-only" aria-label="Projects">
       <div class="side-label">Projects</div>
       <ul class="tree" id="project-list"></ul>
       <p class="side-note" id="no-projects" hidden>No project yet.</p>
     </nav>
+    <nav class="side-scroll chat-only" id="chat-list" aria-label="Chats"></nav>
     <div class="side-foot">
       <span class="pip" id="box-pip" aria-hidden="true"></span><span id="box-state">Connecting to the box…</span>
     </div>
@@ -68,13 +77,13 @@
   <!-- The conversation -->
   <main class="main">
     <header class="topbar">
-      <button type="button" class="ghost menu" id="menu-btn" aria-label="Projects and conversations" aria-expanded="false" aria-controls="sidebar"><svg class="i" aria-hidden="true"><use href="#i-menu"/></svg></button>
+      <button type="button" class="ghost menu" id="menu-btn" aria-label="Chats, projects and conversations" aria-expanded="false" aria-controls="sidebar"><svg class="i" aria-hidden="true"><use href="#i-menu"/></svg></button>
       <div class="title">
         <span class="p" id="current-project"></span><span class="sep" id="title-sep" aria-hidden="true" hidden>/</span><span class="c" id="current-conv"></span>
       </div>
       <button type="button" class="net-chip" id="net-chip" hidden title="This project can reach the Internet. Change it in the project options."><svg class="i s" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Internet on</span><span class="sr">, open the project options</span></button>
       <button type="button" class="ghost" id="theme-btn" aria-label="Switch between light and dark" title="Light / dark"><svg class="i" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
-      <button type="button" class="ghost" id="panel-btn" hidden aria-label="Show or hide files, preview, terminal" title="Files, preview, terminal" aria-expanded="false" aria-controls="panel"><svg class="i" aria-hidden="true"><use href="#i-panel"/></svg></button>
+      <button type="button" class="ghost code-only" id="panel-btn" hidden aria-label="Show or hide files, preview, terminal" title="Files, preview, terminal" aria-expanded="false" aria-controls="panel"><svg class="i" aria-hidden="true"><use href="#i-panel"/></svg></button>
     </header>
 
     <div class="scroll" id="scroll">
@@ -125,7 +134,7 @@
         </form>
         <p class="under">
           <span id="conn" class="conn" role="status"></span>
-          <button type="button" class="btn small" id="conn-start" hidden>Start the project</button>
+          <button type="button" class="btn small code-only" id="conn-start" hidden>Start the project</button>
           <span id="under-hint" class="hint-line">Enter to send, Shift+Enter for a new line. While the agent works, a message waits its turn.</span>
         </p>
       </div>
@@ -133,7 +142,7 @@
   </main>
 
   <!-- Files, preview, terminal: opens when needed; a full-screen sheet on a phone -->
-  <section class="panel" id="panel" aria-label="Files, preview, terminal">
+  <section class="panel code-only" id="panel" aria-label="Files, preview, terminal">
     <div id="panel-resize" class="grip" role="separator" aria-orientation="vertical" aria-label="Resize the panel" title="Drag to resize, double-click for the default width"></div>
     <div class="panel-head" role="tablist">
       <button type="button" class="tab" role="tab" data-tab="files" aria-selected="true" aria-controls="tab-files"><svg class="i s" aria-hidden="true"><use href="#i-folder"/></svg>Files</button>

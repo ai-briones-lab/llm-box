@@ -71,12 +71,13 @@ struct Env {
 
 async fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
-    // A stand-in Pi: answers each command with a response carrying it, and says where it runs;
+    // A stand-in Pi: answers each command with a response carrying it, and says where it runs
+    // and with which options;
     // a prompt starts a run, an abort ends it.
     let fake_pi = dir.path().join("fake-pi.sh");
     std::fs::write(
         &fake_pi,
-        "printf '{\"type\":\"hello\",\"cwd\":\"%s\",\"agent\":\"%s\"}\\n' \"$PWD\" \"$PI_CODING_AGENT_DIR\"\n\
+        "printf '{\"type\":\"hello\",\"cwd\":\"%s\",\"agent\":\"%s\",\"args\":\"%s\"}\\n' \"$PWD\" \"$PI_CODING_AGENT_DIR\" \"$*\"\n\
          while IFS= read -r line; do printf '{\"type\":\"response\",\"got\":%s}\\n' \"$line\"\n\
          case $line in *'\"type\":\"prompt\"'*) echo '{\"type\":\"agent_start\"}' ;; *'\"type\":\"abort\"'*) echo '{\"type\":\"agent_settled\"}' ;; esac; done\n",
     )
@@ -1747,3 +1748,273 @@ async fn what_is_installed_in_a_project_outlives_a_change_of_its_settings() {
 }
 
 mod backup;
+
+/// Every address of a project, asked for the name of the chat space.
+fn project_addresses(key: &str, name: &str) -> Vec<Request<Body>> {
+    let at = |rest: &str| format!("/api/projects/{name}{rest}");
+    let post = |rest: &str, body: Value| send_json("POST", &at(rest), key, body);
+    vec![
+        send_json("PATCH", &at(""), key, json!({"internet": true})),
+        send_json("PATCH", &at(""), key, json!({"limits": {"cpus": 1}})),
+        send_json(
+            "PATCH",
+            &at(""),
+            key,
+            json!({"addresses": ["192.168.1.40:631"]}),
+        ),
+        send_json("DELETE", &at(""), key, json!({})),
+        post("/start", json!({})),
+        post("/stop", json!({})),
+        post("/reset", json!({})),
+        get(&at("/system"), Some(key)),
+        get(&at("/files"), Some(key)),
+        get(&at("/sessions"), Some(key)),
+        get(&at("/view"), Some(key)),
+        get(&at("/use"), Some(key)),
+        get(&at("/backup"), Some(key)),
+        post("/rename", json!({"name": "talk"})),
+    ]
+}
+
+#[tokio::test]
+async fn the_chat_space_is_no_project() {
+    let e = env().await;
+    e.app.store.create("site", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    // Its agent runs: its folders are there, with a conversation.
+    let mut a = ws(&addr, "/api/chat/agent?chat=new", &e.key).await;
+    let hello = next_text(&mut a, |v| v["type"] == "hello").await;
+    let work = e.app.store.state_dir(CHAT).join("work");
+    assert_eq!(hello["cwd"], work.to_str().unwrap());
+    assert!(work.is_dir() && !e.app.store.root.join(CHAT).exists());
+    std::fs::write(work.join("note.txt"), "x").unwrap();
+
+    let (s, _, body) = call(&e.app, get("/api/projects", Some(&e.key))).await;
+    let list: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(list[0]["name"], "site");
+
+    // No project takes its name: not a new one, not a renamed one, not a restored one.
+    let (s, _, body) = call(
+        &e.app,
+        send_json("POST", "/api/projects", &e.key, json!({"name": CHAT})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let (s, _, body) = call(
+        &e.app,
+        send_json(
+            "POST",
+            "/api/projects/site/rename",
+            &e.key,
+            json!({"name": CHAT}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let (s, _, body) = call(
+        &e.app,
+        send_json(
+            "POST",
+            &format!("/api/restore?name={CHAT}"),
+            &e.key,
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.starts_with("The name of the restored project:"),
+        "{body}"
+    );
+    assert!(e.app.store.project_dir("site").is_ok());
+
+    // What is asked of a project is refused for it: there is no such project.
+    for req in project_addresses(&e.key, CHAT) {
+        let what = format!("{} {}", req.method(), req.uri());
+        let (s, _, body) = call(&e.app, req).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{what}: {body}");
+    }
+    // Its sockets are not those of a project either: no terminal, and its agent only at its own.
+    for socket in ["agent", "terminal"] {
+        let mut req = format!("ws://{addr}/api/projects/{CHAT}/{socket}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", e.key).parse().unwrap(),
+        );
+        match tokio_tungstenite::connect_async(req).await {
+            Err(tungstenite::Error::Http(r)) => {
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{socket}")
+            }
+            other => panic!("{socket}: {:?}", other.map(|_| "opened")),
+        }
+    }
+    let token = e.app.keys.view_token(CHAT);
+    let (s, _, _) = call(&e.app, get(&format!("/view/{token}/{CHAT}/note.txt"), None)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "its folder is not served");
+    // The same addresses do answer for a project (the list above is not refused by itself).
+    for req in project_addresses(&e.key, "site") {
+        let what = format!("{} {}", req.method(), req.uri());
+        let (s, _, body) = call(&e.app, req).await;
+        assert_ne!(s, StatusCode::NOT_FOUND, "{what}: {body}");
+        if what.starts_with("DELETE") {
+            e.app.store.create("site", Settings::default()).unwrap();
+        }
+    }
+    // Nothing above stopped its agent or touched its folders.
+    say(&mut a, r#"{"id":"c1","type":"get_state"}"#).await;
+    next_text(&mut a, |v| v["got"]["id"] == "c1").await;
+    assert!(work.join("note.txt").exists());
+    assert!(!e.app.store.state_dir(CHAT).join("settings.json").exists());
+}
+
+#[tokio::test]
+async fn the_chat_space_runs_pi_without_tools_and_keeps_its_conversations() {
+    let e = env().await;
+    e.app.store.create("site", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    let mut a = ws(&addr, "/api/chat/agent?chat=new", &e.key).await;
+    let hello = next_text(&mut a, |v| v["type"] == "hello").await;
+    let args = hello["args"].as_str().unwrap();
+    for flag in [
+        "--mode rpc",
+        "--no-tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-approve",
+    ] {
+        assert!(args.contains(flag), "{flag} missing: {args}");
+    }
+    assert!(
+        args.ends_with(&format!("--system-prompt {}", agent::CHAT_PROMPT)),
+        "{args}"
+    );
+    assert!(agent::CHAT_PROMPT.len() < 250 && !agent::CHAT_PROMPT.contains('"'));
+    assert!(
+        hello["agent"]
+            .as_str()
+            .unwrap()
+            .ends_with("/state/projects/_chat/pi-agent")
+    );
+    // A project's Pi keeps its tools and what it loads by itself.
+    let mut p = ws(&addr, "/api/projects/site/agent", &e.key).await;
+    let hello = next_text(&mut p, |v| v["type"] == "hello").await;
+    let args = hello["args"].as_str().unwrap();
+    assert!(
+        args.contains("--mode rpc") && !args.contains("--no-") && !args.contains("--system-prompt"),
+        "{args}"
+    );
+
+    // Its conversations are listed, named and deleted at its own addresses.
+    let uri = "/api/chat/sessions";
+    let (s, _, body) = call(&e.app, get(uri, Some(&e.key))).await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, "[]"));
+    assert_eq!(
+        call(&e.app, get(uri, None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let dir = e.app.store.agent_dir(CHAT).join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = "2026-01-01T10-00-00-000Z_a.jsonl";
+    let record =
+        r#"{"type":"message","id":"0a0b0c0d","message":{"role":"user","content":"hello"}}"#;
+    std::fs::write(dir.join(file), record).unwrap();
+    let listed = || async {
+        let (_, _, body) = call(&e.app, get(uri, Some(&e.key))).await;
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let l = listed().await;
+    assert_eq!(
+        (&l[0]["first"], &l[0]["file"]),
+        (&json!("hello"), &json!(file))
+    );
+    assert_eq!(l[0]["name"], Value::Null);
+    let one = format!("{uri}/{file}");
+    let rename = |to: &str| send_json("PATCH", &one, &e.key, json!({"name": to}));
+    let (s, _, body) = call(&e.app, rename("  Greetings\n")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(listed().await[0]["name"], "Greetings");
+    for bad in ["", "  ", &"x".repeat(121)] {
+        assert_eq!(call(&e.app, rename(bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+    for missing in [
+        "2026-01-01T10-00-00-000Z_b.jsonl",
+        "..%2Fsettings.json",
+        "x.txt",
+    ] {
+        let at = format!("{uri}/{missing}");
+        let (s, _, _) = call(
+            &e.app,
+            send_json("PATCH", &at, &e.key, json!({"name": "x"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{missing}");
+        let (s, _, _) = call(&e.app, send_json("DELETE", &at, &e.key, json!({}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{missing}");
+    }
+    // A project's conversations are not reached through the chat space's addresses.
+    let theirs = e.app.store.agent_dir("site").join("sessions");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join(file), record).unwrap();
+
+    // One that an agent holds: that agent names it, and leaves it when it is deleted; at
+    // work, it is not deleted.
+    say(
+        &mut a,
+        &json!({"id": "o1", "type": "llmbox_open", "chat": file}).to_string(),
+    )
+    .await;
+    next_text(&mut a, |v| v["type"] == "llmbox_opened").await;
+    let (s, _, _) = call(&e.app, rename("By the agent")).await;
+    assert_eq!(s, StatusCode::OK);
+    let named = next_text(&mut a, |v| v["got"]["type"] == "set_session_name").await;
+    assert_eq!(named["got"]["name"], "By the agent");
+    say(&mut a, r#"{"id":"w1","type":"prompt","message":"go"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_start").await;
+    let delete = || send_json("DELETE", &one, &e.key, json!({}));
+    let (s, _, body) = call(&e.app, delete()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.starts_with("This chat is working"), "{body}");
+    say(&mut a, r#"{"id":"w2","type":"abort"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    let (s, _, body) = call(&e.app, delete()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    next_text(&mut a, |v| v["got"]["type"] == "new_session").await;
+    assert_eq!(listed().await, json!([]));
+    assert!(!dir.join(file).exists() && theirs.join(file).exists());
+}
+
+#[tokio::test]
+async fn the_chat_space_s_container_has_no_network_and_pi_no_tools_in_it() {
+    let (e, dir) = env_podman().await;
+    // Whatever the box lets projects have.
+    assert!(e.app.permissions.allows(Permission::Internet));
+    let addr = serve(e.app.clone()).await;
+    let mut a = ws(&addr, "/api/chat/agent?chat=new", &e.key).await;
+    // The stand-in Podman runs nothing: Pi "ends" at once.
+    next_text(&mut a, |v| {
+        v["type"] == "llmbox_status" && v["pi"] == "exited"
+    })
+    .await;
+    let log = std::fs::read_to_string(dir.join("log")).unwrap();
+    let run = log.lines().find(|l| l.starts_with("run ")).expect(&log);
+    assert!(run.contains("--name llmbox-_chat "), "{run}");
+    assert!(run.contains("--network none "), "{run}");
+    assert!(
+        run.contains("--memory 2048m") && run.contains("--pids-limit 256"),
+        "{run}"
+    );
+    let exec = log.lines().find(|l| l.starts_with("exec ")).expect(&log);
+    assert!(exec.contains(" llmbox-_chat "), "{exec}");
+    for flag in ["--no-tools", "--no-context-files", "--no-extensions"] {
+        assert!(exec.contains(flag), "{flag} missing: {exec}");
+    }
+    let (_, _, body) = call(&e.app, get("/api/projects", Some(&e.key))).await;
+    assert_eq!(body, "[]");
+}

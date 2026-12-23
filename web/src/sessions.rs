@@ -114,6 +114,68 @@ pub fn list(dir: &Path, cwd: &str) -> io::Result<Vec<Session>> {
     Ok(out)
 }
 
+/// A name a person gives a conversation: one line of 1 to 120 characters.
+pub fn checked_name(name: &str) -> Result<String, String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err("a conversation's name is 1 to 120 characters".to_string());
+    }
+    Ok(name)
+}
+
+/// Names a conversation no Pi holds, as Pi does it: one more record at the end of its file,
+/// a `session_info` that follows the last record. (One a Pi holds is named by that Pi, which
+/// keeps the end of the file in its memory.)
+pub fn rename(dir: &Path, file: &str, name: &str) -> io::Result<()> {
+    if !valid_file(file) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let path = dir.join(file);
+    let text = std::fs::read_to_string(&path)?;
+    let last = text
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] != "session")
+        .map_or(Value::Null, |v| v["id"].clone());
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    // Pi's ids are 8 hexadecimal digits, each once in a file.
+    let mut id = format!("{:08x}", now.subsec_nanos() ^ (now.as_secs() as u32));
+    while text.contains(&format!(r#""id":"{id}""#)) {
+        id = format!(
+            "{:08x}",
+            u32::from_str_radix(&id, 16).unwrap_or(0).wrapping_add(1)
+        );
+    }
+    let (s, ms) = (now.as_secs(), now.subsec_millis());
+    let timestamp = format!(
+        "{}T{:02}:{:02}:{:02}.{ms:03}Z",
+        crate::backup::date(s),
+        s / 3600 % 24,
+        s / 60 % 60,
+        s % 60
+    );
+    let entry = serde_json::json!({"type": "session_info", "id": id, "parentId": last,
+        "timestamp": timestamp, "name": name});
+    let gap = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
+    io::Write::write_all(&mut f, format!("{gap}{entry}\n").as_bytes())
+}
+
+/// Removes a conversation for good.
+pub fn delete(dir: &Path, file: &str) -> io::Result<()> {
+    if !valid_file(file) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    std::fs::remove_file(dir.join(file))
+}
+
 /// After the project's folder moved (a rename with the local runtime): the conversations held
 /// in `from` are rewritten to say `to`, or Pi would refuse to reopen them.
 pub fn move_cwd(dir: &Path, from: &str, to: &str) -> io::Result<()> {
@@ -173,6 +235,46 @@ mod tests {
             "no temp file left"
         );
         move_cwd(&dir.path().join("missing"), "/old", "/new").unwrap();
+    }
+
+    #[test]
+    fn a_conversation_is_named_and_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let file = "2026-01-01T10-00-00-000Z_a.jsonl";
+        std::fs::write(
+            t.path().join(file),
+            concat!(
+                r#"{"type":"session","version":3,"id":"a","timestamp":"t","cwd":"/work"}"#,
+                "\n",
+                r#"{"type":"message","id":"0a0b0c0d","parentId":null,"message":{"role":"user","content":"hi"}}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(checked_name("  Bread \n at 70%  ").unwrap(), "Bread at 70%");
+        assert!(checked_name(" \n ").is_err() && checked_name(&"x".repeat(121)).is_err());
+        rename(t.path(), file, "Bread").unwrap();
+        rename(t.path(), file, "Bread \"two\"").unwrap();
+        let l = list(t.path(), "/work").unwrap();
+        assert_eq!(l[0].name.as_deref(), Some("Bread \"two\""));
+        assert_eq!((l[0].first.as_str(), l[0].messages), ("hi", 1));
+        let text = std::fs::read_to_string(t.path().join(file)).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), 4, "one line each: {text}");
+        // Each follows the record before it, as Pi's own do, with an id of its own.
+        assert_eq!(records[2]["parentId"], "0a0b0c0d");
+        assert_eq!(records[3]["parentId"], records[2]["id"]);
+        assert_ne!(records[3]["id"], records[2]["id"]);
+        assert_eq!(records[2]["id"].as_str().unwrap().len(), 8);
+        let stamp = records[2]["timestamp"].as_str().unwrap();
+        assert!(stamp.len() == 24 && stamp.ends_with('Z'), "{stamp}");
+        for bad in ["../x.jsonl", "missing.jsonl"] {
+            assert!(rename(t.path(), bad, "x").is_err() && delete(t.path(), bad).is_err());
+        }
+        delete(t.path(), file).unwrap();
+        assert!(list(t.path(), "/work").unwrap().is_empty());
     }
 
     #[test]

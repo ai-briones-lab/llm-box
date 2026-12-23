@@ -38,7 +38,7 @@ use crate::{
     agent::Agents,
     auth::Keys,
     permissions::{Permission, Permissions},
-    projects::{Settings, Store},
+    projects::{CHAT, Settings, Store},
     runtime::{Podman, Runtime},
 };
 
@@ -290,6 +290,13 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/projects/{name}/use", get(project_use))
         .route("/api/projects/{name}/backup", get(backup_project))
         .route("/api/restore", get(restore_info).post(restore_project))
+        // The chat space (`projects::CHAT`): conversations and their agents, nothing else.
+        .route("/api/chat/sessions", get(list_chats))
+        .route(
+            "/api/chat/sessions/{file}",
+            axum::routing::patch(rename_chat).delete(delete_chat),
+        )
+        .route("/api/chat/agent", get(chat_socket))
         .route("/api/use", get(box_use))
         .route("/api/limits", get(limits_info))
         .route("/api/models", get(list_models))
@@ -927,7 +934,8 @@ async fn list_models(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-/// Projects whose agent is using the model right now.
+/// Projects whose agent is using the model right now; the chat space is among them by its
+/// own name, which is no project's (the page knows it).
 fn busy_projects(app: &App) -> Vec<String> {
     let mut busy: Vec<String> = app
         .agents
@@ -979,8 +987,18 @@ async fn set_model(State(app): State<Arc<App>>, Json(choice): Json<ModelChoice>)
             format!(
                 "{} working with the model: wait until it is done, or stop it, then choose again.",
                 match busy.as_slice() {
+                    [one] if one == CHAT => "A chat is".to_string(),
                     [one] => format!("Project {one} is"),
-                    _ => format!("Projects {} are", busy.join(", ")),
+                    _ => format!(
+                        "{} are",
+                        busy.iter()
+                            .map(|b| match b.as_str() {
+                                CHAT => "a chat".to_string(),
+                                name => format!("project {name}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                 }
             ),
         );
@@ -1031,15 +1049,80 @@ async fn list_sessions(State(app): State<Arc<App>>, Path(name): Path<String>) ->
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
-    let dir = app.store.agent_dir(&name).join("sessions");
-    let cwd = match app.runtime.work_dir(&app.store, &name) {
+    sessions_of(&app, &name).await
+}
+
+/// The conversations of the chat space, as a project's are listed.
+async fn list_chats(State(app): State<Arc<App>>) -> Response {
+    sessions_of(&app, CHAT).await
+}
+
+/// Gives a conversation of the chat space a name of the person's own, shown in place of its
+/// first words. One that an agent holds is named by that agent (Pi tells its pages).
+async fn rename_chat(
+    State(app): State<Arc<App>>,
+    Path(file): Path<String>,
+    Json(to): Json<NewName>,
+) -> Response {
+    let name = match sessions::checked_name(&to.name) {
+        Ok(n) => n,
+        Err(e) => return text(StatusCode::BAD_REQUEST, e),
+    };
+    let dir = app.store.agent_dir(CHAT).join("sessions");
+    if !sessions::valid_file(&file) || !dir.join(&file).is_file() {
+        return text(StatusCode::NOT_FOUND, "no such conversation");
+    }
+    match app.agents.holder(CHAT, &file) {
+        Some(agent) => agent.name(&name),
+        None => {
+            if let Err(e) = sessions::rename(&dir, &file, &name) {
+                return io_error(e);
+            }
+        }
+    }
+    Json(json!({"file": file, "name": name})).into_response()
+}
+
+/// Deletes a conversation of the chat space for good. Refused while it is at work; an agent
+/// that holds it goes to a new conversation, and its pages with it.
+async fn delete_chat(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response {
+    if !sessions::valid_file(&file) {
+        return text(StatusCode::NOT_FOUND, "no such conversation");
+    }
+    let holder = app.agents.holder(CHAT, &file);
+    if let Some(agent) = &holder {
+        if agent.busy() {
+            return text(
+                StatusCode::CONFLICT,
+                "This chat is working: wait until it is done, or stop it, then delete it.",
+            );
+        }
+        agent.leave();
+    }
+    match sessions::delete(&app.store.agent_dir(CHAT).join("sessions"), &file) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        // Opened and never written to: gone with the agent's leaving it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && holder.is_some() => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            text(StatusCode::NOT_FOUND, "no such conversation")
+        }
+        Err(e) => io_error(e),
+    }
+}
+
+/// The conversations of a project, or of the chat space: the caller has checked which.
+async fn sessions_of(app: &Arc<App>, name: &str) -> Response {
+    let dir = app.store.agent_dir(name).join("sessions");
+    let cwd = match app.runtime.work_dir(&app.store, name) {
         Ok(c) => c,
         Err(e) => return io_error(e),
     };
     match tokio::task::spawn_blocking(move || sessions::list(&dir, &cwd)).await {
         Ok(Ok(list)) => {
             // `working`: an agent of the project is at work in that conversation right now.
-            let chats = app.agents.chats(&app, &name);
+            let chats = app.agents.chats(app, name);
             let working = |file: &serde_json::Value| {
                 chats["chats"]
                     .as_array()
@@ -1184,6 +1267,20 @@ async fn agent_socket(
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
+    agent_link(app, name, q, ws)
+}
+
+/// The same for the chat space: its agents are Pi without tools (`agent::chat_flags`).
+async fn chat_socket(
+    State(app): State<Arc<App>>,
+    Query(q): Query<ChatQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    agent_link(app, CHAT.to_string(), q, ws)
+}
+
+/// A page's socket on the agents of a project or of the chat space: the caller has checked which.
+fn agent_link(app: Arc<App>, name: String, q: ChatQuery, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| async move {
         let (mut tx, mut rx) = socket.split();
         let first = match q.chat.as_deref().filter(|c| !c.is_empty()) {
@@ -1242,7 +1339,7 @@ async fn agent_socket(
                                 None => Err("no conversation is open here: open one from the list".to_string()),
                                 Some((agent, _)) => match (agent::switch_target(&t), agent::starts_work(&t)) {
                                     (Some(f), _) if app.agents.held_elsewhere(&name, &f, agent) =>
-                                        Err("this conversation is open in another agent of the project: open it from the list".to_string()),
+                                        Err("this conversation is open in another agent: open it from the list".to_string()),
                                     (_, Some(_)) => match app.agents.claim_work(&app, &name, agent) {
                                         Ok(()) => agent.send(&t).await,
                                         Err(e) => Err(e),

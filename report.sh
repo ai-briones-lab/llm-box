@@ -100,6 +100,17 @@ service_part() {
     line models "the router does not answer on $URL"
   fi
   [ -r "$INI" ] && line presets "$(grep -oE '^\[[^]*]+\]|^hf-repo *= *.*' "$INI" | sed 's/^hf-repo *= *//' | paste -sd' ' | cut -c1-150)"
+  local contexts; contexts=$(contexts_line)
+  [ -z "$contexts" ] || line context "$contexts"
+}
+
+# The context of each model of models.ini (llm-box context), "light" with the lighter context memory.
+contexts_line() {
+  awk '/^\[/ { name = $0; sub(/[ \t\r]+$/, "", name); gsub(/^\[|\]$/, "", name); if (name != "*") order[++n] = name; next }
+       name != "" && /^[ \t]*(c|ctx-size)[ \t]*=/ { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t\r]+$/, ""); c[name] = $0; next }
+       name != "" && /^[ \t]*(ctk|ctv|cache-type-[kv])[ \t]*=/ { light[name] = 1 }
+       END { for (i = 1; i <= n; i++) printf "%s%s %s%s", (i > 1 ? ", " : ""), order[i],
+               (order[i] in c ? c[order[i]] : "not set"), (order[i] in light ? " light" : "") }' "$INI" 2>/dev/null | cut -c1-150
 }
 
 agent_part() {

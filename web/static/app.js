@@ -184,14 +184,15 @@ function shortDate(secs) {
 // The list is drawn again only when what it shows has changed: the page asks the server every
 // 15 seconds, and a list rebuilt under the pointer or the keyboard would lose its place.
 let drawnProjects = '';
-function renderProjects() {
+function renderProjects(force) {
   renderTitle();
   renderChats();
   if (!state.current && !chat.project) renderWelcome();
-  const now = JSON.stringify([state.projects, state.current, state.sessionFile, state.busy, state.working, state.chats, [...state.unfolded], state.sessions]);
+  const list = $('project-list');
+  if (!force && typingName(list)) return;
+  const now = JSON.stringify([state.projects, state.current, state.sessionFile, state.busy, state.working, state.chats, [...state.unfolded], state.sessions, chatList.acting]);
   if (now === drawnProjects) return;
   drawnProjects = now;
-  const list = $('project-list');
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
   list.replaceChildren(...state.projects.map(projectItem));
   $('no-projects').hidden = state.projects.length > 0;
@@ -253,35 +254,20 @@ function convItems(p) {
   const here = p.name === state.current;
   const items = state.sessions[p.name];
   const out = [];
-  // Each conversation at work has an agent of its own: the open project's as the server says at
-  // each change, the others' as its list last said.
-  const atWork = (it) => (here ? state.chats.some((c) => c.working && c.file === it.file) : !!it.working);
-  const row = (b, current, working) => {
-    b.type = 'button';
-    if (current) b.setAttribute('aria-current', 'true');
-    if (working) b.append(workingMark());
-    const li = el('li');
-    li.append(b);
-    out.push(li);
-  };
   if (!items) out.push(el('li', 'side-note', 'Loading…'));
-  for (const it of items || []) {
-    const current = here && it.file === state.sessionFile;
-    const working = (current && state.busy) || atWork(it);
-    const b = el('button', 'conv');
-    b.dataset.key = `c:${p.name}:${it.file}`;
-    b.append(el('span', 't', convTitle(it)));
-    if (!working) b.append(el('span', 'when', shortDate(it.modified)));
-    b.addEventListener('click', () => openConversation(p.name, it.file));
-    row(b, current, working);
-  }
+  for (const it of items || []) out.push(convRow(p.name, it));
   // A conversation without a message yet is not in the server's list: it is this line.
   const fresh = here && !!state.sessionFile && !currentConv();
   const add = el('button', 'conv add');
+  add.type = 'button';
   add.dataset.key = 'n:' + p.name;
   add.append(icon('plus', true), el('span', 't', 'New conversation'));
+  if (fresh) add.setAttribute('aria-current', 'true');
+  if (fresh && state.busy) add.append(workingMark());
   add.addEventListener('click', () => openConversation(p.name, null));
-  row(add, fresh, fresh && state.busy);
+  const li = el('li');
+  li.append(add);
+  out.push(li);
   return out;
 }
 
@@ -459,9 +445,12 @@ $('mode-chat').addEventListener('click', () => enterChat(null));
 $('mode-code').addEventListener('click', () => enterCode());
 $('new-chat').addEventListener('click', () => openConversation(CHAT, null));
 
-// The chats, the most recent first, under the day they last changed. Each can be renamed and
-// deleted from its row: `acting` is the one being renamed or asked about, { file, what }.
+// The chats, the most recent first, under the day they last changed. A chat, like a project's
+// conversation, can be renamed and deleted from its row (`convRow`): `acting` is the one being
+// renamed or asked about, { space, file, what }, where space is CHAT or the project's name.
 const chatList = { acting: null };
+// A name being typed is not drawn over when the list changes under it.
+const typingName = (list) => !!chatList.acting && chatList.acting.what === 'rename' && !!list.querySelector('input.field');
 let drawnChats = '';
 function chatGroup(secs) {
   const d = new Date(secs * 1000), now = new Date();
@@ -488,13 +477,11 @@ function renderChats(force) {
   if (state.mode !== 'chat') return;
   const listed = state.sessions[CHAT];
   const items = listed && [...unlistedChats(listed), ...listed];
-  const act = chatList.acting;
-  // A name being typed is not drawn over when the list changes under it.
-  if (!force && act && act.what === 'rename' && $('chat-list').querySelector('input')) return;
-  const now = JSON.stringify([items && items.map((it) => ({ ...it, modified: it.unlisted ? 0 : it.modified })), state.sessionFile, state.busy, state.chats, act, new Date().toDateString()]);
+  const list = $('chat-list');
+  if (!force && typingName(list)) return;
+  const now = JSON.stringify([items && items.map((it) => ({ ...it, modified: it.unlisted ? 0 : it.modified })), state.sessionFile, state.busy, state.chats, chatList.acting, new Date().toDateString()]);
   if (now === drawnChats) return;
   drawnChats = now;
-  const list = $('chat-list');
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
   const out = [];
   if (!items) out.push(el('p', 'side-note', 'Loading…'));
@@ -507,27 +494,40 @@ function renderChats(force) {
       ul = el('ul', 'tree');
       out.push(el('div', 'side-label', g), ul);
     }
-    ul.append(chatItem(it, act && act.file === it.file ? act.what : null));
+    ul.append(convRow(CHAT, it));
   }
   list.replaceChildren(...out);
   const again = focused && [...list.querySelectorAll('[data-key]')].find((e) => e.dataset.key === focused);
   if (again) again.focus();
 }
-function chatAct(file, what) {
-  chatList.acting = what ? { file, what } : null;
-  renderChats(true);
-  const list = $('chat-list');
-  const to = what === 'rename' ? list.querySelector('input')
-    : [...list.querySelectorAll('[data-key]')].find((e) => e.dataset.key === (what ? 'n:' : 'c:') + file);
+// Starts (what: 'rename' or 'delete') or ends (null) what is done to a conversation in its row.
+function convAct(space, file, what) {
+  chatList.acting = what ? { space, file, what } : null;
+  return drawConvs(space, what === 'rename' ? 'r:' : what ? 'n:' : 'c:', file);
+}
+// Draws the list a conversation is in again, and puts the keyboard on one part of its row.
+function drawConvs(space, key, file) {
+  const list = $(space === CHAT ? 'chat-list' : 'project-list');
+  if (space === CHAT) renderChats(true); else renderProjects(true);
+  const to = [...list.querySelectorAll('[data-key]')].find((e) => e.dataset.key === key + convKey(space, file));
   if (to) { to.focus(); if (to.select) to.select(); }
 }
-function chatItem(it, what) {
-  const current = it.file === state.sessionFile;
+const convKey = (space, file) => (space === CHAT ? file : `${space}:${file}`);
+// The row of a chat (space: CHAT) or of a project's conversation (space: its name): its name,
+// which opens it, then a pen and a bin; or its name being typed; or the question before it goes.
+function convRow(space, it) {
+  const inChat = space === CHAT;
+  const word = inChat ? 'chat' : 'conversation';
+  const url = `${spaceUrl(space)}/sessions/${encodeURIComponent(it.file)}`;
+  const act = chatList.acting;
+  const what = act && act.space === space && act.file === it.file ? act.what : null;
+  const here = space === state.current;
+  const current = here && it.file === state.sessionFile;
   const li = el('li', 'chat-row' + (current ? ' current' : ''));
   const button = (cls, key, label, text) => {
     const b = el('button', cls, text);
     b.type = 'button';
-    b.dataset.key = key + it.file;
+    b.dataset.key = key + convKey(space, it.file);
     if (label) { b.title = label; b.setAttribute('aria-label', `${label}: ${convTitle(it)}`); }
     return b;
   };
@@ -535,8 +535,8 @@ function chatItem(it, what) {
     const input = el('input', 'field');
     input.value = convTitle(it);
     input.maxLength = 120;
-    input.dataset.key = 'r:' + it.file;
-    input.setAttribute('aria-label', 'Name of the chat (Enter to keep it, Esc to leave it as it was)');
+    input.dataset.key = 'r:' + convKey(space, it.file);
+    input.setAttribute('aria-label', `Name of the ${word} (Enter to keep it, Esc to leave it as it was)`);
     let done = false;
     const end = async (keep) => {
       if (done) return;
@@ -544,13 +544,13 @@ function chatItem(it, what) {
       const name = input.value.trim();
       if (keep && name && name !== convTitle(it)) {
         try {
-          await api(`${spaceUrl(CHAT)}/sessions/${encodeURIComponent(it.file)}`, { method: 'PATCH', json: { name } });
+          await api(url, { method: 'PATCH', json: { name } });
           // Shown at once; the server's list says the same a moment later.
           it.name = name;
-        } catch (e) { sysLine(`The chat was not renamed: ${e.message}`, true); }
+        } catch (e) { sysLine(`The ${word} was not renamed: ${e.message}`, true); }
       }
-      chatAct(it.file, null);
-      loadSessions(CHAT);
+      convAct(space, it.file, null);
+      loadSessions(space);
     };
     input.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') { ev.preventDefault(); end(true); }
@@ -566,40 +566,43 @@ function chatItem(it, what) {
     const no = button('btn small', 'n:', null, 'Keep');
     yes.addEventListener('click', async () => {
       yes.disabled = true;
-      try { await api(`${spaceUrl(CHAT)}/sessions/${encodeURIComponent(it.file)}`, { method: 'DELETE' }); }
-      catch (e) { sysLine(`The chat was not deleted: ${e.message}`, true); }
+      try { await api(url, { method: 'DELETE' }); }
+      catch (e) { sysLine(`The ${word} was not deleted: ${e.message}`, true); }
       chatList.acting = null;
-      await loadSessions(CHAT);
-      renderChats(true);
+      await loadSessions(space);
+      drawConvs(space, 'c:', it.file);
     });
-    no.addEventListener('click', () => chatAct(it.file, null));
+    no.addEventListener('click', () => convAct(space, it.file, null));
     li.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); chatAct(it.file, null); }
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); convAct(space, it.file, null); }
     });
-    const ask = el('span', 'ask', 'Delete this chat?');
+    // Under a project the row is narrow: the short question, whole.
+    const ask = el('span', 'ask', inChat ? 'Delete this chat?' : 'Delete it?');
     ask.title = convTitle(it);
     li.append(ask, yes, no);
     return li;
   }
-  const working = (current && state.busy) || state.chats.some((c) => c.working && c.file === it.file);
+  // Each conversation at work has an agent of its own: the open space's as the server says at
+  // each change, another project's as its list last said.
+  const working = (current && state.busy) || (here ? state.chats.some((c) => c.working && c.file === it.file) : !!it.working);
   const open = button('conv', 'c:');
   open.append(el('span', 't', convTitle(it)));
   open.title = convTitle(it);
   if (current) open.setAttribute('aria-current', 'true');
   if (working) {
     const mark = workingMark();
-    mark.setAttribute('aria-label', 'The model is answering');
+    if (inChat) mark.setAttribute('aria-label', 'The model is answering');
     open.append(mark);
-  }
-  open.addEventListener('click', () => openConversation(CHAT, it.file));
+  } else if (!inChat) open.append(el('span', 'when', shortDate(it.modified)));
+  open.addEventListener('click', () => openConversation(space, it.file));
   li.append(open);
   if (it.unlisted) return li;
   const pen = button('ghost', 'e:', 'Rename');
   pen.append(icon('pen', true));
-  pen.addEventListener('click', () => chatAct(it.file, 'rename'));
+  pen.addEventListener('click', () => convAct(space, it.file, 'rename'));
   const bin = button('ghost', 'd:', 'Delete');
   bin.append(icon('trash', true));
-  bin.addEventListener('click', () => chatAct(it.file, 'delete'));
+  bin.addEventListener('click', () => convAct(space, it.file, 'delete'));
   li.append(pen, bin);
   return li;
 }

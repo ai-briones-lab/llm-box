@@ -1761,6 +1761,123 @@ async fn what_is_installed_in_a_project_outlives_a_change_of_its_settings() {
 
 mod backup;
 
+#[tokio::test]
+async fn a_project_s_conversations_are_named_and_deleted_like_the_chats() {
+    let e = env().await;
+    for p in ["site", "other"] {
+        e.app.store.create(p, Settings::default()).unwrap();
+    }
+    let addr = serve(e.app.clone()).await;
+    let file = "2026-01-01T10-00-00-000Z_a.jsonl";
+    let theirs = "2026-01-02T10-00-00-000Z_b.jsonl";
+    let record =
+        r#"{"type":"message","id":"0a0b0c0d","message":{"role":"user","content":"hello"}}"#;
+    let sessions = |space: &str| e.app.store.agent_dir(space).join("sessions");
+    for (space, f) in [("site", file), ("other", theirs), (CHAT, theirs)] {
+        std::fs::create_dir_all(sessions(space)).unwrap();
+        std::fs::write(sessions(space).join(f), record).unwrap();
+    }
+    let at = |project: &str, f: &str| format!("/api/projects/{project}/sessions/{f}");
+    let rename = |uri: &str, to: &str| send_json("PATCH", uri, &e.key, json!({"name": to}));
+    let delete = |uri: &str| send_json("DELETE", uri, &e.key, json!({}));
+    let (app, key) = (&e.app, &e.key);
+    let listed = |project: &'static str| async move {
+        let uri = format!("/api/projects/{project}/sessions");
+        let (_, _, body) = call(app, get(&uri, Some(key))).await;
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let one = at("site", file);
+
+    // Named: the list says it; a name that is none is refused.
+    let (s, _, body) = call(&e.app, rename(&one, "  Greetings\n")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(listed("site").await[0]["name"], "Greetings");
+    for bad in ["", "  ", &"x".repeat(121)] {
+        assert_eq!(
+            call(&e.app, rename(&one, bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // Not without the key, and no permission of the projects' own stands in the way.
+    for req in [rename(&one, "x"), delete(&one)] {
+        let mut req = req;
+        req.headers_mut().remove("authorization");
+        assert_eq!(call(&e.app, req).await.0, StatusCode::UNAUTHORIZED);
+    }
+    permit(&e, "rename = off\ndelete = off\n");
+    let (s, _, body) = call(&e.app, rename(&one, "Still mine")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    permit(&e, "");
+
+    // Only a conversation of that project: no file name leaves its folder, another project's
+    // conversation and a chat are not reached, and neither is anything through a project
+    // that is none (the chat space among them).
+    std::fs::write(e.app.store.agent_dir("site").join("settings.jsonl"), "x").unwrap();
+    for (project, f) in [
+        ("site", "..%2Fsettings.jsonl"),
+        (
+            "site",
+            "..%2F..%2F..%2Fother%2Fpi-agent%2Fsessions%2F2026-01-02T10-00-00-000Z_b.jsonl",
+        ),
+        ("site", ".."),
+        ("site", "x.txt"),
+        ("site", "missing.jsonl"),
+        ("site", theirs),
+        (CHAT, theirs),
+        ("none", file),
+        ("..", file),
+    ] {
+        let uri = at(project, f);
+        let (s, _, body) = call(&e.app, rename(&uri, "x")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "PATCH {uri}: {body}");
+        let (s, _, body) = call(&e.app, delete(&uri)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "DELETE {uri}: {body}");
+    }
+    assert!(
+        e.app
+            .store
+            .agent_dir("site")
+            .join("settings.jsonl")
+            .exists()
+    );
+    for space in ["other", CHAT] {
+        assert_eq!(
+            std::fs::read_to_string(sessions(space).join(theirs)).unwrap(),
+            record,
+            "{space}"
+        );
+    }
+
+    // One that an agent holds: that agent names it, and leaves it when it is deleted; at
+    // work, it is not deleted.
+    let mut a = ws(&addr, "/api/projects/site/agent?chat=new", &e.key).await;
+    next_text(&mut a, |v| v["type"] == "hello").await;
+    say(
+        &mut a,
+        &json!({"id": "o1", "type": "llmbox_open", "chat": file}).to_string(),
+    )
+    .await;
+    next_text(&mut a, |v| v["type"] == "llmbox_opened").await;
+    let (s, _, _) = call(&e.app, rename(&one, "By the agent")).await;
+    assert_eq!(s, StatusCode::OK);
+    let named = next_text(&mut a, |v| v["got"]["type"] == "set_session_name").await;
+    assert_eq!(named["got"]["name"], "By the agent");
+    say(&mut a, r#"{"id":"w1","type":"prompt","message":"go"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_start").await;
+    let (s, _, body) = call(&e.app, delete(&one)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.starts_with("This conversation is working"), "{body}");
+    assert!(sessions("site").join(file).exists());
+    say(&mut a, r#"{"id":"w2","type":"abort"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    let (s, _, body) = call(&e.app, delete(&one)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    next_text(&mut a, |v| v["got"]["type"] == "new_session").await;
+    assert_eq!(listed("site").await, json!([]));
+    assert!(!sessions("site").join(file).exists());
+    assert_eq!(listed("other").await.as_array().unwrap().len(), 1);
+}
+
 /// Every address of a project, asked for the name of the chat space.
 fn project_addresses(key: &str, name: &str) -> Vec<Request<Body>> {
     let at = |rest: &str| format!("/api/projects/{name}{rest}");

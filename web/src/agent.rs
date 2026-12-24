@@ -22,7 +22,7 @@ use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
 };
 
-use crate::{App, llama, projects::CHAT, search, sessions};
+use crate::{App, chatfiles, llama, projects::CHAT, search, sessions};
 
 /// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused;
 /// the model is the box's, changed through PUT /api/model.
@@ -94,9 +94,10 @@ pub const CHAT_PROMPT: &str = "You are a helpful assistant running on the user's
 /// would find and load by itself (extensions, MCP servers, skills, prompt templates, AGENTS.md
 /// and CLAUDE.md), and the short instructions above.
 ///
-/// With the online search (`search`): `tools` are the options that name its extension and
-/// its two tools, in place of `--no-tools`. Whether a message gets them is asked of the
-/// server by the extension before each answer.
+/// With the online search (`search`) or files and code (`chatfiles`): `tools` are the options
+/// that name the server's extension and its tools, in place of `--no-tools`; Pi's own tools
+/// stay out. Whether a message gets them is asked of the server by the extension before each
+/// answer.
 pub fn chat_flags(tools: Option<Vec<String>>) -> Vec<String> {
     let mut flags = tools.unwrap_or_else(|| vec!["--no-tools".to_string()]);
     flags.extend(
@@ -301,6 +302,11 @@ pub struct Agent {
     claimed: Mutex<Option<Instant>>,
     /// The online search of a chat: its switch, what one answer used, the addresses it may open.
     pub web: search::Conversation,
+    /// Pi was started with the tools for a chat's files (`chatfiles`): without them there
+    /// are none, whatever is asked.
+    pub files_loaded: bool,
+    /// The person's switch for files and code, as the last message said it.
+    files_on: AtomicBool,
 }
 
 impl Agent {
@@ -339,10 +345,16 @@ impl Agent {
         let mut v = check(text, &self.sessions_dir)?;
         if self.project == CHAT {
             self.web.user_wrote(&v);
+            // A message that does not say so has no files and no code.
+            if v["type"] == "prompt" {
+                self.files_on
+                    .store(v["files"].as_bool().unwrap_or(false), Ordering::SeqCst);
+            }
         }
-        // The page's own word on a message (the search switch), not Pi's.
+        // The page's own words on a message (its two switches), not Pi's.
         if let Some(o) = v.as_object_mut() {
             o.remove("search");
+            o.remove("files");
         }
         self.used();
         let _turn = self.turn.lock().await;
@@ -470,6 +482,11 @@ impl Agent {
 
     pub fn busy(&self) -> bool {
         self.running.load(Ordering::SeqCst) || self.compacting.load(Ordering::SeqCst)
+    }
+
+    /// Whether the person's last message left files and code switched on.
+    pub fn files_on(&self) -> bool {
+        self.files_on.load(Ordering::SeqCst)
     }
 
     pub fn knows(&self, model: &str) -> bool {
@@ -614,8 +631,9 @@ fn requeue(kind: &str, text: &str, queue_only: bool, id: &str) -> Value {
 /// Why an agent left unused was stopped, as its pages are told (they start it again when the
 /// person comes back, without a word of error).
 pub const UNUSED: &str = "stopped after a while without use";
-/// The same for a chat whose Pi goes because the online search was turned on or off.
-const RESTARTING: &str = "online search changed, restarting";
+/// The same for a chat whose Pi goes because the box turned the online search, or files and
+/// code, on or off.
+const RESTARTING: &str = "what the chats may use changed, restarting";
 
 /// The id of the server's own set_model commands; pages ignore responses to ids they did not send.
 pub const MODEL_CMD_ID: &str = "llmbox-model";
@@ -744,13 +762,13 @@ impl Agents {
             f => return Err(format!("'{f}' is not a conversation of this project")),
         };
         let mut map = self.running.lock().unwrap();
-        // A chat's Pi started before the online search was turned on (or off) is of no use
-        // any more once it rests: the conversation opens in a new one.
+        // A chat's Pi started before the online search, or files and code, was turned on (or
+        // off) is of no use any more once it rests: the conversation opens in a new one.
         if project == CHAT {
-            let offered = search::offered(app);
+            let offered = (search::offered(app), chatfiles::offered(app));
             if let Some(seats) = map.get_mut(project) {
                 seats.retain(|a| {
-                    let stale = a.web.loaded != offered && !a.working();
+                    let stale = (a.web.loaded, a.files_loaded) != offered && !a.working();
                     if stale {
                         *a.stopped_for.lock().unwrap() = Some(RESTARTING.to_string());
                         a.kill.notify_one();
@@ -834,6 +852,8 @@ impl Agents {
                     _ => None,
                 },
             ),
+            files_loaded: project == CHAT && chatfiles::offered(app),
+            files_on: AtomicBool::new(false),
         });
         map.entry(project.to_string())
             .or_default()
@@ -1052,8 +1072,13 @@ async fn run_pi(
         ("PI_OFFLINE".to_string(), "1".to_string()),
     ];
     if project == CHAT {
-        let tools = if agent.web.loaded {
-            let o = search::pi_options(&app.store.agent_dir(project), &agent_dir)?;
+        let tools = if agent.web.loaded || agent.files_loaded {
+            let o = search::pi_options(
+                &app.store.agent_dir(project),
+                &agent_dir,
+                agent.web.loaded,
+                agent.files_loaded,
+            )?;
             env.push(o.env);
             Some(o.flags)
         } else {

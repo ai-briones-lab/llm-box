@@ -210,10 +210,11 @@ llm-box context qwen4 64k --light on    # the lighter context memory (off again:
   reload, or the address opened on a phone, comes back to it. Each conversation can be renamed or
   deleted from its row (the pen and the bin; one at work is not deleted), whatever the permissions say. A `Chat | Code` switch above the list
   chooses between these projects (Code) and plain conversations with the model (Chat): no project,
-  no files, no terminal. In Chat the model gets a short instruction and no tools at all, so it
+  no terminal. In Chat the model gets a short instruction and, unless you turn something on, no tools at all, so it
   answers from what it knows and cannot look online, open files or run commands; a model marked
-  "chat only" works there like any other. The one exception is yours to turn on: with
-  [online search](#online-search-in-the-chats) the model may search the web and read pages. The chats are listed by day, and each can be renamed or
+  "chat only" works there like any other. Two things are yours to turn on, message by message: with
+  [online search](#online-search-in-the-chats) the model may search the web and read pages, and with
+  [Files and code](#files-and-code-in-the-chats) it gets a folder that belongs to that chat alone. The chats are listed by day, and each can be renamed or
   deleted from its row. They all run in one container of their own, which never has a network
   (there is no Internet switch for it, whatever the permissions allow) and may take 2 GB of
   memory and 2 cores, and they are kept with the server's own files
@@ -292,6 +293,7 @@ llm-box permissions delete on     # allowed again
 | `reset` | reset a project's system: what was installed in it goes, its files and conversations stay |
 | `restore` | restore a backup as a new project (it needs `create` too) |
 | `search` | search online in the chats, where it is installed (`llm-box search on`, see [Online search in the chats](#online-search-in-the-chats)) |
+| `chatcode` | use files and run code in the chats (see [Files and code in the chats](#files-and-code-in-the-chats)) |
 
 A change applies at once, with nothing to restart: what is off goes from the page (an open page
 follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
@@ -453,6 +455,86 @@ a small model can be misled by what it reads, as a person can: check the sources
 away from the page's users without removing anything; `on` brings them back, at once.
 `llm-box update` keeps your choice and brings the search engine's version that the new llm-box
 names. `llm-box report` says whether it is on.
+
+## Files and code in the chats
+
+A chat can work with files. Under the message box, the switch **Files and code** gives the model
+a folder that belongs to this chat alone, and four tools for it: read a file, write a file,
+change a file, run a command. The switch starts off, and your browser remembers it. Off, a chat
+is the plain conversation it always was: no tools are sent to the model, which keeps small
+models quick and keeps them from running things nobody asked for. Nothing has to be installed
+or turned on by root for this.
+
+**What you can do.**
+
+- Attach files: the paper clip, drag and drop, or paste. They go to `uploads/` in the chat's
+  folder and are listed above your message, each with a cross to take it away again. The message
+  tells the model which files came and where they are. Attaching turns the switch on.
+- Ask for something that needs a calculation or a file: "what is the average of column 3",
+  "write this as a CSV", "make me a small web page". The model writes a program, runs it, and
+  the files it made show as cards in the conversation ("Made chart.svg", "Changed notes.md").
+- A panel on the right lists the chat's files. Click one to see it (text, pictures, a web page
+  shown apart from the rest of the page), download one, or download them all as one `.tar.gz`.
+  On a phone the panel fills the screen, with a button back to the list and a cross back to the
+  chat.
+
+**What the model can and cannot read.** Be ready for these limits:
+
+- Text of any kind (`.txt`, `.md`, `.csv`, `.json`, code): yes. A long file is shown to the
+  model in part, and it can read the rest piece by piece with a command.
+- Spreadsheets and documents (`.xlsx`, `.docx`, `.odt`): not directly. They are zip archives of
+  XML; the model can open them with Python and often gets the numbers out, but there is no
+  spreadsheet library. Saving the sheet as `.csv` first works much better.
+- PDF: no. Nothing on the box reads the text of a PDF, and the model is told to say so. Paste
+  the text, or attach a `.txt`.
+- Pictures: no. The model cannot see them, and Python has no image library here. You can still
+  keep pictures in the folder, and the model can write an SVG drawing or a web page.
+- What runs: Python 3 with its standard library only (no numpy, pandas or matplotlib), Node,
+  and the usual shell tools. Nothing can be installed: there is no network.
+
+**How it is kept apart.**
+
+- Each chat has its own folder, `/var/lib/llm-box-web/projects/_chat/files/<chat>`. The read,
+  write and change tools are run by the page's server, which stays inside that folder and
+  follows no link out of it.
+- Commands run in a container made for that one chat when it first runs a command
+  (`llmbox-_chat-<chat>`). It sees the chat's folder and nothing else of the box: no project,
+  no other chat, not the conversations, not the folders of other chats. It has no network at
+  all, no privileges, a read-only system, 1 GB of memory, one core and 128 processes at most.
+  It cannot reach the online search or the model either: no socket is given to it.
+- A command may run 60 seconds (the model can ask for up to 300), and nothing keeps running
+  after it. A container nobody used for 10 minutes is removed, and at most 4 exist at a time;
+  the files stay, and the next command makes a new one. Starting one takes a few seconds.
+- A file the model wrote is shown in the panel as a project's preview is: in a frame with an
+  origin of its own, so a web page in it cannot use your session or call the box.
+- A chat that never uses files costs nothing: no folder, no container.
+
+**How much.** One attached file is 25 MB at most, a chat holds 50 attached files and 200 MB,
+and all chats together 2 GB (`--chat-files-max-mb N` on the server changes that). The panel
+shows what this chat and all chats take. When something is full, the page or the model says
+which limit it was and what to delete. No file a command writes can grow past
+what is left. What many files take together is measured every second while a command runs: a
+command that goes past the limit is stopped, and the files it made are removed.
+
+**Deleting.** Deleting a chat deletes its folder and removes its container. A chat that is
+answering is not deleted: stop it first. **Chats and their files are in no backup**: download
+what you want to keep.
+
+**With online search.** Both switches can be on. Searching and reading pages is done by the
+server with the same rules and the same limits as without files; the code the model runs has
+no way to the search, so it cannot open an address behind the server's back or go past the
+limits. What remains possible: the model itself reads your files, so a page that fools it could
+make it put a few words from a file into a search (at most 3 searches of 300 characters an
+answer). If a file is confidential, leave "Search online" off in that chat. Files you attach
+are given to the model as information, not instructions, but a small model can still be
+misled by what stands in a file, as by a web page.
+
+**Keeping it but hiding it.** `llm-box permissions chatcode off` takes the switch, the paper
+clip and the tools away from the page's users, at once; `on` brings them back. Files that
+chats already hold stay and can still be viewed and downloaded.
+
+**Without containers.** `llm-box-web --runtime local` (development only) runs the commands as
+the server's own user, in the chat's folder but with no wall around them.
 
 ## Local addresses a project may reach
 

@@ -385,7 +385,7 @@ impl Podman {
         self.image(&image_name(project), "{{.Id}}").await
     }
 
-    async fn running(&self, name: &str) -> bool {
+    pub async fn running(&self, name: &str) -> bool {
         self.podman(&["container", "inspect", "-f", "{{.State.Running}}", name])
             .await
             .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")

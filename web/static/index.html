@@ -41,6 +41,9 @@
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></symbol>
     <symbol id="i-code" viewBox="0 0 24 24"><path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12M10 11v5.5M14 11v5.5"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><path d="M19.5 11.5l-7.8 7.8a4.6 4.6 0 0 1-6.5-6.5l8.2-8.2a3.1 3.1 0 0 1 4.4 4.4l-8.1 8.1a1.6 1.6 0 0 1-2.3-2.3l7.4-7.4"/></symbol>
+    <symbol id="i-dl" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.2"/></symbol>
   </defs>
 </svg>
@@ -56,7 +59,7 @@
         <button type="button" class="ghost close-drawer" id="drawer-close" aria-label="Close the menu"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <div class="seg" role="group" aria-label="Mode">
-        <button type="button" id="mode-chat" data-mode-btn="chat" aria-pressed="false" title="Talk with the model: no project, no files, no tools"><svg class="i s" aria-hidden="true"><use href="#i-chat"/></svg>Chat</button>
+        <button type="button" id="mode-chat" data-mode-btn="chat" aria-pressed="false" title="Talk with the model: no project"><svg class="i s" aria-hidden="true"><use href="#i-chat"/></svg>Chat</button>
         <button type="button" id="mode-code" data-mode-btn="code" aria-pressed="true" title="Projects: an agent that reads and writes files and runs commands"><svg class="i s" aria-hidden="true"><use href="#i-code"/></svg>Code</button>
       </div>
       <button type="button" class="new-btn code-only" id="new-project" data-perm="create"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg>New project</button>
@@ -83,6 +86,7 @@
       </div>
       <button type="button" class="net-chip" id="net-chip" hidden title="This project can reach the Internet. Change it in the project options."><svg class="i s" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Internet on</span><span class="sr">, open the project options</span></button>
       <button type="button" class="ghost" id="theme-btn" aria-label="Switch between light and dark" title="Light / dark"><svg class="i" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
+      <button type="button" class="ghost chat-only files-btn" id="cf-btn" hidden aria-label="Show or hide the files of this chat" title="The files of this chat" aria-expanded="false" aria-controls="chat-panel"><svg class="i" aria-hidden="true"><use href="#i-folder"/></svg><span id="cf-count" class="count"></span></button>
       <button type="button" class="ghost code-only" id="panel-btn" hidden aria-label="Show or hide files, preview, terminal" title="Files, preview, terminal" aria-expanded="false" aria-controls="panel"><svg class="i" aria-hidden="true"><use href="#i-panel"/></svg></button>
     </header>
 
@@ -96,6 +100,8 @@
         <ul class="queued-list" id="queued" aria-label="Messages waiting for the agent" hidden></ul>
         <p id="model-note" class="strip" role="status" hidden></p>
         <form class="composer" id="composer">
+          <ul class="attached chat-only" id="attached" aria-label="Files attached to the next message" hidden></ul>
+          <p class="attach-note chat-only" id="attach-note" role="status" hidden></p>
           <label class="sr" for="input">Message</label>
           <textarea id="input" rows="2" placeholder="Open a project to write to its agent" disabled></textarea>
           <div class="tools">
@@ -116,6 +122,9 @@
               <svg class="i s dd" aria-hidden="true"><use href="#i-down"/></svg>
             </label>
             <button type="button" class="switch chat-only" role="switch" aria-checked="false" id="search-switch" hidden><span class="track" aria-hidden="true"></span><span class="switch-lbl">Search<span class="wide"> online</span></span></button>
+            <button type="button" class="switch chat-only" role="switch" aria-checked="false" id="files-switch" hidden><span class="track" aria-hidden="true"></span><span class="switch-lbl">Files<span class="wide"> and code</span></span></button>
+            <button type="button" class="ghost chat-only" id="attach-btn" hidden aria-label="Attach files" title="Attach files"><svg class="i" aria-hidden="true"><use href="#i-clip"/></svg></button>
+            <input type="file" id="attach-input" multiple hidden tabindex="-1" aria-hidden="true">
             <span class="grow"></span>
             <button type="button" class="usage" id="usage" hidden aria-expanded="false" aria-controls="usage-panel" title="What fills the model's context">
               <svg viewBox="0 0 20 20" aria-hidden="true"><circle class="ring-bg" cx="10" cy="10" r="7.5" fill="none" stroke-width="3"/><circle class="ring" id="usage-ring" cx="10" cy="10" r="7.5" fill="none" stroke-width="3" stroke-dasharray="0 47.1"/></svg>
@@ -186,6 +195,35 @@
     <!-- What the project, the box and the graphics card use now; asked for only while it is seen -->
     <div id="live" class="live" role="group" aria-labelledby="live-title" hidden>
       <h3 id="live-title"><svg class="i s" aria-hidden="true"><use href="#i-pulse"/></svg>Live use</h3>
+    </div>
+  </section>
+
+  <!-- Chat: the files of the open chat (what the person attached, what the model made).
+       Opens when the chat has files; a full-screen sheet on a phone. -->
+  <section class="panel chat-only" id="chat-panel" aria-label="The files of this chat">
+    <div class="panel-head cf-head">
+      <h2 id="cf-title"><svg class="i s" aria-hidden="true"><use href="#i-folder"/></svg>Files of this chat</h2>
+      <span class="grow"></span>
+      <a class="btn small" id="cf-all" hidden download title="Every file of this chat in one .tar.gz"><svg class="i s" aria-hidden="true"><use href="#i-dl"/></svg>Download all</a>
+      <button type="button" class="ghost" id="cf-refresh" aria-label="Refresh" title="Refresh"><svg class="i s" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      <button type="button" class="ghost" id="cf-close" aria-label="Close the files"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="tab-body" id="cf-body">
+      <ul id="cf-list" class="files cf-files"></ul>
+      <p id="cf-size" class="cf-size"></p>
+      <div id="cf-view" class="file-view cf-view" hidden>
+        <div class="bar">
+          <button type="button" id="cf-back" class="btn small"><svg class="i s" aria-hidden="true"><use href="#i-back"/></svg>All files</button>
+          <span id="cf-name" class="path"></span>
+          <a id="cf-dl" class="ghost" aria-label="Download this file" title="Download this file"><svg class="i s" aria-hidden="true"><use href="#i-dl"/></svg></a>
+          <button type="button" id="cf-del" class="ghost" aria-label="Delete this file" title="Delete this file"><svg class="i s" aria-hidden="true"><use href="#i-trash"/></svg></button>
+        </div>
+        <p id="cf-ask" class="cf-ask" hidden><span>Delete this file? It is in no backup.</span><button type="button" class="btn small danger" id="cf-del-yes">Delete</button><button type="button" class="btn small" id="cf-del-no">Keep</button></p>
+        <pre id="cf-text" tabindex="0" hidden></pre>
+        <div id="cf-img-box" class="cf-img" hidden><img id="cf-img" alt=""></div>
+        <iframe id="cf-frame" class="pv" sandbox="allow-scripts allow-forms allow-modals allow-popups" title="The file, shown apart from this page" hidden></iframe>
+        <p id="cf-other" class="panel-note" hidden></p>
+      </div>
     </div>
   </section>
 </div>

@@ -7,6 +7,7 @@ mod agent;
 mod auth;
 mod backup;
 mod boxmodel;
+mod chatfiles;
 mod limits;
 mod live;
 mod llama;
@@ -99,6 +100,9 @@ pub struct Args {
     /// (development and tests).
     #[arg(long)]
     search_socket: Option<PathBuf>,
+    /// What the files of all chats may take on the disk together, in MiB.
+    #[arg(long, default_value_t = 2048, value_parser = clap::value_parser!(u64).range(1..))]
+    chat_files_max_mb: u64,
     /// The largest backup the page may upload to restore a project, in MiB.
     #[arg(long, default_value_t = 10240)]
     restore_max_mb: u64,
@@ -152,6 +156,8 @@ pub struct App {
     pub restore_gate: tokio::sync::Mutex<()>,
     /// The search container of the chats, when root has turned the online search on.
     pub search: searchbox::SearchBox,
+    /// The folders of the chats and the containers their commands run in.
+    pub chatfiles: chatfiles::ChatFiles,
 }
 
 #[tokio::main]
@@ -171,6 +177,17 @@ async fn main() -> io::Result<()> {
         let app = app.clone();
         tokio::spawn(async move {
             let _ = app.search.ensure(&app.runtime).await;
+        });
+    }
+    {
+        // No container of a chat is in use yet; later, those unused for a while go.
+        let app = app.clone();
+        tokio::spawn(async move {
+            chatfiles::tidy(&app, true).await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                chatfiles::tidy(&app, false).await;
+            }
         });
     }
     if args.idle_minutes > 0 {
@@ -295,6 +312,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         },
         restore_gate: tokio::sync::Mutex::new(()),
         search,
+        chatfiles: chatfiles::ChatFiles::new(args.chat_files_max_mb),
     })
 }
 
@@ -331,6 +349,15 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/chat/agent", get(chat_socket))
         .route("/api/chat/search", get(chat_search))
         .route("/api/chat/search/start", post(start_chat_search))
+        // The folder of each chat (`chatfiles`): what it holds, files attached to it.
+        .route("/api/chat/files", get(chat_files_status))
+        .route("/api/chat/files/{chat}", get(list_chat_files))
+        .route("/api/chat/files/{chat}/upload", post(upload_chat_file))
+        .route(
+            "/api/chat/files/{chat}/file",
+            axum::routing::delete(delete_chat_file),
+        )
+        .route("/api/chat/files/{chat}/archive", get(chat_files_archive))
         .route("/api/use", get(box_use))
         .route("/api/limits", get(limits_info))
         .route("/api/models", get(list_models))
@@ -343,6 +370,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/static/{file}", get(static_file))
         .route("/view/{token}/{name}/", get(view_root))
         .route("/view/{token}/{name}/{*path}", get(view_file))
+        .route("/chatview/{token}/{chat}/{*path}", get(view_chat_file))
         .merge(api)
         .with_state(app)
 }
@@ -1100,8 +1128,73 @@ async fn rename_chat(
     rename_in(&app, CHAT, &file, &to.name)
 }
 
+/// With the chat go its folder and the container its commands ran in.
 async fn delete_chat(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response {
-    delete_in(&app, CHAT, &file)
+    let deleted = delete_in(&app, CHAT, &file);
+    if deleted.status() != StatusCode::NO_CONTENT {
+        return deleted;
+    }
+    to_the_end(async move {
+        match chatfiles::forget(&app, &file).await {
+            Ok(()) => deleted,
+            Err(e) => text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("The chat is deleted, but its files could not be removed: {e}"),
+            ),
+        }
+    })
+    .await
+}
+
+/// Whether the chats can use files and code, and what their folders hold: for the page's
+/// switch and its button to attach.
+async fn chat_files_status(State(app): State<Arc<App>>) -> Response {
+    Json(chatfiles::status(&app).await).into_response()
+}
+
+async fn list_chat_files(State(app): State<Arc<App>>, Path(chat): Path<String>) -> Response {
+    chatfiles::list(app, chat).await
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    #[serde(default)]
+    name: String,
+}
+
+async fn upload_chat_file(
+    State(app): State<Arc<App>>,
+    Path(chat): Path<String>,
+    Query(q): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    chatfiles::upload(app, chat, q.name, headers, body).await
+}
+
+async fn delete_chat_file(
+    State(app): State<Arc<App>>,
+    Path(chat): Path<String>,
+    Query(q): Query<FilesQuery>,
+) -> Response {
+    chatfiles::delete(app, chat, q.path).await
+}
+
+async fn chat_files_archive(State(app): State<Arc<App>>, Path(chat): Path<String>) -> Response {
+    chatfiles::archive(app, chat).await
+}
+
+#[derive(Deserialize)]
+struct ViewQuery {
+    download: Option<String>,
+}
+
+async fn view_chat_file(
+    State(app): State<Arc<App>>,
+    Path((token, chat, path)): Path<(String, String, String)>,
+    Query(q): Query<ViewQuery>,
+) -> Response {
+    chatfiles::view(&app, &token, &chat, &path, q.download.is_some()).await
 }
 
 /// A project's conversations are the person's own, as the chats are: no permission guards

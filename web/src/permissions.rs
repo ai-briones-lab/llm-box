@@ -50,6 +50,7 @@ permissions! {
     Reset "reset" "reset a project's system",
     Restore "restore" "restore a backup",
     Search "search" "search online in its chats",
+    ChatCode "chatcode" "use files and run code in its chats",
 }
 
 /// What the file says, as read at one moment.

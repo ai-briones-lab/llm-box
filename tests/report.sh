@@ -58,7 +58,7 @@ ok 'none allowed, and why' 'grep -q "^local  *the projects reach no local addres
 printf 'refused 192.168.1.5 is an address of this box\n' > "$WEB_ADDRESSES"; out=$("$R" 2>&1)
 ok 'what the helper refused is shown, and is a problem' 'grep -q "^local  *the projects reach no local address: refused 192.168.1.5 is an address of this box$" <<<"$out" && grep -q "local addresses given to projects are refused" <<<"$out"'
 rm "$WEB_ADDRESSES"
-export WEB_ACCOUNT="$t/account" WEB_FW="$t/fw"
+export WEB_ACCOUNT="$t/account" WEB_FW="$t/fw" WEB_SEARCH="$t/search"
 printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 0.0.0.0:9932 --projects /srv\n' > "$t/web.service"
 stub ss 'case "$*" in *":80"*) echo "LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"apache2\",pid=812,fd=4))" ;; *) echo "LISTEN 0 4096 0.0.0.0:9932 0.0.0.0:*" ;; esac'
 out=$("$R" 2>&1)
@@ -69,7 +69,11 @@ echo '    fib daddr type local tcp dport 80 redirect to :9932' > "$t/fw"
 out=$("$R" 2>&1)
 ok 'the account name is shown, never its hash' 'grep -q "account *team$" <<<"$out" && ! grep -q "SECRET" <<<"$out" && ! grep -q "nobody can sign in" <<<"$out"'
 ok 'port 80 sent to the page is said' 'grep -q "access *local network, port 80 and 9932, private addresses only" <<<"$out"'
-rm "$t/account" "$t/fw"
+ok 'online search is off unless root turned it on' 'grep -q "^search  *online search in the chats: off (sudo llm-box search on)$" <<<"$out"'
+printf '# on\nimage = docker.io/searxng/searxng:2026.1.2-abc@sha256:0123\n' > "$t/search"
+out=$("$R" 2>&1)
+ok 'turned on, it is said with the version of the search engine' 'grep -q "^search  *online search in the chats: on, searxng:2026.1.2-abc" <<<"$out"'
+rm "$t/account" "$t/fw" "$t/search"
 printf '[Service]\nExecStart=/usr/local/bin/llm-box-web --listen 127.0.0.1:9932\n' > "$t/web.service"
 stub systemctl 'case $1 in is-active) case $2 in llm-box-web*) echo failed ;; *) echo active ;; esac ;; is-enabled) echo enabled ;; esac'
 stub journalctl 'echo "llm-box-web: cannot bind 10.9.0.1:9932"'

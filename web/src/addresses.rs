@@ -143,6 +143,25 @@ pub fn rules(entries: &[String], internet: bool) -> Result<String, String> {
     Ok(t)
 }
 
+/// The table of the search container (`searchbox`): it reaches the web and pasta's DNS, and
+/// nothing else. Nothing private, of this machine or of the local network, on any port; of
+/// the rest, the two ports of the web only.
+pub const SEARCH_TABLE: &str = "llm_box_search";
+
+pub fn search_rules() -> String {
+    let t = SEARCH_TABLE;
+    let mut r = format!("table inet {t}\ndelete table inet {t}\ntable inet {t} {{\n");
+    r += "  chain output {\n    type filter hook output priority filter; policy accept;\n";
+    r += "    oifname \"lo\" accept\n";
+    r += &format!("    ip daddr {PASTA_DNS} meta l4proto {{ tcp, udp }} th dport 53 accept\n");
+    r += "    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } reject with icmpx admin-prohibited\n";
+    r += "    ip6 daddr { ::/128, ::1/128, ::ffff:0:0/96, 64:ff9b::/96, fc00::/7, fe80::/10, ff00::/8 } reject with icmpx admin-prohibited\n";
+    r += "    tcp dport { 80, 443 } accept\n";
+    r += "    reject with icmpx admin-prohibited\n";
+    r += "  }\n}\n";
+    r
+}
+
 /// The file the helper reads.
 pub fn union_file(store: &Store) -> PathBuf {
     store.state.join("addresses")

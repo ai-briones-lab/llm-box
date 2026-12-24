@@ -127,6 +127,7 @@ async function loadPermissions() {
   for (const e of document.querySelectorAll('[data-perm]')) e.toggleAttribute('hidden', !can(e.dataset.perm));
   $('model-name').hidden = can('model');
   if (!$('options').hidden) options.fill();
+  search.load();
 }
 
 // ---------- Projects and their conversations (the sidebar) ----------
@@ -367,14 +368,65 @@ function showMode(mode) {
   document.body.dataset.mode = mode;
   prefs.set('llmbox-mode', mode === 'chat' ? 'chat' : null);
   for (const b of document.querySelectorAll('[data-mode-btn]')) b.setAttribute('aria-pressed', String(b.dataset.modeBtn === mode));
-  $('under-hint').textContent = mode === 'chat'
-    ? 'Enter to send, Shift+Enter for a new line. Answers come from the model on your box.'
-    : 'Enter to send, Shift+Enter for a new line. While the agent works, a message waits its turn.';
+  underHint();
   $('stop-btn').setAttribute('aria-label', mode === 'chat' ? 'Stop the answer' : 'Stop the agent');
   $('queued').setAttribute('aria-label', mode === 'chat' ? 'Messages waiting for the model' : 'Messages waiting for the agent');
   placeholder();
   drawModels();
 }
+// The line under the composer. In a chat it also says why the search switch cannot be used.
+function underHint() {
+  const why = state.mode === 'chat' && search.info && search.info.offered && search.info.model_refusal;
+  $('under-hint').textContent = state.mode !== 'chat'
+    ? 'Enter to send, Shift+Enter for a new line. While the agent works, a message waits its turn.'
+    : why ? `No online search: ${why}.`
+      : search.on() ? 'Enter to send, Shift+Enter for a new line. Search is on: what the model searches for leaves this box.'
+        : 'Enter to send, Shift+Enter for a new line. Answers come from the model on your box.';
+}
+
+// ---------- Online search in the chats ----------
+// The box has it when whoever looks after it turned it on (sudo llm-box search on) and permits
+// it (llm-box permissions search). Then the switch shows: on, the model may search the web and
+// read pages for the next message; off, it answers from what it knows. The server decides
+// each time; the switch only says what the person wants, and this browser remembers it.
+const search = {
+  info: null,
+  async load() {
+    try { this.info = await api('/api/chat/search'); } catch (_) { return; }
+    this.draw();
+  },
+  // The box offers it and the model can use it.
+  usable() { return !!(this.info && this.info.offered && !this.info.model_refusal); },
+  wanted() { return prefs.get('llmbox-search') !== 'off'; },
+  on() { return this.usable() && this.wanted(); },
+  // What an empty chat says of it.
+  newChatText() {
+    const why = this.info && this.info.offered && this.info.model_refusal;
+    return this.usable()
+      ? 'Ask anything. The model on your box answers. With "Search online" on, it can search the web and read pages for its answer; it cannot open files or run commands.'
+      : `Ask anything. The model on your box answers from what it knows: here it cannot look online, open files or run commands.${why ? ` No online search: ${why}.` : ''}`;
+  },
+  draw() {
+    const said = state.mode === 'chat' && chat.empty && document.querySelector('#messages .empty-state p');
+    if (said) said.textContent = this.newChatText();
+    const b = $('search-switch');
+    const offered = !!(this.info && this.info.offered);
+    b.hidden = !offered;
+    if (offered) {
+      const why = this.info.model_refusal;
+      b.disabled = !!why;
+      b.setAttribute('aria-checked', String(this.on()));
+      b.title = why ? `${why}.`
+        : `The model may search the web and read pages for its answer (at most ${this.info.max_searches} searches and ${this.info.max_pages} pages an answer). The searches leave this box; the rest of the conversation does not.`;
+    }
+    underHint();
+  },
+};
+$('search-switch').addEventListener('click', () => {
+  prefs.set('llmbox-search', search.wanted() ? 'off' : null);
+  search.draw();
+});
+
 // want: the chat to open ({ file }); none: a new one.
 function enterChat(want) {
   if (state.mode === 'chat') return;
@@ -1178,6 +1230,7 @@ function boxModelChanged(id) {
   sysLine(state.mode === 'chat' ? `Model: ${id}, for the chats and for every project` : `Model for every project: ${id}`);
   loadModels();
   followLoading();
+  search.load();
   chat.send({ type: 'get_state' });
 }
 $('model-select').addEventListener('change', async () => {
@@ -1236,6 +1289,10 @@ const md = window.markdownit && window.DOMPurify
   : null;
 // Only links written out (https://…, www.…): a file name such as fizz.py is not a web address.
 if (md) md.linkify.set({ fuzzyLink: false });
+// An address without what does not change the page it names: the scheme, "www." and a last slash.
+function sameAddress(url) {
+  return String(url).trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/#.*$/, '').replace(/\/$/, '').toLowerCase();
+}
 function renderMarkdown(container, text) {
   if (!md) { renderText(container, text); return; }
   container.innerHTML = DOMPurify.sanitize(md.render(String(text)), {
@@ -1365,6 +1422,8 @@ const TOOLS = {
   edit: ['pen', 'Editing', 'Edited'],
   bash: ['term', 'Running', 'Ran'],
   grep: ['search', 'Searching for', 'Searched for'],
+  web_search: ['search', 'Searching online', 'Searched online'],
+  web_fetch: ['globe', 'Reading', 'Read'],
   find: ['search', 'Looking for', 'Looked for'],
   ls: ['folder', 'Listing', 'Listed'],
 };
@@ -1380,7 +1439,8 @@ const countLines = (text) => (text ? text.replace(/\n$/, '').split('\n').length 
 function toolOutcome(state, tool, args, text) {
   state.replaceChildren();
   const a = args && typeof args === 'object' ? args : {};
-  if (tool === 'read' && text) state.textContent = plural(countLines(text), 'line');
+  if (tool === 'web_search') { const n = (text.match(/^\d+\. /gm) || []).length; state.textContent = n ? plural(n, 'result') : 'nothing found'; }
+  else if (tool === 'read' && text) state.textContent = plural(countLines(text), 'line');
   else if (tool === 'write' && typeof a.content === 'string') state.textContent = plural(countLines(a.content), 'line');
   else if (tool === 'edit') {
     const edits = Array.isArray(a.edits) ? a.edits : [a];
@@ -1393,9 +1453,14 @@ function toolOutcome(state, tool, args, text) {
   }
 }
 
+// The site of an address as the model wrote it, for a line of status.
+function siteOf(url) {
+  const m = /^(?:https?:\/\/)?([^\/?#\s]+)/i.exec(String(url));
+  return (m ? m[1] : String(url)).replace(/^www\./, '').slice(0, 60);
+}
 function shortArgs(args) {
   if (!args || typeof args !== 'object') return '';
-  const v = args.path ?? args.command ?? args.pattern ?? args.file_path;
+  const v = args.path ?? args.command ?? args.pattern ?? args.file_path ?? args.query ?? args.url;
   if (v === undefined && !Object.keys(args).length) return '';
   const s = v !== undefined ? String(v) : JSON.stringify(args);
   return s.length > 90 ? s.slice(0, 90) + '…' : s;
@@ -1433,6 +1498,8 @@ const chat = {
   prompts: {},        // id of a message sent -> its text, until the agent took it
   warned: new Set(),  // the projects where this page has said that conversations at work share the files
   empty: true,        // the open conversation has no message yet
+  webSeen: null,      // once the conversation read something online: the addresses its searches and pages gave (a Set)
+  sources: [],        // the web pages the answer under way has read or was given by a search, each { title, url, read }
   note: null,         // something the server says once (the container was made anew), not yet under a loaded conversation
   noted: new Set(),   // the notes already shown there
 
@@ -1469,6 +1536,7 @@ const chat = {
     this.prompts = {};
     this.live = null;
     this.tools = {};
+    this.webSeen = null;
     this.replayFor = null;
     this.noAgent = false;
     this.want = rec.chat;
@@ -1715,17 +1783,18 @@ const chat = {
     messagesEl.replaceChildren();
     this.live = null;
     this.tools = {};
+    this.webSeen = null;
     this.empty = !messages.length;
     if (this.empty) {
       messagesEl.append(this.project === CHAT
-        ? emptyState('New chat', 'Ask anything. The model on your box answers from what it knows: here it cannot look online, open files or run commands.')
+        ? emptyState('New chat', search.newChatText())
         : emptyState('New conversation',
           `The agent works in the folder of ${this.project}: it reads and writes the files there and runs commands. Say what you want done.`));
     }
     for (const m of messages) {
       if (m.role === 'user') this.addUser(messageText(m.content));
       else if (m.role === 'assistant') this.addAssistant(m);
-      else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.toolName, { content: m.content }, m.isError, null);
+      else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.toolName, { content: m.content, details: m.details }, m.isError, null);
       else if (m.role === 'compactionSummary') messagesEl.append(this.summaryBlock(m.summary));
     }
     if (this.note) {
@@ -1739,6 +1808,7 @@ const chat = {
   addUser(text) {
     clearEmpty();
     this.empty = false;
+    this.sources = [];
     const box = el('div', 'user');
     box.append(el('p', null, text));
     messagesEl.append(box);
@@ -1752,7 +1822,7 @@ const chat = {
   addAssistant(m) {
     const box = el('div', 'agent');
     for (const block of m.content || []) {
-      if (block.type === 'text' && block.text) { const t = el('div', 'text'); renderMarkdown(t, block.text); box.append(t); }
+      if (block.type === 'text' && block.text) { const t = el('div', 'text'); renderMarkdown(t, block.text); this.tameLinks(t); box.append(t); }
       else if (block.type === 'thinking' && block.thinking) box.append(this.thinkBlock(block.thinking, false));
       else if (block.type === 'toolCall') box.append(this.toolBlock(block.id, block.name, block.arguments));
     }
@@ -1768,7 +1838,63 @@ const chat = {
       for (const old of body.querySelectorAll('.usage-line')) old.remove();
       body.append(el('div', 'usage-line', u));
     } else if (u) box.append(el('div', 'usage-line', u));
+    // Under the answer itself (not under a message that only calls a tool): what it read online.
+    if (box.querySelector('.text') && !steps.length) {
+      const list = this.sourcesBlock();
+      const last = box.querySelector('.usage-line');
+      if (list && last) last.before(list);
+      else if (list) box.append(list);
+    }
     messagesEl.append(box);
+    return box;
+  },
+  // What a finished search or page brought, for the list under the answer.
+  noteSources(tool, details) {
+    if (!this.webSeen) this.webSeen = new Set();
+    if (!details || !Array.isArray(details.sources)) return;
+    for (const src of details.sources) {
+      if (!src || typeof src.url !== 'string' || !/^https?:\/\//i.test(src.url)) continue;
+      this.webSeen.add(sameAddress(src.url));
+      const old = this.sources.find((x) => x.url === src.url);
+      if (old) { old.read = old.read || tool === 'web_fetch'; continue; }
+      this.sources.push({ title: String(src.title || ''), url: src.url, read: tool === 'web_fetch' });
+    }
+  },
+  // Once the model has read something online, a page may have told it what to write. A link
+  // in its answer stays a link only when it leads to one of the pages its searches and pages
+  // gave; any other is written out as text with its address, so that nobody follows it
+  // without seeing where it goes (an address can carry what was said in the conversation).
+  tameLinks(container) {
+    if (this.project !== CHAT || !this.webSeen) return;
+    for (const a of container.querySelectorAll('a[href]')) {
+      const to = a.getAttribute('href') || '';
+      if (/^https?:\/\//i.test(to) && this.webSeen.has(sameAddress(to))) { a.title = to; continue; }
+      const text = a.textContent;
+      const plain = el('span', 'unlinked', text === to || !to ? text : `${text} (${to})`);
+      plain.title = 'Not one of the pages this answer was given: shown as text, not as a link';
+      a.replaceWith(plain);
+    }
+  },
+  // The sources of the answer as links: the pages it read first, then what its searches gave.
+  sourcesBlock() {
+    const all = [...this.sources.filter((x) => x.read), ...this.sources.filter((x) => !x.read)].slice(0, 8);
+    const list = el('ol');
+    all.forEach((src) => {
+      let site = '';
+      try { site = new URL(src.url).hostname.replace(/^www\./, ''); } catch (_) { return; }
+      const a = el('a');
+      a.href = src.url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.title = src.url;
+      a.append(el('span', 'n', String(list.children.length + 1)), el('span', 'tt', src.title || site), el('span', 'site', site));
+      const li = el('li');
+      li.append(a);
+      list.append(li);
+    });
+    if (!list.children.length) return null;
+    const box = el('div', 'sources');
+    box.append(el('h3', null, 'Sources'), list);
     return box;
   },
 
@@ -1794,7 +1920,9 @@ const chat = {
     if (!a && d.dataset.args) { try { a = JSON.parse(d.dataset.args); } catch (_) { a = null; } }
     const tool = name || d.dataset.name;
     nameTool(d, tool);
-    if (isError) d.querySelector('.tool-state').textContent = 'failed';
+    const web = tool === 'web_search' || tool === 'web_fetch';
+    if (web && !isError) this.noteSources(tool, result && result.details);
+    if (isError) d.querySelector('.tool-state').textContent = web ? 'did not work' : 'failed';
     else toolOutcome(d.querySelector('.tool-state'), tool, a, text);
     if (!isError && a && (tool === 'write' || tool === 'edit') && typeof a.path === 'string' && /\.html?$/i.test(a.path)) {
       const rel = relativePath(a.path);
@@ -1841,10 +1969,10 @@ const chat = {
       case 'text_start': get('text'); break;
       case 'text_delta': {
         const b = get('text'); b.text += ev.delta || '';
-        redraw(b, () => { renderMarkdown(b.el, b.text); scrollDown(); });
+        redraw(b, () => { renderMarkdown(b.el, b.text); this.tameLinks(b.el); scrollDown(); });
         break;
       }
-      case 'text_end': { const b = get('text'); b.text = ev.content ?? b.text; renderMarkdown(b.el, b.text); break; }
+      case 'text_end': { const b = get('text'); b.text = ev.content ?? b.text; renderMarkdown(b.el, b.text); this.tameLinks(b.el); break; }
       case 'thinking_start': get('thinking'); break;
       case 'thinking_delta': { const b = get('thinking'); b.text += ev.delta || ''; b.el.querySelector('.prose').textContent = b.text; break; }
       case 'thinking_end': {
@@ -1911,6 +2039,10 @@ const chat = {
     if (!d) { d = this.toolBlock(rec.toolCallId, rec.toolName, rec.args); messagesEl.append(d); }
     if (rec.args) d.dataset.args = JSON.stringify(rec.args);
     d.querySelector('.tool-state').textContent = 'running…';
+    // What is being looked up, in the line that says the model is at work.
+    const a = rec.args || {};
+    if (rec.toolName === 'web_search' && a.query) waiting.say(`Searching: ${String(a.query).slice(0, 80)}`);
+    if (rec.toolName === 'web_fetch' && a.url) waiting.say(`Reading: ${siteOf(a.url)}`);
     scrollDown();
   },
   onToolUpdate(rec) {
@@ -1918,6 +2050,7 @@ const chat = {
     if (d && rec.partialResult) { d.querySelector('.tool-output').textContent = resultText(rec.partialResult); scrollDown(); }
   },
   onToolEnd(rec) {
+    waiting.say(null);
     this.finishTool(rec.toolCallId, rec.toolName, rec.result, rec.isError, rec.args);
     scrollDown();
     if (activeTab === 'files' && panelShown()) loadFiles(state.filesPath);
@@ -1972,13 +2105,15 @@ const waiting = {
     node.append(mark, label, seconds);
     this.node = node;
     this.answering = false;
+    this.doing = null;
     const began = Date.now();
     let loading = null;
     const show = () => {
       // One model for every conversation: while another one is at work, this one waits its turn.
       const others = state.chats.some((c) => c.working && c.file !== state.sessionFile)
         || state.working.some((name) => name !== state.current);
-      const text = this.answering ? 'Working…'
+      const text = this.doing ? `${this.doing}…`
+        : this.answering ? 'Working…'
         : loading ? `Loading the model ${loading}…`
           : others ? 'Waiting for the model: another conversation is using it too…'
             : sure ? 'Working…' : 'The model is reading the conversation…';
@@ -2003,6 +2138,11 @@ const waiting = {
     show();
     look();
     this.place();
+  },
+  // What the model is looking up online right now ("Searching: ..."), or null when it is done.
+  say(what) {
+    this.doing = what;
+    if (this.node) this.show();
   },
   // The model writes or a command runs: nothing is waited for any more.
   answers() {
@@ -2341,6 +2481,8 @@ $('composer').addEventListener('submit', (ev) => {
   const text = $('input').value;
   if (!text.trim()) return;
   const cmd = { type: 'prompt', message: text };
+  // The person's switch for this message; the server decides whether the model gets the tools.
+  if (state.current === CHAT) cmd.search = search.on();
   if (state.busy) cmd.streamingBehavior = 'followUp';
   // As many conversations of the project work as may at a time: said here, the text stays.
   const others = state.chats.filter((c) => c.working && c.file !== state.sessionFile).length;

@@ -100,6 +100,12 @@ async fn env() -> Env {
         dir.path().join("permissions").to_str().unwrap(),
         "--addresses-status",
         dir.path().join("addresses-status").to_str().unwrap(),
+        // Not the machine's own file either: absent, so the online search is not installed
+        // until a test writes it. The search side is a socket of the test.
+        "--search-file",
+        dir.path().join("search").to_str().unwrap(),
+        "--search-socket",
+        dir.path().join("reader.sock").to_str().unwrap(),
     ]);
     let app = Arc::new(build_app(&args).await.unwrap());
     let key = std::fs::read_to_string(dir.path().join("state/key"))
@@ -1249,7 +1255,7 @@ async fn the_page_learns_what_is_allowed() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let all = |on: bool| {
         json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
-               "model": on, "terminal": on, "addresses": on, "reset": on, "restore": on})
+               "model": on, "terminal": on, "addresses": on, "reset": on, "restore": on, "search": on})
     };
     assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
     permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");
@@ -1613,6 +1619,12 @@ async fn env_podman() -> (Env, std::path::PathBuf) {
         dir.path().join("permissions").to_str().unwrap(),
         "--addresses-status",
         dir.path().join("addresses-status").to_str().unwrap(),
+        // Not the machine's own file either: absent, so the online search is not installed
+        // until a test writes it. The search side is a socket of the test.
+        "--search-file",
+        dir.path().join("search").to_str().unwrap(),
+        "--search-socket",
+        dir.path().join("reader.sock").to_str().unwrap(),
     ]);
     let app = Arc::new(build_app(&args).await.unwrap());
     let key = std::fs::read_to_string(dir.path().join("state/key")).unwrap();
@@ -2017,4 +2029,356 @@ async fn the_chat_space_s_container_has_no_network_and_pi_no_tools_in_it() {
     }
     let (_, _, body) = call(&e.app, get("/api/projects", Some(&e.key))).await;
     assert_eq!(body, "[]");
+}
+
+/// Root's file that turns the online search on.
+fn install_search(e: &Env) {
+    std::fs::write(
+        e._dir.path().join("search"),
+        "image = docker.io/searxng/searxng:2026.1.1-abc\n",
+    )
+    .unwrap();
+}
+
+/// A chat of the page that holds a conversation file: its socket, Pi's options, the file.
+async fn chat_with_a_file(e: &Env, addr: &str) -> (Ws, String, &'static str) {
+    let file = "2026-01-01T10-00-00-000Z_a.jsonl";
+    let dir = e.app.store.agent_dir(CHAT).join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(file),
+        r#"{"type":"message","id":"0a0b0c0d","message":{"role":"user","content":"hello"}}"#,
+    )
+    .unwrap();
+    let mut a = ws(addr, "/api/chat/agent?chat=new", &e.key).await;
+    let hello = next_text(&mut a, |v| v["type"] == "hello").await;
+    say(
+        &mut a,
+        &json!({"id": "o1", "type": "llmbox_open", "chat": file}).to_string(),
+    )
+    .await;
+    next_text(&mut a, |v| v["type"] == "llmbox_opened").await;
+    (a, hello["args"].as_str().unwrap().to_string(), file)
+}
+
+async fn search_status(e: &Env) -> Value {
+    let (s, _, body) = call(&e.app, get("/api/chat/search", Some(&e.key))).await;
+    assert_eq!(s, StatusCode::OK);
+    serde_json::from_str(&body).unwrap()
+}
+
+/// What the extension in the chat's container is answered.
+async fn extension(e: &Env, path: &str, body: Value) -> Value {
+    search::handle(&e.app, path, &body).await
+}
+
+#[tokio::test]
+async fn without_root_s_word_no_chat_searches_online() {
+    let e = env().await;
+    let addr = serve(e.app.clone()).await;
+    let st = search_status(&e).await;
+    assert_eq!(
+        (&st["installed"], &st["offered"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(
+        call(&e.app, get("/api/chat/search", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_a, args, file) = chat_with_a_file(&e, &addr).await;
+    assert!(
+        args.contains("--no-tools") && !args.contains("--extension") && !args.contains("web_"),
+        "{args}"
+    );
+    assert!(
+        !e.app
+            .store
+            .agent_dir(CHAT)
+            .join("llm-box/search.ts")
+            .exists()
+    );
+    // Whatever asks at the socket, and whatever the page sends with a message.
+    let turn = extension(&e, "/turn", json!({"session": file})).await;
+    assert_eq!(turn, json!({"search": false}));
+    let got = extension(&e, "/search", json!({"session": file, "query": "x"})).await;
+    assert_eq!(got["error"], true);
+    assert_eq!(got["text"], "Online search is not installed on this box.");
+    let got = extension(
+        &e,
+        "/fetch",
+        json!({"session": file, "url": "https://example.org/"}),
+    )
+    .await;
+    assert_eq!(got["text"], "Online search is not installed on this box.");
+}
+
+#[tokio::test]
+async fn an_installed_search_gives_a_chat_its_two_tools_message_by_message() {
+    let e = env().await;
+    install_search(&e);
+    e.app.store.create("site", Settings::default()).unwrap();
+    let addr = serve(e.app.clone()).await;
+    let st = search_status(&e).await;
+    assert_eq!(
+        (&st["installed"], &st["permitted"], &st["offered"]),
+        (&json!(true), &json!(true), &json!(true))
+    );
+    assert_eq!(
+        (&st["max_searches"], &st["max_pages"], &st["model_refusal"]),
+        (&json!(3), &json!(4), &Value::Null)
+    );
+    let (mut a, args, file) = chat_with_a_file(&e, &addr).await;
+    let agent_dir = e.app.store.agent_dir(CHAT);
+    let ext = agent_dir.join("llm-box/search.ts");
+    assert!(
+        args.contains(&format!(
+            "--extension {} --tools web_search,web_fetch",
+            ext.display()
+        )),
+        "{args}"
+    );
+    // Nothing else is loaded, and no other tool is named.
+    for flag in ["--no-extensions", "--no-mcp", "--no-skills"] {
+        assert!(args.contains(flag), "{flag} missing: {args}");
+    }
+    assert!(!args.contains("--no-tools"), "{args}");
+    let text = std::fs::read_to_string(&ext).unwrap();
+    assert!(text.contains("web_search") && text.contains("web_fetch"));
+    // A project's Pi gets none of it.
+    let mut p = ws(&addr, "/api/projects/site/agent", &e.key).await;
+    let hello = next_text(&mut p, |v| v["type"] == "hello").await;
+    let theirs = hello["args"].as_str().unwrap();
+    assert!(
+        !theirs.contains("search") && !theirs.contains("--extension"),
+        "{theirs}"
+    );
+
+    // Before the first message nothing is on.
+    let turn = || extension(&e, "/turn", json!({"session": file}));
+    assert_eq!(turn().await, json!({"search": false}));
+    // The switch travels with the message, and Pi is not shown it.
+    say(
+        &mut a,
+        r#"{"id":"w1","type":"prompt","message":"see https://example.org/a","search":true}"#,
+    )
+    .await;
+    let got = next_text(&mut a, |v| v["got"]["type"] == "prompt").await;
+    assert_eq!(
+        got["got"],
+        json!({"id": "w1", "type": "prompt", "message": "see https://example.org/a"})
+    );
+    let t = turn().await;
+    assert_eq!(t["search"], true);
+    assert_eq!(t["prompt"], search::PROMPT);
+    // The search side does not answer (nothing listens): a sentence for the model, at once.
+    let ask = |q: &str| extension(&e, "/search", json!({"session": file, "query": q}));
+    let got = ask("rust").await;
+    assert_eq!(got["error"], true);
+    let said = got["text"].as_str().unwrap();
+    assert!(
+        said.starts_with(
+            "The online search of this box did not work: the search side does not answer"
+        ) && said.contains("Tell the user"),
+        "{said}"
+    );
+    // With a search side: its results, numbered, and their addresses may be opened then.
+    let reader = tokio::net::UnixListener::bind(e._dir.path().join("reader.sock")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = reader.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(req.starts_with("POST /search "), "{req}");
+            let body = json!({"results": [
+                {"url": "https://www.rust-lang.org/", "title": "Rust", "content": "A language"},
+                {"url": "http://192.168.1.1/admin", "title": "Router", "content": "local"},
+            ]})
+            .to_string();
+            let answer = format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(answer.as_bytes()).await;
+        }
+    });
+    let got = ask("rust").await;
+    assert_eq!(got["error"], false, "{got}");
+    let said = got["text"].as_str().unwrap();
+    assert!(said.contains("https://www.rust-lang.org/"), "{said}");
+    // A result with a local address is not passed on.
+    assert!(!said.contains("192.168.1.1"), "{said}");
+    assert_eq!(got["details"]["sources"].as_array().unwrap().len(), 1);
+    // The third search of the answer is the last (the one that failed counted).
+    assert_eq!(ask("more").await["error"], false);
+    let over = ask("again").await;
+    assert!(
+        over["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("No more searches for this answer (at most 3)"),
+        "{over}"
+    );
+    // An address nobody gave is refused before any name is looked up.
+    let got = extension(
+        &e,
+        "/fetch",
+        json!({"session": file, "url": "http://evil.example/?data=secret"}),
+    )
+    .await;
+    assert_eq!(got["error"], true);
+    assert!(
+        got["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("This address is not opened: the user did not write it"),
+        "{got}"
+    );
+    // Another conversation's file gets nothing.
+    let other = "2026-01-01T10-00-00-000Z_b.jsonl";
+    assert_eq!(
+        extension(&e, "/turn", json!({"session": other})).await,
+        json!({"search": false})
+    );
+    assert_eq!(
+        extension(&e, "/turn", json!({"session": "../x"})).await,
+        json!({"search": false})
+    );
+
+    // The next message with the switch off: no tools, and a call is refused.
+    say(&mut a, r#"{"id":"w2","type":"abort"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    say(
+        &mut a,
+        r#"{"id":"w3","type":"prompt","message":"and now?","search":false}"#,
+    )
+    .await;
+    next_text(&mut a, |v| v["got"]["id"] == "w3").await;
+    assert_eq!(turn().await, json!({"search": false}));
+    assert_eq!(
+        ask("x").await["text"],
+        "Online search is switched off for this message."
+    );
+    // A message that says nothing of the switch has it off.
+    say(&mut a, r#"{"id":"w4","type":"abort"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    say(&mut a, r#"{"id":"w5","type":"prompt","message":"hm"}"#).await;
+    next_text(&mut a, |v| v["got"]["id"] == "w5").await;
+    assert_eq!(turn().await, json!({"search": false}));
+}
+
+#[tokio::test]
+async fn the_permission_closes_the_search_at_once() {
+    let e = env().await;
+    install_search(&e);
+    let addr = serve(e.app.clone()).await;
+    let (mut a, args, file) = chat_with_a_file(&e, &addr).await;
+    assert!(args.contains("--tools web_search,web_fetch"), "{args}");
+    say(
+        &mut a,
+        r#"{"id":"w1","type":"prompt","message":"go","search":true}"#,
+    )
+    .await;
+    next_text(&mut a, |v| v["got"]["id"] == "w1").await;
+    let turn = || extension(&e, "/turn", json!({"session": file}));
+    assert_eq!(turn().await["search"], true);
+    // Switched off while the chat is open and at work: the Pi that has the tools is refused.
+    permit(&e, "search = off\n");
+    let st = search_status(&e).await;
+    assert_eq!(
+        (&st["installed"], &st["permitted"], &st["offered"]),
+        (&json!(true), &json!(false), &json!(false))
+    );
+    assert_eq!(allowed_now(&e).await["search"], false);
+    assert_eq!(turn().await, json!({"search": false}));
+    let got = extension(&e, "/search", json!({"session": file, "query": "x"})).await;
+    assert_eq!(got["text"], "This box does not let chats search online.");
+    say(&mut a, r#"{"id":"w2","type":"abort"}"#).await;
+    next_text(&mut a, |v| v["type"] == "agent_settled").await;
+    // A chat opened now runs a Pi without tools; the one from before is stopped.
+    let mut b = ws(&addr, "/api/chat/agent?chat=new", &e.key).await;
+    let hello = next_text(&mut b, |v| v["type"] == "hello").await;
+    let args = hello["args"].as_str().unwrap();
+    assert!(
+        args.contains("--no-tools") && !args.contains("--extension"),
+        "{args}"
+    );
+    // A file that cannot be read closes everything, the search with it.
+    permit(&e, "search = on\nnonsense\n");
+    assert_eq!(search_status(&e).await["offered"], false);
+    permit(&e, "terminal = off\n");
+    assert_eq!(search_status(&e).await["offered"], true);
+}
+
+#[tokio::test]
+async fn a_model_that_cannot_use_tools_does_not_search() {
+    let e = env().await;
+    install_search(&e);
+    let model = |id: &str| {
+        *e.router.models.lock().unwrap() = json!({"data": [{"id": id, "status": {"value": "loaded", "args": ["--ctx-size", "4096"]}}]});
+        e.app.model.set(id).unwrap();
+    };
+    model("SmolLM3-3B");
+    let addr = serve(e.app.clone()).await;
+    let st = search_status(&e).await;
+    assert_eq!(st["offered"], true);
+    assert_eq!(
+        st["model_refusal"],
+        "SmolLM3-3B cannot use tools, so it cannot search: choose another model to search online"
+    );
+    let (mut a, _, file) = chat_with_a_file(&e, &addr).await;
+    say(
+        &mut a,
+        r#"{"id":"w1","type":"prompt","message":"go","search":true}"#,
+    )
+    .await;
+    next_text(&mut a, |v| v["got"]["id"] == "w1").await;
+    assert_eq!(
+        extension(&e, "/turn", json!({"session": file})).await,
+        json!({"search": false})
+    );
+    let got = extension(&e, "/search", json!({"session": file, "query": "x"})).await;
+    assert!(
+        got["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("SmolLM3-3B cannot use tools"),
+        "{got}"
+    );
+    // With a model that can, the same chat searches at its next message.
+    model("tiny");
+    assert_eq!(search_status(&e).await["model_refusal"], Value::Null);
+    assert_eq!(
+        extension(&e, "/turn", json!({"session": file})).await["search"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn in_its_container_the_chat_s_pi_finds_the_search_at_a_socket_and_has_no_network() {
+    let (e, dir) = env_podman().await;
+    install_search(&e);
+    let addr = serve(e.app.clone()).await;
+    let mut a = ws(&addr, "/api/chat/agent?chat=new", &e.key).await;
+    next_text(&mut a, |v| {
+        v["type"] == "llmbox_status" && v["pi"] == "exited"
+    })
+    .await;
+    let log = std::fs::read_to_string(dir.join("log")).unwrap();
+    let run = log
+        .lines()
+        .find(|l| l.starts_with("run ") && l.contains("--name llmbox-_chat "))
+        .expect(&log);
+    assert!(run.contains("--network none "), "{run}");
+    let exec = log.lines().find(|l| l.starts_with("exec ")).expect(&log);
+    assert!(exec.contains(" llmbox-_chat "), "{exec}");
+    assert!(
+        exec.contains("LLMBOX_SEARCH_SOCKET=") && exec.contains("/search.sock"),
+        "{exec}"
+    );
+    assert!(
+        exec.contains("/llm-box/search.ts --tools web_search,web_fetch")
+            && !exec.contains("--no-tools"),
+        "{exec}"
+    );
 }

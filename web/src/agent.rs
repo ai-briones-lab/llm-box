@@ -22,7 +22,7 @@ use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
 };
 
-use crate::{App, llama, projects::CHAT, sessions};
+use crate::{App, llama, projects::CHAT, search, sessions};
 
 /// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused;
 /// the model is the box's, changed through PUT /api/model.
@@ -93,20 +93,26 @@ pub const CHAT_PROMPT: &str = "You are a helpful assistant running on the user's
 /// nothing is run, read or written, and the model gets no tool definitions), none of what Pi
 /// would find and load by itself (extensions, MCP servers, skills, prompt templates, AGENTS.md
 /// and CLAUDE.md), and the short instructions above.
-pub fn chat_flags() -> Vec<String> {
-    [
-        "--no-tools",
-        "--no-extensions",
-        "--no-mcp",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-context-files",
-        "--no-approve",
-        "--system-prompt",
-        CHAT_PROMPT,
-    ]
-    .map(String::from)
-    .to_vec()
+///
+/// With the online search (`search`): `tools` are the options that name its extension and
+/// its two tools, in place of `--no-tools`. Whether a message gets them is asked of the
+/// server by the extension before each answer.
+pub fn chat_flags(tools: Option<Vec<String>>) -> Vec<String> {
+    let mut flags = tools.unwrap_or_else(|| vec!["--no-tools".to_string()]);
+    flags.extend(
+        [
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-approve",
+            "--system-prompt",
+            CHAT_PROMPT,
+        ]
+        .map(String::from),
+    );
+    flags
 }
 
 /// "One conversation of this project is", "3 chats are": the start of what is said about
@@ -293,6 +299,8 @@ pub struct Agent {
     last_used: Mutex<Instant>,
     /// A message was just sent to it while idle: it counts as at work until Pi says so.
     claimed: Mutex<Option<Instant>>,
+    /// The online search of a chat: its switch, what one answer used, the addresses it may open.
+    pub web: search::Conversation,
 }
 
 impl Agent {
@@ -328,7 +336,14 @@ impl Agent {
 
     /// Checks a page's command and queues it for Pi. The error is for that page only.
     pub async fn send(&self, text: &str) -> Result<(), String> {
-        let v = check(text, &self.sessions_dir)?;
+        let mut v = check(text, &self.sessions_dir)?;
+        if self.project == CHAT {
+            self.web.user_wrote(&v);
+        }
+        // The page's own word on a message (the search switch), not Pi's.
+        if let Some(o) = v.as_object_mut() {
+            o.remove("search");
+        }
         self.used();
         let _turn = self.turn.lock().await;
         if v["type"] == TAKE_QUEUED {
@@ -491,6 +506,7 @@ impl Agent {
             None => json!({"id": SWITCH_CMD_ID, "type": "new_session"}),
         };
         *self.file.lock().unwrap() = file.map(String::from);
+        self.web.holds(file);
         let _ = self.input.try_send(cmd.to_string());
     }
 
@@ -510,6 +526,9 @@ impl Agent {
         self.watch_take(line);
         match watched(line) {
             Some(Watched::Running(on)) => {
+                if on {
+                    self.web.new_answer();
+                }
                 self.running.store(on, Ordering::SeqCst);
                 self.claimed.lock().unwrap().take();
                 self.used();
@@ -533,6 +552,7 @@ impl Agent {
                     let mut held = self.file.lock().unwrap();
                     let changed = *held != file;
                     *held = file;
+                    self.web.holds(held.as_deref());
                     changed
                 };
                 if changed {
@@ -594,6 +614,8 @@ fn requeue(kind: &str, text: &str, queue_only: bool, id: &str) -> Value {
 /// Why an agent left unused was stopped, as its pages are told (they start it again when the
 /// person comes back, without a word of error).
 pub const UNUSED: &str = "stopped after a while without use";
+/// The same for a chat whose Pi goes because the online search was turned on or off.
+const RESTARTING: &str = "online search changed, restarting";
 
 /// The id of the server's own set_model commands; pages ignore responses to ids they did not send.
 pub const MODEL_CMD_ID: &str = "llmbox-model";
@@ -722,6 +744,21 @@ impl Agents {
             f => return Err(format!("'{f}' is not a conversation of this project")),
         };
         let mut map = self.running.lock().unwrap();
+        // A chat's Pi started before the online search was turned on (or off) is of no use
+        // any more once it rests: the conversation opens in a new one.
+        if project == CHAT {
+            let offered = search::offered(app);
+            if let Some(seats) = map.get_mut(project) {
+                seats.retain(|a| {
+                    let stale = a.web.loaded != offered && !a.working();
+                    if stale {
+                        *a.stopped_for.lock().unwrap() = Some(RESTARTING.to_string());
+                        a.kill.notify_one();
+                    }
+                    !stale
+                });
+            }
+        }
         let seats = map.get(project).map(Vec::as_slice).unwrap_or(&[]);
         if let Some(f) = file {
             if let Some(a) = seats.iter().find(|a| a.file().as_deref() == Some(f)) {
@@ -789,6 +826,14 @@ impl Agents {
             take_count: AtomicU64::new(0),
             last_used: Mutex::new(Instant::now()),
             claimed: Mutex::new(None),
+            web: search::Conversation::new(
+                search::seen_dir(&app.store.state_dir(project)),
+                project == CHAT && search::offered(app),
+                match &start {
+                    Start::Session(f) => Some(f.as_str()),
+                    _ => None,
+                },
+            ),
         });
         map.entry(project.to_string())
             .or_default()
@@ -1002,13 +1047,20 @@ async fn run_pi(
         }
     }
     argv.extend(["--session-dir".into(), format!("{agent_dir}/sessions")]);
-    if project == CHAT {
-        argv.extend(chat_flags());
-    }
-    let env = vec![
-        ("PI_CODING_AGENT_DIR".to_string(), agent_dir),
+    let mut env = vec![
+        ("PI_CODING_AGENT_DIR".to_string(), agent_dir.clone()),
         ("PI_OFFLINE".to_string(), "1".to_string()),
     ];
+    if project == CHAT {
+        let tools = if agent.web.loaded {
+            let o = search::pi_options(&app.store.agent_dir(project), &agent_dir)?;
+            env.push(o.env);
+            Some(o.flags)
+        } else {
+            None
+        };
+        argv.extend(chat_flags(tools));
+    }
     let spec = app.runtime.exec(&app.store, project, &argv, &env, false)?;
     let mut child = spec
         .command()

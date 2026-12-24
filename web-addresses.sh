@@ -33,7 +33,7 @@ MAX=128
 MAX_BYTES=16384
 # Every permission there is: a line of the permissions file that names none of them turns all
 # of them off (tests/web-addresses.sh compares this list with that of bin/llm-box).
-PERMISSION_NAMES='internet limits create rename delete model terminal addresses reset restore'
+PERMISSION_NAMES='internet limits create rename delete model terminal addresses reset restore search'
 
 # permitted -> 0 when the box lets projects reach local addresses. No file: yes.
 permitted() {

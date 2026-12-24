@@ -514,6 +514,26 @@ a.btn { color: var(--text); text-decoration: none; }
 .switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .12s; box-shadow: 0 1px 2px rgba(0, 0, 0, .3); }
 .switch[aria-checked=true] .track { background: var(--accent); }
 .switch[aria-checked=true] .track::after { transform: translateX(12px); }
+.switch:disabled { opacity: .55; cursor: default; }
+/* The search switch of a chat, in the composer: with its words. */
+.switch .switch-lbl { font-size: 13.5px; color: var(--muted); white-space: nowrap; }
+.switch[aria-checked=true] .switch-lbl { color: var(--text); }
+
+/* Sources under an answer (Chat mode): the pages it read online */
+/* A link of the model that leads to none of the pages it was given: text, with its address. */
+.unlinked { overflow-wrap: anywhere; }
+.sources { margin: 10px 0 0; }
+.sources h3 { font-size: 12px; font-weight: 550; color: var(--muted); margin: 0 0 6px; }
+.sources ol { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.sources li { min-width: 0; max-width: 100%; }
+.sources a {
+  display: inline-flex; align-items: center; gap: 7px; max-width: min(100%, 340px); text-decoration: none; color: var(--text);
+  border: 1px solid var(--border); border-radius: 999px; padding: 3px 11px 3px 4px; font-size: 13px; background: var(--surface);
+}
+.sources a:hover { border-color: var(--accent); }
+.sources .n { background: var(--sunken); color: var(--muted); border-radius: 50%; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; font-size: 11.5px; flex: none; }
+.sources .site { color: var(--muted); flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sources .tt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 /* Sign in (login.html) */
 .login-body { display: flex; align-items: center; justify-content: center; padding: 20px; overflow: auto; }
@@ -570,6 +590,8 @@ a.btn { color: var(--text); text-decoration: none; }
   /* Little room: the model without its icon, Thinking as its icon alone. */
   .chip:not(#think-chip) > svg.i:first-child, .chip-lbl { display: none; }
   .chip { padding-left: 8px; }
+  .switch .wide { display: none; }
+  .composer .switch { padding: 0 6px; gap: 6px; }
   .chip select { max-width: 120px; }
   .under { margin-top: 4px; min-height: 0; }
   .under .hint-line { display: none; }

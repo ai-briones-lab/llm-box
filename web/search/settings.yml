@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# llm-box: the settings of SearXNG in the search container. Written by the page's server
+# (llm-box-web) each time it makes the container; changes made here by hand are lost.
+#
+# SearXNG listens on 127.0.0.1:8080 inside the container only, and answers in JSON only: it
+# has no page of its own, and nothing outside the container reaches it but llm-box's reader,
+# through a Unix socket. Its secret key comes from the environment (SEARXNG_SECRET), from a
+# file only the page's server reads.
+use_default_settings:
+  engines:
+    keep_only:
+      - brave
+      - duckduckgo
+      - google
+      - mojeek
+      - startpage
+
+general:
+  instance_name: "llm-box search"
+  enable_metrics: false
+
+search:
+  formats:
+    - json
+  autocomplete: ""
+  favicon_resolver: ""
+
+server:
+  bind_address: "127.0.0.1"
+  port: 8080
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 10.0

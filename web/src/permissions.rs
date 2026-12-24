@@ -49,6 +49,7 @@ permissions! {
     Addresses "addresses" "change the local addresses a project may reach",
     Reset "reset" "reset a project's system",
     Restore "restore" "restore a backup",
+    Search "search" "search online in its chats",
 }
 
 /// What the file says, as read at one moment.

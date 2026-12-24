@@ -18,6 +18,8 @@ WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
 WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 # What root's helper last did with the local addresses the projects may reach (web-addresses.sh).
 WEB_ADDRESSES=${WEB_ADDRESSES:-/run/llm-box-web-addresses}
+# There when online search in the chats was turned on (sudo llm-box search on).
+WEB_SEARCH=${WEB_SEARCH:-/etc/llm-box/search}
 SPEED=''
 PROBLEMS=()
 
@@ -130,8 +132,26 @@ web_part() {
     line access "$on, private addresses only"
   fi
   local_addresses_part
+  search_part
   if [ -s "$WEB_ACCOUNT" ]; then line account "$(cut -f1 "$WEB_ACCOUNT")"
   else line account "none"; problem "nobody can sign in to the web page: llm-box password"; fi
+}
+
+# Online search in the chats: whether root turned it on, and whether its container runs.
+search_part() {
+  local image state
+  if ! grep -q '^image *= *[^ ]' "$WEB_SEARCH" 2>/dev/null; then
+    line search 'online search in the chats: off (sudo llm-box search on)'; return
+  fi
+  image=$(sed -n 's/^image *= *//p' "$WEB_SEARCH" | head -1)
+  image=${image%%@*}
+  if [ "$(id -u)" != 0 ]; then
+    line search "online search in the chats: on, ${image##*/} (its container: run the report as root)"; return
+  fi
+  state=$(cd / && runuser -u llmbox -- env HOME=/var/lib/llm-box-web XDG_RUNTIME_DIR="/run/user/$(id -u llmbox 2>/dev/null)" \
+    podman ps -a --filter name=llmbox-_search --format '{{.Status}}' 2>/dev/null | head -1)
+  line search "online search in the chats: on, ${image##*/}, container ${state:-not made yet}"
+  case $state in Up*|'') ;; *) problem 'the search container of the chats is stopped: sudo llm-box search status' ;; esac
 }
 
 # The local addresses the firewall lets the projects reach: what the helper said, and (as root)

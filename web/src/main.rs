@@ -14,9 +14,12 @@ mod permissions;
 mod projects;
 mod relay;
 mod runtime;
+mod search;
+mod searchbox;
 mod sessions;
 mod tar;
 mod terminal;
+mod weburl;
 
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -89,6 +92,13 @@ pub struct Args {
     /// Where root's helper says what it did with the projects' local addresses.
     #[arg(long, default_value = "/run/llm-box-web-addresses")]
     addresses_status: PathBuf,
+    /// Root's word that the chats may search online, and with which image (`llm-box search`).
+    #[arg(long, default_value = "/etc/llm-box/search")]
+    search_file: PathBuf,
+    /// A search side that already listens on this Unix socket, in place of the container
+    /// (development and tests).
+    #[arg(long)]
+    search_socket: Option<PathBuf>,
     /// The largest backup the page may upload to restore a project, in MiB.
     #[arg(long, default_value_t = 10240)]
     restore_max_mb: u64,
@@ -140,6 +150,8 @@ pub struct App {
     /// What a restore of a backup takes, and one restore at a time.
     pub restore: backup::Caps,
     pub restore_gate: tokio::sync::Mutex<()>,
+    /// The search container of the chats, when root has turned the online search on.
+    pub search: searchbox::SearchBox,
 }
 
 #[tokio::main]
@@ -153,6 +165,14 @@ async fn main() -> io::Result<()> {
         return Ok(());
     }
     let app = Arc::new(build_app(&args).await?);
+    search::serve(app.clone()).await?;
+    if app.search.installed() {
+        // Made now rather than at the first search, which would wait for it.
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _ = app.search.ensure(&app.runtime).await;
+        });
+    }
     if args.idle_minutes > 0 {
         let (app, idle) = (
             app.clone(),
@@ -239,6 +259,13 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
     runtime.remove_outdated_containers(&store).await;
     runtime.secure_running_containers(&store).await;
     backup::remove_leftovers(&store, &runtime).await;
+    let search = searchbox::SearchBox::new(
+        args.search_file.clone(),
+        args.state.join("search"),
+        args.search_socket.clone(),
+    );
+    // One left by an earlier server may hold an older reader: it is made anew when needed.
+    search.remove(&runtime).await;
     if let Err(e) = addresses::write_union(&store) {
         eprintln!("llm-box-web: the projects' local addresses were not written: {e}");
     }
@@ -267,6 +294,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
             keep_free_mb: args.restore_keep_free_mb,
         },
         restore_gate: tokio::sync::Mutex::new(()),
+        search,
     })
 }
 
@@ -297,6 +325,8 @@ pub fn routes(app: Arc<App>) -> Router {
             axum::routing::patch(rename_chat).delete(delete_chat),
         )
         .route("/api/chat/agent", get(chat_socket))
+        .route("/api/chat/search", get(chat_search))
+        .route("/api/chat/search/start", post(start_chat_search))
         .route("/api/use", get(box_use))
         .route("/api/limits", get(limits_info))
         .route("/api/models", get(list_models))
@@ -1099,6 +1129,7 @@ async fn delete_chat(State(app): State<Arc<App>>, Path(file): Path<String>) -> R
         }
         agent.leave();
     }
+    search::forget(&app.store.state_dir(CHAT), &file);
     match sessions::delete(&app.store.agent_dir(CHAT).join("sessions"), &file) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         // Opened and never written to: gone with the agent's leaving it.
@@ -1109,6 +1140,30 @@ async fn delete_chat(State(app): State<Arc<App>>, Path(file): Path<String>) -> R
             text(StatusCode::NOT_FOUND, "no such conversation")
         }
         Err(e) => io_error(e),
+    }
+}
+
+/// Whether the chats can search online, for the page's switch.
+async fn chat_search(State(app): State<Arc<App>>) -> Response {
+    Json(search::status(&app)).into_response()
+}
+
+/// Makes the search container now and says how it went: `llm-box search on` asks for it, so
+/// that whoever turns the search on sees at once whether it works.
+async fn start_chat_search(State(app): State<Arc<App>>) -> Response {
+    // In a task of its own: a caller that goes away must not stop Podman half-way.
+    let made = tokio::spawn(async move { app.search.ensure(&app.runtime).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("it stopped: {e}")));
+    match made {
+        Ok(()) => text(
+            StatusCode::OK,
+            "The search container runs and its search engine answers.",
+        ),
+        Err(e) => text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Online search does not work: {e}"),
+        ),
     }
 }
 

@@ -251,7 +251,7 @@ impl Podman {
         Ok(a)
     }
 
-    async fn podman(&self, args: &[&str]) -> io::Result<std::process::Output> {
+    pub async fn podman(&self, args: &[&str]) -> io::Result<std::process::Output> {
         Command::new(&self.program)
             .args(args)
             .kill_on_drop(true)
@@ -728,9 +728,8 @@ impl Podman {
     /// container: `nsenter -U -n -t PID nft -f -`, as the owner of the container's user
     /// namespace, without root. Nothing to load in a container without network.
     async fn load_rules(&self, project: &str, settings: &Settings) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt;
         let name = container_name(project);
-        let (pid, mode) = self.pid_and_network(&name).await?;
+        let (_, mode) = self.pid_and_network(&name).await?;
         if mode == "none" {
             return Ok(());
         }
@@ -740,6 +739,14 @@ impl Podman {
             &[]
         };
         let rules = addresses::rules(entries, settings.internet).map_err(io::Error::other)?;
+        self.load_table(&name, &rules).await
+    }
+
+    /// Loads nft rules in the network namespace of a running container, from outside, and
+    /// makes sure that the container they went to is still the one that runs under that name.
+    pub async fn load_table(&self, name: &str, rules: &str) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (pid, _) = self.pid_and_network(name).await?;
         let mut child = Command::new(&self.nsenter)
             .args(["-U", "-n", "-t", &pid.to_string(), &self.nft, "-f", "-"])
             .stdin(std::process::Stdio::piped())
@@ -766,7 +773,7 @@ impl Podman {
             )));
         }
         // The rules went where the process `pid` was: it must still be this container.
-        match self.pid_and_network(&name).await {
+        match self.pid_and_network(name).await {
             Ok((now, _)) if now == pid => Ok(()),
             _ => Err(io::Error::other("the container went away meanwhile")),
         }
@@ -795,7 +802,7 @@ impl Podman {
         )))
     }
 
-    async fn checked(&self, args: &[String]) -> io::Result<()> {
+    pub async fn checked(&self, args: &[String]) -> io::Result<()> {
         let out = Command::new(&self.program).args(args).output().await?;
         if out.status.success() {
             Ok(())

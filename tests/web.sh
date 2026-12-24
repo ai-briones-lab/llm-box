@@ -213,5 +213,37 @@ entry=$(app_entry)
 check 'the app in the menu starts the program installed' "Exec=$APP_BIN" "$(grep '^Exec=' <<<"$entry")"
 check 'the desktop knows the app by the name the program gives itself' 1 "$(grep -c "^const ID: &str = \"$APP_ID\";" "$here/../app/src/main.rs")"
 
+# Online search in the chats: off unless root turns it on, with stand-ins for Podman and the page.
+search_env() {
+  SEARCH_FILE=$t/etc/search STATE=$t/search-state BIN=/bin/true; mkdir -p "$STATE"; echo k > "$STATE/key"
+  id() { [ "$1" != -u ] || echo 990; }; etckeeper() { :; }
+  install() { local a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done; command install "${a[@]}"; }
+  as_user() { echo "$*" >> "$t/search-calls"; [ "$2" != pull ] || [ ! -e "$t/no-pull" ]; }
+  ask_server() { echo "ask $1 $2" >> "$t/search-calls"; echo 'The search container runs and its search engine answers.'; }
+}
+check 'online search is off until root turns it on' 'Online search: off (not installed). To turn it on: sudo llm-box search on' "$(search_env; cmd_search status)"
+check 'the image of the search engine is pinned by tag and digest, from one registry' 1 \
+  "$(grep -c '^docker\.io/searxng/searxng:[0-9a-z.-]*@sha256:[0-9a-f]\{64\}$' <<<"$SEARCH_IMAGE")"
+(search_env; cmd_search on > "$t/search-on")
+check 'turning it on says what leaves the box before anything is done' 'yes' \
+  "$(head -8 "$t/search-on" | grep -q 'from your home address' && grep -q 'public search engines' "$t/search-on" && grep -q 'sudo llm-box search off' "$t/search-on" && echo yes)"
+check 'it pulls the pinned image as llmbox, then asks the page to start it' "podman pull $SEARCH_IMAGE|ask POST /api/chat/search/start" \
+  "$(grep 'pull\|^ask' "$t/search-calls" | paste -sd'|')"
+check 'and writes the file the server reads, with that image' "image = $SEARCH_IMAGE" "$(grep -v '^#' "$t/etc/search")"
+check 'status then says it is on' "Online search: on ($t/etc/search)" "$(search_env; cmd_search status | head -1)"
+check 'an update with the same image does nothing' '' "$(search_env; cmd_search refresh)"
+: > "$t/search-calls"; sed -i 's/^image = .*/image = docker.io\/searxng\/searxng:old/' "$t/etc/search"
+(search_env; cmd_search refresh >/dev/null)
+check 'an update with another image pulls the new one and keeps the search on' "podman pull $SEARCH_IMAGE|image = $SEARCH_IMAGE" \
+  "$({ grep pull "$t/search-calls"; grep -v '^#' "$t/etc/search"; } | paste -sd'|')"
+: > "$t/search-calls"; (search_env; cmd_search off > "$t/search-off")
+check 'turning it off removes the file, the container and the image' "no|podman rm -f -t 2 $SEARCH_CONTAINER|1" \
+  "$([ -e "$t/etc/search" ] || echo no)|$(grep ' rm -f' "$t/search-calls")|$(grep -c 'podman rmi' "$t/search-calls")"
+check 'and says so' 1 "$(grep -c 'nothing of a chat leaves this box' "$t/search-off")"
+touch "$t/no-pull"
+check 'an image that cannot be pulled leaves the search off' 'no' "$( (search_env; cmd_search on >/dev/null 2>&1); [ -e "$t/etc/search" ] || echo no)"
+check 'another word is refused' "web.sh failed: search takes on, off or status, got 'maybe'" "$( (search_env; cmd_search maybe) 2>&1)"
+check 'no text of the search has a long dash' 0 "$( (search_words; search_file) | grep -c '—')"
+
 echo "web tests: $passed passed, $failed failed"
 [ $failed = 0 ]

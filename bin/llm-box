@@ -16,6 +16,8 @@ WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
 APP_BUILT=${APP_BUILT:-/usr/local/share/llm-box-app/built-from}
 PERMISSIONS=${LLM_BOX_PERMISSIONS:-/etc/llm-box/permissions}
+# There when online search in the chats was turned on (web.sh writes it, the page's server reads it).
+SEARCH_FILE=${LLM_BOX_SEARCH_FILE:-/etc/llm-box/search}
 # Root's helper of the page (web.sh installs it): lets the projects' local addresses through the firewall.
 ADDRESSES_HELPER=${LLM_BOX_ADDRESSES_HELPER:-/usr/local/sbin/llm-box-web-addresses}
 OS_RELEASE=${OS_RELEASE:-/etc/os-release}
@@ -54,6 +56,10 @@ The agent
   llm-box permissions         what the people who use the page may do (create or delete
                               projects, switch the Internet on, the terminal...)
   llm-box permissions NAME on|off   allow one of them or not; applies at once
+  llm-box search on|off       online search in the chats of the page: off unless you turn it
+                              on. On, the model may search the web and read pages; the
+                              searches go from your address to public search engines
+  llm-box search status       whether it is on, and whether it runs
 
 VPN (WireGuard): the box from your phone, or from outside your home
   llm-box vpn                 install it, and say how to add a device
@@ -364,6 +370,8 @@ cmd_update() {
     elif web_lan; then "$CHECKOUT/web.sh" || exit 1
     else echo 'It is only open through SSH; updating it opens it to the local network: llm-box web'; fi
   fi
+  # Online search stays as it was chosen; its search engine is the one this version names.
+  if [ -e "$WEB_UNIT" ] && [ -e "$SEARCH_FILE" ]; then "$CHECKOUT/web.sh" search refresh || true; fi
   if [ -e "$APP_BUILT" ] && app_outdated; then
     printf '\nThe desktop app has a newer version too.\n'
     "$CHECKOUT/web.sh" app || exit 1
@@ -404,6 +412,7 @@ terminal  use the terminal of a project
 addresses change the local addresses a project may reach (printer, another machine)
 reset     reset a project's system (what was installed in it goes, its files stay)
 restore   restore a backup of a project, as a new project
+search    search online in the chats (only when it is installed: llm-box search on)
 EOF
 }
 permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }
@@ -448,6 +457,18 @@ permission_states() {
       }
       for (i = 1; i <= p; i++) print "! " problems[i]
     }' "$PERMISSIONS"
+}
+
+# Online search in the chats: web.sh does it. The state can be read without root when the file
+# is there or not; the rest asks the page and Podman, as root.
+cmd_search() {
+  case ${1:-status} in
+    on|off|status) [ $# -le 1 ] || { echo "llm-box: search takes one word: on, off or status" >&2; exit 1; } ;;
+    *) echo "llm-box: say on, off or status: llm-box search on, llm-box search off, llm-box search status" >&2; exit 1 ;;
+  esac
+  need web.sh
+  as_root search "$@"
+  exec "$CHECKOUT/web.sh" search "${1:-status}"
 }
 
 # The list, or NAME on|off: writes the line of NAME in the file, which only root can change and
@@ -535,6 +556,7 @@ main() {
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
       exec "$CHECKOUT/web.sh" password ;;
     permissions) shift; cmd_permissions "$@" ;;
+    search) shift; cmd_search "$@" ;;
     key)
       [ -r "$WEB_KEY" ] || as_root "$@"
       [ -r "$WEB_KEY" ] || { echo 'llm-box: no key: the web page is not installed (llm-box web)' >&2; exit 1; }

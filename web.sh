@@ -11,6 +11,7 @@
 #   sudo ./web.sh password                 set the page's name and password (signs everyone out)
 #   sudo ./web.sh key                      the server's own key (for scripts on the box)
 #   sudo ./web.sh firewall                 rewrite the firewall table of an installed page (install.sh does)
+#   sudo ./web.sh search on|off|status     online search in the chats: a search engine in a container (off unless turned on)
 #   sudo ./web.sh remove                   stop and remove (projects and settings stay)
 #
 # Installed on one real machine (2026-12-18); the local-network part not yet.
@@ -29,6 +30,11 @@
 # the model service needs; a file /etc/llm-box/permissions, which only root can change, says what
 # the page's users may do (sudo llm-box permissions); where the system does not let a user's services set such limits, a
 # systemd drop-in for user@.service is added (Debian 13 needs none).
+# Online search in the chats is not installed with the page: 'search on' pulls the image of
+# SearXNG (a search engine that asks public search engines, AGPL-3.0-or-later, from Docker Hub)
+# and writes /etc/llm-box/search, which only root can change. The page's server then runs one
+# more container from it, as llmbox: the only part of the search that is online, kept off this
+# box and the local network like every container, and to the web's two ports only.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -53,6 +59,12 @@ ADDR_STATUS=/run/llm-box-web-addresses
 # What the page's users may do: the server reads it at each request, 'llm-box permissions' writes it.
 PERM_FILE=/etc/llm-box/permissions
 DELEGATE_FILE=/etc/systemd/system/user@.service.d/llm-box-delegate.conf
+# Online search in the chats. The file is root's word that it is on, and names the image the
+# server may run (it never pulls one itself). The image is pinned: this tag, with these contents.
+SEARCH_FILE=/etc/llm-box/search
+SEARCH_REPOSITORY=docker.io/searxng/searxng
+SEARCH_IMAGE=$SEARCH_REPOSITORY:2026.12.23-83df62b08@sha256:12a3ae4fb007c08a874606c05d9ba6d1a54e071c7dd1774c7929b3a4e53c8464
+SEARCH_CONTAINER=llmbox-_search
 # What the installed server was built from, readable by bin/llm-box (same fingerprint there).
 BUILT=/usr/local/share/llm-box-web/built-from
 # The desktop app (app/): same name as ID in app/src/main.rs, so the desktop knows its window.
@@ -454,6 +466,11 @@ cmd_install() {
   build_server
   say "Building the agent's container image"
   build_image
+  if search_is_on; then
+    # The choice stays through an update; the image is the one of this version.
+    say 'The search engine of the chats (online search is on)'
+    search_install || echo 'Warning: the image of the search engine could not be pulled: online search may not work (sudo llm-box search on).'
+  fi
   say 'Firewall and service'
   install_firewall
   install_permissions
@@ -498,6 +515,129 @@ EOF
   Not encrypted: fine on your own network, not on one you do not trust.
 What comes next: llm-box
 EOF
+}
+
+# search_file -> root's file that turns the online search on, with the image of this version.
+search_file() {
+  cat <<EOF
+# llm-box: online search in the chats of the page is ON. Written by 'sudo llm-box search on',
+# removed by 'sudo llm-box search off'. The page's server runs the search container from this
+# image and from no other.
+image = $SEARCH_IMAGE
+EOF
+}
+
+# search_is_on -> 0 when root turned the online search on.
+search_is_on() { grep -q '^image *= *[^ ]' "$SEARCH_FILE" 2>/dev/null; }
+
+# ask_server METHOD PATH [SECONDS] -> the page's own answer, asked on this machine with its key.
+ask_server() {
+  curl -sS --max-time "${3:-20}" -X "$1" -H "Authorization: Bearer $(cat $STATE/key)" "http://127.0.0.1:$PORT$2"
+}
+
+# The image of this version, pulled by llmbox, and root's file naming it. A search container
+# made from an earlier image goes: the server makes it anew from the file. Earlier images go too.
+search_install() {
+  local keep old
+  as_user podman pull "$SEARCH_IMAGE" || return 1
+  as_user podman rm -f -t 2 $SEARCH_CONTAINER >/dev/null 2>&1 || true
+  search_file | put_file 644 $SEARCH_FILE || true
+  keep=$(as_user podman image inspect -f '{{.Id}}' "$SEARCH_IMAGE" 2>/dev/null) || return 0
+  for old in $(as_user podman images -q --no-trunc "$SEARCH_REPOSITORY" 2>/dev/null | sort -u); do
+    [ "${old#sha256:}" = "${keep#sha256:}" ] || as_user podman rmi "$old" >/dev/null 2>&1 || true
+  done
+}
+
+# search_words -> what turning the search on means, said before anything is done.
+search_words() {
+  cat <<EOF
+Online search for the chats of the page.
+
+What it does: in a chat, with "Search online" switched on, the model may search the web and
+read web pages to answer. Without it, nothing of a chat ever leaves this box.
+
+What leaves this box, from your home address:
+  - the words of each search, to public search engines (Brave, DuckDuckGo, Google, Mojeek,
+    Startpage), through SearXNG, a search engine that runs here in a container of its own;
+  - a request for each page the model reads, to the site of that page.
+Nothing else of the conversation is sent. The model writes the searches itself, so they hold
+what it thinks is needed to answer.
+
+What it cannot do: the search container reaches the web only (ports 80 and 443 of public
+addresses). This box, your local network and the other containers are closed to it, by its own
+network rules and by the firewall table of the page. It publishes no port. The chat's own
+container stays without any network.
+
+To turn it off again: sudo llm-box search off
+To keep it installed but out of the page: sudo llm-box permissions search off
+EOF
+}
+
+search_on() {
+  [ -x $BIN ] && id $USER_NAME >/dev/null 2>&1 || fail 'online search belongs to the page, which is not installed: sudo ./web.sh'
+  search_words
+  say 'Getting the search engine (SearXNG, AGPL-3.0-or-later, from Docker Hub, about 100 MB)'
+  search_install || fail 'the image of the search engine could not be pulled (see above): online search stays as it was'
+  command -v etckeeper >/dev/null && etckeeper commit 'llm-box: online search on' >/dev/null || true
+  say 'Starting it'
+  local said
+  if said=$(ask_server POST /api/chat/search/start 180 2>&1) && [[ $said == 'The search container runs'* ]]; then
+    echo "$said"
+    echo 'Online search is on: the switch "Search online" shows in the chats (reload the page).'
+  else
+    echo "It is turned on, but did not start: ${said:-the page does not answer}"
+    echo 'Look at: llm-box search status, and journalctl -u llm-box-web -n 30'
+    return 1
+  fi
+}
+
+search_off() {
+  rm -f $SEARCH_FILE
+  if id $USER_NAME >/dev/null 2>&1; then
+    as_user podman rm -f -t 2 $SEARCH_CONTAINER >/dev/null 2>&1 || true
+    as_user sh -c "podman images -q $SEARCH_REPOSITORY | sort -u | xargs -r podman rmi -f" >/dev/null 2>&1 || true
+  fi
+  rm -rf $STATE/search
+  command -v etckeeper >/dev/null && etckeeper commit 'llm-box: online search off' >/dev/null || true
+  echo 'Online search is off: its container, its image and its settings are removed, the switch is'
+  echo 'gone from the chats, and nothing of a chat leaves this box. To turn it on again: sudo llm-box search on'
+}
+
+search_status() {
+  if ! search_is_on; then
+    echo 'Online search: off (not installed). To turn it on: sudo llm-box search on'
+    return 0
+  fi
+  echo "Online search: on ($SEARCH_FILE)"
+  echo "  image: $(sed -n 's/^image *= *//p' $SEARCH_FILE | head -1)"
+  local state said
+  state=$(as_user podman ps -a --filter name=$SEARCH_CONTAINER --format '{{.Status}}' 2>/dev/null | head -1)
+  echo "  container: ${state:-not made yet (the page makes it when it starts, or at the first search)}"
+  if said=$(ask_server GET /api/chat/search 2>/dev/null); then
+    case $said in
+      *'"permitted":false'*) echo '  the page: not offered, the permission is off (sudo llm-box permissions search on)' ;;
+      *'"offered":true'*) echo '  the page: the switch "Search online" shows in the chats' ;;
+      *) echo '  the page: does not offer it (journalctl -u llm-box-web -n 30)' ;;
+    esac
+  else
+    echo '  the page does not answer (llm-box web)'
+  fi
+}
+
+# Online search in the chats: on, off, or how it stands.
+cmd_search() {
+  case ${1:-status} in
+    on) search_on ;;
+    off) search_off ;;
+    status) search_status ;;
+    # After an update: the image this version names, when the search is on with another one.
+    refresh)
+      search_is_on && [ "$(sed -n 's/^image *= *//p' $SEARCH_FILE | head -1)" != "$SEARCH_IMAGE" ] || return 0
+      say 'The search engine of the chats has a newer version'
+      search_install || { echo 'Warning: its image could not be pulled: online search may not work (sudo llm-box search on).'; return 1; }
+      ask_server POST /api/chat/search/start 180 || true; echo ;;
+    *) fail "search takes on, off or status, got '$1'" ;;
+  esac
 }
 
 # Asks for a name and a password (twice), and has the server save them as user llmbox.
@@ -579,6 +719,7 @@ cmd_remove() {
     as_user podman rm -a -f >/dev/null 2>&1 || true
     # The projects' own images: what was installed in their containers.
     as_user sh -c 'podman images -q localhost/llm-box-project | sort -u | xargs -r podman rmi -f' >/dev/null 2>&1 || true
+    as_user sh -c "podman images -q $SEARCH_REPOSITORY | sort -u | xargs -r podman rmi -f" >/dev/null 2>&1 || true
   fi
   rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT $DELEGATE_FILE
   rm -f $ADDR_BIN $ADDR_UNIT $ADDR_PATH_UNIT $ADDR_STATUS $ADDR_STATUS.lock
@@ -589,9 +730,9 @@ cmd_remove() {
   cat <<EOF
 Removed the service, the desktop app, the firewall table and the containers, with what was
 installed in them. Kept: the projects ($PROJECTS),
-the key, settings and conversations ($STATE), what the page's users may do ($PERM_FILE) and the
-user $USER_NAME. To delete them too:
-  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -r $PROJECTS $PERM_FILE
+the key, settings and conversations ($STATE), what the page's users may do ($PERM_FILE), whether
+the chats search online ($SEARCH_FILE, if it was turned on) and the user $USER_NAME. To delete them too:
+  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -rf $PROJECTS $PERM_FILE $SEARCH_FILE
 EOF
 }
 
@@ -602,8 +743,9 @@ main() {
     app) shift; cmd_app "$@" ;;
     password) cmd_password ;;
     firewall) cmd_firewall ;;
+    search) shift; cmd_search "$@" ;;
     remove) cmd_remove ;;
-    -h|--help) sed -n '4,14p' "$0" ;;
+    -h|--help) sed -n '4,15p' "$0" ;;
     *) cmd_install "$@" ;;
   esac
 }

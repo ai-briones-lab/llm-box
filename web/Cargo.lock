@@ -557,6 +557,7 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "libc",
  "pbkdf2",
  "portable-pty",
  "serde",

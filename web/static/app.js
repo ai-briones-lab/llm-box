@@ -128,6 +128,7 @@ async function loadPermissions() {
   $('model-name').hidden = can('model');
   if (!$('options').hidden) options.fill();
   search.load();
+  files.load();
 }
 
 // ---------- Projects and their conversations (the sidebar) ----------
@@ -360,14 +361,17 @@ function showMode(mode) {
   placeholder();
   drawModels();
 }
-// The line under the composer. In a chat it also says why the search switch cannot be used.
+// The line under the composer. In a chat it also says why a switch cannot be used.
 function underHint() {
   const why = state.mode === 'chat' && search.info && search.info.offered && search.info.model_refusal;
+  const whyFiles = state.mode === 'chat' && files.info && files.info.permitted && files.info.model_refusal;
   $('under-hint').textContent = state.mode !== 'chat'
     ? 'Enter to send, Shift+Enter for a new line. While the agent works, a message waits its turn.'
     : why ? `No online search: ${why}.`
-      : search.on() ? 'Enter to send, Shift+Enter for a new line. Search is on: what the model searches for leaves this box.'
-        : 'Enter to send, Shift+Enter for a new line. Answers come from the model on your box.';
+      : whyFiles ? `No files and code: ${whyFiles}.`
+        : search.on() ? 'Enter to send, Shift+Enter for a new line. Search is on: what the model searches for leaves this box.'
+          : files.on() ? 'Enter to send, Shift+Enter for a new line. Files and code is on: the model works in the folder of this chat, with no network.'
+            : 'Enter to send, Shift+Enter for a new line. Answers come from the model on your box.';
 }
 
 // ---------- Online search in the chats ----------
@@ -388,9 +392,15 @@ const search = {
   // What an empty chat says of it.
   newChatText() {
     const why = this.info && this.info.offered && this.info.model_refusal;
-    return this.usable()
-      ? 'Ask anything. The model on your box answers. With "Search online" on, it can search the web and read pages for its answer; it cannot open files or run commands.'
-      : `Ask anything. The model on your box answers from what it knows: here it cannot look online, open files or run commands.${why ? ` No online search: ${why}.` : ''}`;
+    const whyFiles = files.info && files.info.permitted && files.info.model_refusal;
+    const withFiles = ' With "Files and code" on, it can read the files you attach, write files and run code, in a folder that belongs to this chat alone.';
+    if (this.usable()) {
+      return 'Ask anything. The model on your box answers. With "Search online" on, it can search the web and read pages for its answer.'
+        + (files.usable() ? withFiles : ' It cannot open files or run commands.');
+    }
+    if (files.usable()) return `Ask anything. The model on your box answers from what it knows: here it cannot look online.${withFiles}`;
+    return 'Ask anything. The model on your box answers from what it knows: here it cannot look online, open files or run commands.'
+      + (why ? ` No online search: ${why}.` : whyFiles ? ` No files and code: ${whyFiles}.` : '');
   },
   draw() {
     const said = state.mode === 'chat' && chat.empty && document.querySelector('#messages .empty-state p');
@@ -411,6 +421,42 @@ const search = {
 $('search-switch').addEventListener('click', () => {
   prefs.set('llmbox-search', search.wanted() ? 'off' : null);
   search.draw();
+});
+
+// ---------- Files and code in the chats ----------
+// Shown when the box permits it (llm-box permissions chatcode). On, the model gets a folder of
+// this chat alone for the next message: it reads what the person attached there, writes files
+// and runs code in a container that holds nothing else and has no network. Off (as it starts),
+// the chat is a plain one. This browser remembers the switch; attaching a file turns it on.
+const files = {
+  info: null,
+  async load() {
+    try { this.info = await api('/api/chat/files'); } catch (_) { return; }
+    this.draw();
+  },
+  usable() { return !!(this.info && this.info.permitted && !this.info.model_refusal); },
+  wanted() { return prefs.get('llmbox-files') === 'on'; },
+  on() { return this.usable() && this.wanted(); },
+  draw() {
+    const b = $('files-switch');
+    const permitted = !!(this.info && this.info.permitted);
+    b.hidden = !permitted;
+    $('attach-btn').hidden = !permitted;
+    if (permitted) {
+      const why = this.info.model_refusal;
+      b.disabled = !!why;
+      $('attach-btn').disabled = !!why;
+      b.setAttribute('aria-checked', String(this.on()));
+      b.title = why ? `${why}.`
+        : 'The model may read the files you attach, write files and run code, in a folder that belongs to this chat alone. No network there, and nothing of your projects or other chats.';
+      $('attach-btn').title = why ? `${why}.` : `Attach files (at most ${humanSize(this.info.file_max_bytes)} each)`;
+    }
+    search.draw();
+  },
+};
+$('files-switch').addEventListener('click', () => {
+  prefs.set('llmbox-files', files.wanted() ? null : 'on');
+  files.draw();
 });
 
 // want: the chat to open ({ file }); none: a new one.
@@ -434,6 +480,7 @@ function enterCode() {
   state.sessionFile = null;
   state.chats = [];
   $('panel-btn').hidden = true;
+  cfiles.leave();
   try { history.replaceState(null, '', location.pathname); } catch (_) { /* ignore */ }
   drawnWelcome = null;
   renderProjects();
@@ -1235,6 +1282,7 @@ function boxModelChanged(id) {
   loadModels();
   followLoading();
   search.load();
+  files.load();
   chat.send({ type: 'get_state' });
 }
 $('model-select').addEventListener('change', async () => {
@@ -1365,7 +1413,7 @@ function partialJson(s) {
 // replaced and new lines of an edit, a long command. Null for the others.
 function toolInput(name, args) {
   if (!args || typeof args !== 'object') return null;
-  if (typeof args.content === 'string' && (name === 'write' || name === '')) return [{ text: args.content }];
+  if (typeof args.content === 'string' && (name === 'write' || name === 'write_file' || name === '')) return [{ text: args.content }];
   const edits = Array.isArray(args.edits) ? args.edits
     : (typeof args.oldText === 'string' || typeof args.newText === 'string') ? [args] : null;
   if (edits) {
@@ -1425,6 +1473,11 @@ const TOOLS = {
   write: ['pen', 'Writing', 'Wrote'],
   edit: ['pen', 'Editing', 'Edited'],
   bash: ['term', 'Running', 'Ran'],
+  // The four of a chat's folder (the server's own, under names Pi has no tool for).
+  run_command: ['term', 'Running', 'Ran'],
+  read_file: ['file', 'Reading', 'Read'],
+  write_file: ['pen', 'Writing', 'Wrote'],
+  edit_file: ['pen', 'Editing', 'Edited'],
   grep: ['search', 'Searching for', 'Searched for'],
   web_search: ['search', 'Searching online', 'Searched online'],
   web_fetch: ['globe', 'Reading', 'Read'],
@@ -1440,8 +1493,9 @@ function nameTool(d, name) {
 }
 const countLines = (text) => (text ? text.replace(/\n$/, '').split('\n').length : 0);
 // What a finished call says on its line: the lines read or written, the lines an edit took out and put in.
-function toolOutcome(state, tool, args, text) {
+function toolOutcome(state, name, args, text) {
   state.replaceChildren();
+  const tool = String(name || '').replace(/_file$/, '');
   const a = args && typeof args === 'object' ? args : {};
   if (tool === 'web_search') { const n = (text.match(/^\d+\. /gm) || []).length; state.textContent = n ? plural(n, 'result') : 'nothing found'; }
   else if (tool === 'read' && text) state.textContent = plural(countLines(text), 'line');
@@ -1746,6 +1800,7 @@ const chat = {
       if (this.project && state.sessionFile) {
         try { history.replaceState(null, '', `#${encodeURIComponent(this.project)}/${state.sessionFile}`); } catch (_) { /* ignore */ }
       }
+      if (this.project === CHAT) cfiles.chat(state.sessionFile);
       setBusy(!!data.isStreaming);
       // A page opened in the middle of an answer.
       if (data.isStreaming && !this.live) waiting.start(true);
@@ -1816,10 +1871,16 @@ const chat = {
     this.sources = [];
     const box = el('div', 'user');
     // Without what the server added for the model after a step back in the history.
-    const said = hist.ownWords(text);
-    box.append(el('p', null, said.text));
+    const own = hist.ownWords(text);
+    const [said, attached] = this.project === CHAT ? attach.split(own.text) : [own.text, []];
+    if (attached.length) {
+      const list = el('div', 'sent-files');
+      for (const f of attached) list.append(fileCard(f.path, null, f.size));
+      box.append(list);
+    }
+    if (said || !attached.length) box.append(el('p', null, said));
     messagesEl.append(box);
-    if (said.told) messagesEl.append(el('div', 'sys', said.told));
+    if (own.told) messagesEl.append(el('div', 'sys', own.told));
   },
   // The model's reasoning, folded: "Thinking…" while it is written.
   thinkBlock(text, live) {
@@ -1932,6 +1993,7 @@ const chat = {
     if (web && !isError) this.noteSources(tool, result && result.details);
     if (isError) d.querySelector('.tool-state').textContent = web ? 'did not work' : 'failed';
     else toolOutcome(d.querySelector('.tool-state'), tool, a, text);
+    if (this.project === CHAT) { this.fileCards(d, result && result.details); return; }
     if (!isError && a && (tool === 'write' || tool === 'edit') && typeof a.path === 'string' && /\.html?$/i.test(a.path)) {
       const rel = relativePath(a.path);
       if (!d.nextElementSibling || !d.nextElementSibling.classList.contains('open-preview')) {
@@ -1944,6 +2006,19 @@ const chat = {
         d.after(line);
       }
     }
+  },
+
+  // Under a call of a chat's model: the files it made or changed, each a card that opens the
+  // file beside the chat.
+  fileCards(d, details) {
+    const list = details && Array.isArray(details.files) ? details.files : [];
+    if (!list.length || (d.nextElementSibling && d.nextElementSibling.classList.contains('file-cards'))) return;
+    const line = el('div', 'file-cards');
+    for (const f of list) {
+      if (f && typeof f.path === 'string') line.append(fileCard(f.path, f.change === 'changed' ? 'Changed' : 'Made'));
+    }
+    if (details.more > 0) line.append(el('span', 'more', `and ${plural(details.more, 'other file')}`));
+    d.after(line);
   },
 
   onMessageStart(m) {
@@ -2061,6 +2136,7 @@ const chat = {
     waiting.say(null);
     this.finishTool(rec.toolCallId, rec.toolName, rec.result, rec.isError, rec.args);
     scrollDown();
+    if (this.project === CHAT) { cfiles.load(true); return; }
     if (activeTab === 'files' && panelShown()) loadFiles(state.filesPath);
   },
   onCompactionEnd(rec) {
@@ -2486,11 +2562,15 @@ $('input').addEventListener('input', fitInput);
 
 $('composer').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  const text = $('input').value;
-  if (!text.trim()) return;
+  const typed = $('input').value;
+  const attached = state.current === CHAT ? attach.ready() : [];
+  if (!typed.trim() && !attached.length) return;
+  if (state.current === CHAT && attach.busy) { attach.say('A file is still being sent to the box: wait a moment, then send.'); return; }
+  // What was attached goes with the message as its last lines: the model is told where the files are.
+  const text = attach.join(typed, attached);
   const cmd = { type: 'prompt', message: text };
-  // The person's switch for this message; the server decides whether the model gets the tools.
-  if (state.current === CHAT) cmd.search = search.on();
+  // The person's switches for this message; the server decides whether the model gets the tools.
+  if (state.current === CHAT) { cmd.search = search.on(); cmd.files = files.on(); }
   if (state.busy) cmd.streamingBehavior = 'followUp';
   // As many conversations of the project work as may at a time: said here, the text stays.
   const others = state.chats.filter((c) => c.working && c.file !== state.sessionFile).length;
@@ -2509,6 +2589,7 @@ $('composer').addEventListener('submit', (ev) => {
   if (sentId) {
     chat.prompts[sentId] = text;
     $('input').value = ''; fitInput();
+    if (attached.length) attach.clear();
     if (shared) {
       chat.warned.add(state.current);
       sysLine('Another conversation of this project is at work too. Both work in the same folder and can change the same files; they take turns on the model, so each is slower.');
@@ -2668,6 +2749,302 @@ $('files-up').addEventListener('click', () => {
 });
 $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
 
+// ---------- The files of a chat ----------
+// A card of the conversation for one file of the chat: pressed, the file opens beside the chat.
+function fileCard(path, word, size) {
+  const b = el('button', 'file-card');
+  b.type = 'button';
+  const name = path.split('/').pop();
+  b.append(icon(/\.(png|jpe?g|gif|webp|svg)$/i.test(name) ? 'eye' : 'file', true));
+  if (word) b.append(el('span', 'w', word));
+  b.append(el('span', 'n', word ? path : name));
+  if (size) b.append(el('span', 'm', size));
+  b.title = `Open ${path}`;
+  b.addEventListener('click', () => cfiles.openFile(path));
+  return b;
+}
+
+// The panel beside a chat: the list of the chat's folder, one file shown, the downloads.
+const cfiles = {
+  file: null,      // the chat (its conversation file) the panel is for
+  data: null,      // the server's last list
+  shown: null,     // the path of the file that is open
+  closedFor: null, // the chat whose panel the person closed: it stays closed until asked for
+  chat(file) {
+    if (file === this.file) return;
+    this.file = file || null;
+    this.data = null;
+    this.back();
+    attach.clear();
+    this.draw();
+    this.show(false);
+    if (this.file) this.load(true);
+  },
+  leave() {
+    this.file = null;
+    this.data = null;
+    this.back();
+    attach.clear();
+    this.draw();
+    document.body.dataset.panel = 'closed';
+  },
+  // opening: the panel may open by itself (wide screens), when the chat has files.
+  async load(opening) {
+    const file = this.file;
+    if (!file || state.current !== CHAT) return;
+    let data;
+    try { data = await api(`/api/chat/files/${encodeURIComponent(file)}`); } catch (_) { return; }
+    if (file !== this.file) return;
+    const had = !!(this.data && this.data.files.length);
+    this.data = data;
+    this.draw();
+    if (opening && !had && data.files.length && wideScreen.matches && this.closedFor !== file && prefs.get('llmbox-chat-files') !== 'closed') this.show(true);
+    if (this.shown && panelShown()) {
+      if (data.files.some((f) => f.path === this.shown)) this.view(this.shown); else this.back();
+    }
+  },
+  show(open) {
+    const inside = $('chat-panel').contains(document.activeElement);
+    document.body.dataset.panel = open ? 'open' : 'closed';
+    $('cf-btn').setAttribute('aria-expanded', String(open));
+    if (!open && inside) $('cf-btn').focus();
+  },
+  url(path, download) {
+    if (!this.data) return null;
+    return this.data.view + path.split('/').map(encodeURIComponent).join('/') + (download ? '?download=1' : '');
+  },
+  draw() {
+    const list = (this.data && this.data.files) || [];
+    $('cf-btn').hidden = !list.length;
+    $('cf-count').textContent = list.length ? String(list.length) : '';
+    $('cf-all').hidden = !list.length;
+    if (this.file) $('cf-all').href = `/api/chat/files/${encodeURIComponent(this.file)}/archive`;
+    const ul = $('cf-list');
+    ul.replaceChildren();
+    if (!list.length) ul.append(el('li', 'note', 'This chat has no files yet. What you attach and what the model writes shows here.'));
+    for (const f of list.slice().sort((a, b) => a.path.localeCompare(b.path))) {
+      const li = el('li', 'cf-row');
+      const b = el('button');
+      b.type = 'button';
+      b.append(icon(f.special ? 'note' : 'file', true), el('span', 'n', f.path), el('span', 'm', f.special ? 'not a plain file' : humanSize(f.size)));
+      b.disabled = !!f.special;
+      b.addEventListener('click', () => this.openFile(f.path));
+      li.append(b);
+      if (!f.special) {
+        const a = el('a', 'ghost');
+        a.href = this.url(f.path, true);
+        a.setAttribute('download', f.path.split('/').pop());
+        a.setAttribute('aria-label', `Download ${f.path}`);
+        a.title = 'Download';
+        a.append(icon('dl', true));
+        li.append(a);
+      }
+      ul.append(li);
+    }
+    const d = this.data;
+    $('cf-size').textContent = !d ? ''
+      : `This chat: ${humanSize(d.bytes)} of ${humanSize(d.chat_max_bytes)}. All chats: ${humanSize(d.total_bytes)} of ${humanSize(d.total_max_bytes)}.`
+        + (d.truncated ? ' The list is cut: the folder holds more files than are shown.' : '')
+        + ' Chats and their files are in no backup.';
+  },
+  // A card or a row was pressed: the panel opens on that file.
+  async openFile(path) {
+    if (!this.data || !this.data.files.some((f) => f.path === path)) await this.load(false);
+    this.closedFor = null;
+    this.show(true);
+    if (this.data && this.data.files.some((f) => f.path === path)) this.view(path);
+    else { this.back(); sysLine(`${path} is no longer in the folder of this chat.`); }
+  },
+  back() {
+    this.shown = null;
+    $('cf-view').hidden = true;
+    $('cf-list').hidden = false;
+    $('cf-size').hidden = false;
+    $('cf-ask').hidden = true;
+    $('cf-frame').removeAttribute('src');
+    $('cf-img').removeAttribute('src');
+    $('cf-text').textContent = '';
+  },
+  async view(path) {
+    const f = this.data.files.find((x) => x.path === path);
+    const url = this.url(path);
+    this.shown = path;
+    $('cf-view').hidden = false;
+    $('cf-list').hidden = true;
+    $('cf-size').hidden = true;
+    $('cf-ask').hidden = true;
+    $('cf-name').textContent = `${path} (${humanSize(f.size)})`;
+    $('cf-dl').href = this.url(path, true);
+    $('cf-dl').setAttribute('download', path.split('/').pop());
+    const parts = { text: $('cf-text'), img: $('cf-img-box'), frame: $('cf-frame'), other: $('cf-other') };
+    const only = (which) => { for (const k of Object.keys(parts)) parts[k].hidden = k !== which; };
+    const other = (why) => { $('cf-other').textContent = why; only('other'); };
+    const fresh = url + '?_=' + f.modified + '-' + f.size;
+    if (/\.(png|jpe?g|gif|webp|bmp|ico|svg)$/i.test(path)) {
+      $('cf-img').alt = path;
+      $('cf-img').src = fresh;
+      only('img');
+    } else if (/\.html?$/i.test(path)) {
+      // Shown apart from this page: it cannot use the page's cookie or the box's API.
+      $('cf-frame').src = fresh;
+      only('frame');
+    } else if (/\.pdf$/i.test(path)) {
+      other(`A PDF (${humanSize(f.size)}) cannot be shown here. Download it to open it.`);
+    } else if (f.size > 2 * 1048576) {
+      other(`${humanSize(f.size)}: too large to show here. Download it to open it.`);
+    } else {
+      $('cf-text').textContent = '';
+      only('text');
+      try {
+        const res = await fetch(fresh, { credentials: 'omit' });
+        if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (this.shown !== path) return;
+        if (buf.subarray(0, 4096).includes(0)) other(`Not a text file (${humanSize(buf.length)}): it cannot be shown here. Download it to open it.`);
+        else $('cf-text').textContent = new TextDecoder().decode(buf);
+      } catch (e) { other('Cannot read: ' + e.message); }
+    }
+  },
+  async remove() {
+    const path = this.shown;
+    if (!path || !this.file) return;
+    try { await api(`/api/chat/files/${encodeURIComponent(this.file)}/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' }); }
+    catch (e) { sysLine(`${path} was not deleted: ${e.message}`, true); }
+    attach.drop(path);
+    this.back();
+    this.load(false);
+  },
+};
+$('cf-btn').addEventListener('click', () => {
+  const open = !panelShown();
+  cfiles.closedFor = open ? null : cfiles.file;
+  if (wideScreen.matches) prefs.set('llmbox-chat-files', open ? null : 'closed');
+  cfiles.show(open);
+});
+$('cf-close').addEventListener('click', () => {
+  cfiles.closedFor = cfiles.file;
+  if (wideScreen.matches) prefs.set('llmbox-chat-files', 'closed');
+  cfiles.show(false);
+});
+$('cf-refresh').addEventListener('click', () => cfiles.load(false));
+$('cf-back').addEventListener('click', () => cfiles.back());
+$('cf-del').addEventListener('click', () => { $('cf-ask').hidden = !$('cf-ask').hidden; });
+$('cf-del-no').addEventListener('click', () => { $('cf-ask').hidden = true; });
+$('cf-del-yes').addEventListener('click', () => cfiles.remove());
+
+// What the person attaches to the next message: each file is sent to the box at once, kept in
+// `uploads/` of the chat's folder, and named in the message, so that the model knows where it is.
+const ATTACHED = 'Attached files, in the folder of this chat:';
+const attach = {
+  items: [],   // { name, size, path (once it is on the box), failed }
+  busy: 0,     // files on their way
+  say(text) {
+    $('attach-note').textContent = text || '';
+    $('attach-note').hidden = !text;
+  },
+  ready() { return this.items.filter((i) => i.path); },
+  clear() { this.items = []; this.say(''); this.draw(); },
+  drop(path) { this.items = this.items.filter((i) => i.path !== path); this.draw(); },
+  // The message as it is sent, and back: the text and the files named under it.
+  join(text, items) {
+    if (!items.length) return text;
+    return `${text.trim()}\n\n${ATTACHED}\n${items.map((i) => `- ${i.path} (${humanSize(i.size)})`).join('\n')}`.trim();
+  },
+  split(text) {
+    const at = text.lastIndexOf(ATTACHED);
+    if (at < 0 || (at > 0 && text[at - 1] !== '\n')) return [text, []];
+    const found = [];
+    for (const line of text.slice(at + ATTACHED.length).split('\n')) {
+      const m = /^- (.+) \(([^()]+)\)$/.exec(line);
+      if (m) found.push({ path: m[1], size: m[2] });
+      else if (line.trim()) return [text, []];
+    }
+    return found.length ? [text.slice(0, at).trim(), found] : [text, []];
+  },
+  draw() {
+    const ul = $('attached');
+    ul.hidden = !this.items.length;
+    ul.replaceChildren();
+    for (const it of this.items) {
+      const li = el('li', it.path ? null : 'sending');
+      li.append(icon('file', true), el('span', 'n', it.name), el('span', 'm', it.path ? humanSize(it.size) : 'sending…'));
+      const x = el('button', 'ghost');
+      x.type = 'button';
+      x.setAttribute('aria-label', `Remove ${it.name}`);
+      x.title = 'Remove';
+      x.append(icon('x', true));
+      x.disabled = !it.path;
+      x.addEventListener('click', () => this.remove(it));
+      li.append(x);
+      ul.append(li);
+    }
+  },
+  async remove(it) {
+    this.items = this.items.filter((i) => i !== it);
+    this.draw();
+    try { await api(`/api/chat/files/${encodeURIComponent(cfiles.file)}/file?path=${encodeURIComponent(it.path)}`, { method: 'DELETE' }); } catch (_) { /* gone already */ }
+    cfiles.load(false);
+  },
+  async add(list) {
+    const chosen = [...list];
+    if (!chosen.length || state.current !== CHAT) return;
+    this.say('');
+    if (!files.info || !files.info.permitted) { this.say('This box does not let its chats use files.'); return; }
+    if (files.info.model_refusal) { this.say(`No files here: ${files.info.model_refusal}.`); return; }
+    const file = cfiles.file;
+    if (!file || !chat.ws) { this.say('The chat is not connected yet: try again in a moment.'); return; }
+    // The model has to get its file tools to read what is attached.
+    if (!files.wanted()) { prefs.set('llmbox-files', 'on'); files.draw(); }
+    const said = [];
+    for (const f of chosen) {
+      if (f.size > files.info.file_max_bytes) {
+        said.push(`"${f.name}" is ${humanSize(f.size)}: larger than ${humanSize(files.info.file_max_bytes)}, the most one attached file may be.`);
+        continue;
+      }
+      const it = { name: f.name, size: f.size, path: null };
+      this.items.push(it);
+      this.busy++;
+      this.draw();
+      try {
+        const kept = await api(`/api/chat/files/${encodeURIComponent(file)}/upload?name=${encodeURIComponent(f.name)}`, { method: 'POST', body: f, headers: { 'Content-Type': 'application/octet-stream' } });
+        it.path = kept.path; it.name = kept.name; it.size = kept.size;
+      } catch (e) {
+        this.items = this.items.filter((i) => i !== it);
+        said.push(/^\d{3} /.test(e.message) || e.message === 'Failed to fetch' ? `"${f.name}" was not attached: the box did not take it (${e.message}).` : e.message);
+      }
+      this.busy--;
+      if (file !== cfiles.file) return;
+      this.draw();
+    }
+    this.say(said.join(' '));
+    cfiles.load(true);
+    $('input').focus();
+  },
+};
+$('attach-btn').addEventListener('click', () => $('attach-input').click());
+$('attach-input').addEventListener('change', () => { attach.add($('attach-input').files); $('attach-input').value = ''; });
+$('input').addEventListener('paste', (ev) => {
+  const got = ev.clipboardData && ev.clipboardData.files;
+  if (state.current !== CHAT || !got || !got.length) return;
+  ev.preventDefault();
+  attach.add(got);
+});
+// Files dropped on the conversation of a chat are attached; anywhere else the page stays as it is.
+const dropZone = document.querySelector('.main');
+const carriesFiles = (ev) => state.current === CHAT && ev.dataTransfer && [...ev.dataTransfer.types].includes('Files');
+dropZone.addEventListener('dragover', (ev) => {
+  if (!carriesFiles(ev)) return;
+  ev.preventDefault();
+  dropZone.classList.add('dropping');
+});
+dropZone.addEventListener('dragleave', (ev) => { if (!dropZone.contains(ev.relatedTarget)) dropZone.classList.remove('dropping'); });
+dropZone.addEventListener('drop', (ev) => {
+  dropZone.classList.remove('dropping');
+  if (!carriesFiles(ev)) return;
+  ev.preventDefault();
+  attach.add(ev.dataTransfer.files);
+});
+
 // ---------- Preview ----------
 function openPreview(path) {
   $('preview-path').value = path;
@@ -2782,7 +3159,7 @@ const live = {
   asking: false,
   twice: false,   // the processor's use needs two readings: the second one is asked for soon
   shape: '',      // the groups and rows drawn, to change only their numbers while it stays the same
-  seen() { return panelShown() && document.visibilityState === 'visible'; },
+  seen() { return panelShown() && state.mode !== 'chat' && document.visibilityState === 'visible'; },
   // Now, and from then on: when the panel opens, the page comes to the front, the project changes.
   restart() {
     clearTimeout(this.timer);

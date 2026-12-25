@@ -247,9 +247,30 @@ pub async fn download(app: Arc<App>, name: String) -> Response {
     .map(String::from)
     .to_vec();
     args.extend([dir.display().to_string(), ".".into()]);
+    packed(
+        &app,
+        head,
+        conversations,
+        &args,
+        name.clone(),
+        format!("{name}-{}.tar.gz", date(made)),
+    )
+}
+
+/// An archive written while it is sent: `head` and `conversations` first, then what `tar`
+/// (run with `args`, as the owner of what the containers wrote) reads, all through `gzip`.
+/// `label` names it in the log. Also the files of a chat (`chatfiles`).
+pub fn packed(
+    app: &App,
+    head: Vec<u8>,
+    conversations: Vec<(String, std::fs::File, u64)>,
+    args: &[String],
+    label: String,
+    filename: String,
+) -> Response {
     let tar = app
         .runtime
-        .as_owner("tar", &args)
+        .as_owner("tar", args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -267,14 +288,13 @@ pub async fn download(app: Arc<App>, name: String) -> Response {
         (Err(e), _) | (_, Err(e)) => {
             return text(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("The backup could not be started (tar, gzip): {e}"),
+                format!("The archive could not be started (tar, gzip): {e}"),
             );
         }
     };
     let gzip_in = gzip.stdin.take().expect("piped");
     let mut packed = gzip.stdout.take().expect("piped");
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(8);
-    let project = name.clone();
     tokio::spawn(async move {
         let fed = tokio::spawn(feed(head, conversations, tar, gzip_in));
         let mut buf = vec![0u8; 64 * 1024];
@@ -299,7 +319,7 @@ pub async fn download(app: Arc<App>, name: String) -> Response {
             }
         });
         if let Err(e) = done.and(packed) {
-            eprintln!("[{project}] backup not completed: {e}");
+            eprintln!("[{label}] archive not completed: {e}");
             let _ = tx.send(Err(e)).await;
         }
     });
@@ -310,7 +330,7 @@ pub async fn download(app: Arc<App>, name: String) -> Response {
         .header(header::CONTENT_TYPE, "application/gzip")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{name}-{}.tar.gz\"", date(made)),
+            format!("attachment; filename=\"{filename}\""),
         )
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "no-store")

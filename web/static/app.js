@@ -138,6 +138,7 @@ async function loadProjects() {
     const [projects, box] = await Promise.all([api('/api/projects'), api('/api/model').catch(() => null)]);
     state.projects = projects;
     state.working = (box && box.busy) || [];
+    if (box) done.projects(state.working);
     setBox(true);
   } catch (e) { console.error(e); setBox(false); return; }
   // Deleted or renamed from another page.
@@ -1697,6 +1698,7 @@ const chat = {
       case 'llmbox_model': if (rec.model !== state.boxModel) boxModelChanged(rec.model); return;
       case 'llmbox_chats':
         state.chats = rec.chats || [];
+        done.otherChats(this.project, state.chats);
         if (rec.max_working) state.maxWorking = rec.max_working;
         renderProjects();
         return;
@@ -1711,6 +1713,7 @@ const chat = {
       case 'agent_start': setBusy(true); waiting.start(); return;
       case 'agent_settled':
         setBusy(false); this.live = null; this.send({ type: 'get_session_stats' });
+        done.settled(rec);
         // A conversation is listed from its first message on, and moves up when it changes.
         if (this.project) loadSessions(this.project);
         return;
@@ -3307,6 +3310,7 @@ if (location.hash.slice(1).split('/')[0] === CHAT || (location.hash.length < 2 &
 
 (async function start() {
   hist.init();
+  done.init();
   theme.show();
   setComposer(false);
   await loadPermissions();

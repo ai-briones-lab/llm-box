@@ -257,6 +257,13 @@ llm-box context qwen4 64k --light on    # the lighter context memory (off again:
   off the network: `sudo ./web.sh --local-only`, then `ssh -L 9932:127.0.0.1:9932 <box>`
   and <http://127.0.0.1:9932>.
   `sudo ./web.sh remove` takes it away and keeps the projects.
+  When the agent finishes while you look at something else, the name of the browser's tab says so
+  ("✓ Finished: my-project"). The bell in the top bar adds a sound and, where the browser lets a
+  page do it, a notification of your system: browsers allow that on the box itself (`127.0.0.1`,
+  also through an SSH tunnel) and in `llm-box app`, not at an address of the local network, where
+  you get the sound. The page must stay open; another project than the one on the screen is
+  noticed within 15 seconds (a browser may take up to a minute or so when the tab is in the background). The choice is
+  kept in that browser.
   What the page's users may do there (create or delete projects, the Internet switch, the
   terminal...) is yours to decide: see [below](#what-the-people-who-use-the-page-may-do).
 - Without SSH, optional: `llm-box vpn` (or `sudo ./wireguard.sh`) makes the box a

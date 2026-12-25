@@ -8,7 +8,8 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use gtk::{gdk, gio, glib, prelude::*};
 use webkit6::{
     CookieAcceptPolicy, CookiePersistentStorage, LoadEvent, NavigationPolicyDecision,
-    NavigationType, NetworkSession, PolicyDecisionType, WebView, prelude::*,
+    NavigationType, NetworkSession, PolicyDecisionType, SecurityOrigin, WebContext, WebView,
+    prelude::*,
 };
 
 const ID: &str = "io.github.ai_briones_lab.llmbox";
@@ -74,7 +75,17 @@ fn build(app: &gtk::Application, url: &str) {
             cookies.set_persistent_storage(file, CookiePersistentStorage::Sqlite);
         }
     }
-    let view = WebView::builder().network_session(&session).build();
+    // The page's bell may show notifications here without asking: they are the reason to have
+    // it on. No other site gets them.
+    let context = WebContext::new();
+    let allowed = SecurityOrigin::for_uri(url);
+    context.connect_initialize_notification_permissions(move |context| {
+        context.initialize_notification_permissions(&[&allowed], &[]);
+    });
+    let view = WebView::builder()
+        .network_session(&session)
+        .web_context(&context)
+        .build();
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title(OPENING)
@@ -90,6 +101,22 @@ fn build(app: &gtk::Application, url: &str) {
         move |view| {
             let title = view.title().filter(|t| !t.is_empty());
             window.set_title(Some(title.as_deref().unwrap_or(OPENING)));
+        }
+    ));
+
+    // A click on a notification brings the window to the front.
+    view.connect_show_notification(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        false,
+        move |_, notification| {
+            notification.connect_clicked(glib::clone!(
+                #[weak]
+                window,
+                move |_| window.present()
+            ));
+            false // WebKit shows it
         }
     ));
 

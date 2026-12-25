@@ -33,6 +33,8 @@
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
     <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4"/></symbol>
+    <symbol id="i-bell-off" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 9.5-4.9M18 11v5l1.5 2H8M10 21h4M4 4l16 16"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-pen" viewBox="0 0 24 24"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
@@ -85,9 +87,11 @@
         <span class="p" id="current-project"></span><span class="sep" id="title-sep" aria-hidden="true" hidden>/</span><span class="c" id="current-conv"></span>
       </div>
       <button type="button" class="net-chip" id="net-chip" hidden title="This project can reach the Internet. Change it in the project options."><svg class="i s" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Internet on</span><span class="sr">, open the project options</span></button>
+      <button type="button" class="ghost" id="bell-btn" aria-label="Tell me when the agent finishes" aria-pressed="false"><svg class="i" aria-hidden="true"><use id="bell-ico" href="#i-bell-off"/></svg></button>
       <button type="button" class="ghost" id="theme-btn" aria-label="Switch between light and dark" title="Light / dark"><svg class="i" aria-hidden="true"><use id="theme-ico" href="#i-moon"/></svg></button>
       <button type="button" class="ghost chat-only files-btn" id="cf-btn" hidden aria-label="Show or hide the files of this chat" title="The files of this chat" aria-expanded="false" aria-controls="chat-panel"><svg class="i" aria-hidden="true"><use href="#i-folder"/></svg><span id="cf-count" class="count"></span></button>
       <button type="button" class="ghost code-only" id="panel-btn" hidden aria-label="Show or hide files, preview, terminal, history" title="Files, preview, terminal, history" aria-expanded="false" aria-controls="panel"><svg class="i" aria-hidden="true"><use href="#i-panel"/></svg></button>
+      <p id="bell-note" class="bell-note" role="status" hidden></p>
     </header>
 
     <div class="scroll" id="scroll">
@@ -394,6 +398,7 @@
 <script src="/static/markdown-it.min.js"></script>
 <script src="/static/purify.min.js"></script>
 <script src="/static/history.js"></script>
+<script src="/static/notify.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

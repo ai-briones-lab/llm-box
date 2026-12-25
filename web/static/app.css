@@ -437,6 +437,45 @@ body.resizing iframe, body.resizing .term { pointer-events: none; }
 .file-view { flex: 2; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--border); }
 .file-view pre { flex: 1; min-height: 0; margin: 0; padding: 10px 12px; overflow: auto; background: var(--sunken); white-space: pre; line-height: 1.5; }
 .file-view pre:focus-visible { outline-offset: -2px; }
+/* History: the states kept, one entry open under the list */
+.hist button { flex-direction: column; align-items: stretch; gap: 1px; padding: 6px 8px; }
+.hist button[aria-current=true] { background: var(--accent-soft); }
+.hist-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.hist-top .n { flex: 0 1 auto; }
+.hist-now { font-size: 11px; color: var(--accent); border: 1px solid currentColor; border-radius: 999px; padding: 0 6px; flex: none; }
+.hist-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-n { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+.hist-n span + span { margin-left: 6px; }
+.hist-n .add, .hist-file pre .add { color: var(--add); }
+.hist-n .del, .hist-file pre .del { color: var(--del); }
+.hist .hist-more { align-items: center; color: var(--muted); font-size: 13px; }
+.hist-skipped { margin: 0; padding: 8px 14px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.hist-view { flex: 3; }
+.hist-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px 16px; }
+.hist-body:focus-visible { outline-offset: -2px; }
+.hist-body .hint { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.hist-back { margin: 0 0 12px; }
+.hist-ask { margin-top: 8px; padding: 10px 12px; background: var(--accent-soft); border-radius: var(--r-s); font-size: 13.5px; }
+.hist-ask p { margin: 0 0 8px; }
+.hist-ask .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.hist-ask p.error { margin: 8px 0 0; }
+.hist-file { border: 1px solid var(--border); border-radius: var(--r-s); margin: 0 0 8px; overflow: hidden; }
+.hist-file summary { display: flex; align-items: baseline; gap: 8px; padding: 6px 10px; cursor: pointer; font-size: 13px; list-style: none; }
+.hist-file summary::-webkit-details-marker { display: none; }
+.hist-file summary:hover { background: var(--hover); }
+.hist-file summary .n { flex: 1; min-width: 0; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-kind { font-size: 11px; border-radius: 999px; padding: 0 6px; border: 1px solid currentColor; flex: none; }
+.hist-kind.added { color: var(--add); }
+.hist-kind.deleted { color: var(--del); }
+.hist-file pre { margin: 0; padding: 8px 10px; overflow-x: auto; background: var(--sunken); border-top: 1px solid var(--border); font-size: 12.5px; line-height: 1.5; white-space: pre; }
+.hist-file pre .hunk { color: var(--faint); }
+/* Under an answer that changed files */
+.hist-line button.link { background: none; border: 0; padding: 0 0 0 10px; color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 2px; }
+.hist-line button.link:hover { color: var(--accent-hover); }
+.hist-undo { display: block; margin-top: 6px; }
+.hist-undo .row { display: flex; gap: 8px; justify-content: center; margin-top: 6px; }
+#history-state { font-family: var(--sans); }
+.set #opt-hist-confirm { margin-top: 10px; }
 /* The page the agent wrote keeps its own colours: white under it, as in a browser. */
 .pv { flex: 1; min-height: 0; margin: 12px; width: calc(100% - 24px); border: 1px solid var(--border); border-radius: var(--r-m); background: #fff; }
 /* The terminal sizes itself to #terminal: the space around it is on the box outside. */
@@ -579,6 +618,8 @@ a.btn { color: var(--text); text-decoration: none; }
   .col { padding: 0 14px; }
   .thread .user p { max-width: 90%; }
   .panel { inset: 0; width: 100%; border-left: 0; }
+  /* Four tabs and the button that closes the panel: without the tabs' icons. */
+  .panel-head .tab svg { display: none; }
   .dock { padding-bottom: 10px; }
   .queued-list, .strip { margin: 0 10px; }
   .queued { padding: 7px 12px; gap: 6px; }

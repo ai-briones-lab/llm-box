@@ -7,6 +7,7 @@ mod agent;
 mod auth;
 mod backup;
 mod boxmodel;
+mod history;
 mod limits;
 mod live;
 mod llama;
@@ -111,6 +112,12 @@ pub struct Args {
     /// What a restore leaves free on the disk of the projects, in MiB.
     #[arg(long, default_value_t = 1024)]
     restore_keep_free_mb: u64,
+    /// The Git program that keeps the projects' history (with containers: in the box's image).
+    #[arg(long, default_value = "git")]
+    git: String,
+    /// A file larger than this many MiB is left out of a project's history.
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
+    history_max_file_mb: u64,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -152,6 +159,8 @@ pub struct App {
     pub restore_gate: tokio::sync::Mutex<()>,
     /// The search container of the chats, when root has turned the online search on.
     pub search: searchbox::SearchBox,
+    /// The projects' history: a commit after each answer, and the way back.
+    pub history: history::History,
 }
 
 #[tokio::main]
@@ -259,6 +268,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
     runtime.remove_outdated_containers(&store).await;
     runtime.secure_running_containers(&store).await;
     backup::remove_leftovers(&store, &runtime).await;
+    history::History::remove_keepers(&runtime).await;
     let search = searchbox::SearchBox::new(
         args.search_file.clone(),
         args.state.join("search"),
@@ -295,6 +305,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         },
         restore_gate: tokio::sync::Mutex::new(()),
         search,
+        history: history::History::new(args.git.clone(), args.history_max_file_mb),
     })
 }
 
@@ -336,6 +347,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/models", get(list_models))
         .route("/api/model", get(get_model).put(set_model))
         .route("/api/permissions", get(get_permissions))
+        .merge(history::routes())
         .layer(middleware::from_fn_with_state(app.clone(), require_key));
     Router::new()
         .route("/", get(index))
@@ -503,6 +515,10 @@ fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
     Some(match file {
         "app.js" => (
             include_bytes!("../static/app.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "history.js" => (
+            include_bytes!("../static/history.js"),
             "text/javascript; charset=utf-8",
         ),
         "theme.js" => (
@@ -884,6 +900,8 @@ async fn rename_project_now(app: Arc<App>, name: String, to: NewName) -> Respons
         );
     }
     app.agents.stop(&name);
+    // Its history is renamed with its settings; the container that holds it open goes first.
+    app.history.release(&app, &name).await;
     if let Err(e) = app.runtime.recreate_on_next_start(&name).await {
         return io_error(e);
     }
@@ -922,6 +940,8 @@ async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -
         Err(e) => return io_error(e),
     };
     app.agents.stop(&name);
+    // Its history goes with its settings and conversations.
+    app.history.release(&app, &name).await;
     if let Err(e) = app.runtime.reset_system(&name).await {
         return io_error(e);
     }
@@ -1395,6 +1415,7 @@ fn agent_link(app: Arc<App>, name: String, q: ChatQuery, ws: WebSocketUpgrade) -
                 let events = a.subscribe();
                 hello.push(a.status());
                 seat = Some((a, events));
+                history::warm(&app, &name);
             }
             Err(e) => hello.push(json!({"type": "llmbox_refused", "detail": e}).to_string()),
         }
@@ -1442,7 +1463,11 @@ fn agent_link(app: Arc<App>, name: String, q: ChatQuery, ws: WebSocketUpgrade) -
                                     (Some(f), _) if app.agents.held_elsewhere(&name, &f, agent) =>
                                         Err("this conversation is open in another agent: open it from the list".to_string()),
                                     (_, Some(_)) => match app.agents.claim_work(&app, &name, agent) {
-                                        Ok(()) => agent.send(&t).await,
+                                        // What changed outside the conversations is committed first.
+                                        Ok(()) => match history::before(&app, &name, agent, &t).await {
+                                            Ok(t) => agent.send(&t).await,
+                                            Err(e) => Err(e),
+                                        },
                                         Err(e) => Err(e),
                                     },
                                     _ => agent.send(&t).await,

@@ -674,6 +674,7 @@ const options = {
     this.resetRestore();
     this.askDelete(false);
     this.loadSystem();
+    hist.fillOptions(this.project);
     this.error('');
     this.fillLimits();
     this.addresses = p && p.addresses ? [...p.addresses] : [];
@@ -1647,6 +1648,7 @@ const chat = {
         return;
       case 'llmbox_opened': return this.onOpened(rec);
       case 'llmbox_refused': return this.onRefused(rec);
+      case 'llmbox_history': return hist.onRecord(rec);
       // What the agent was in the middle of when it listed its messages: the answer being
       // written, the commands that run. Drawn like the records they are, under those messages.
       case 'llmbox_replay':
@@ -1813,8 +1815,11 @@ const chat = {
     this.empty = false;
     this.sources = [];
     const box = el('div', 'user');
-    box.append(el('p', null, text));
+    // Without what the server added for the model after a step back in the history.
+    const said = hist.ownWords(text);
+    box.append(el('p', null, said.text));
     messagesEl.append(box);
+    if (said.told) messagesEl.append(el('div', 'sys', said.told));
   },
   // The model's reasoning, folded: "Thinking…" while it is written.
   thinkBlock(text, live) {
@@ -2530,6 +2535,7 @@ function showTab(name) {
   for (const b of document.querySelectorAll('.tab-body')) b.hidden = b.id !== 'tab-' + name;
   if (name === 'terminal' && state.current) { term.connect(state.current); setTimeout(() => term.fit(), 50); }
   if (name === 'files' && state.current) loadFiles(state.filesPath);
+  if (name === 'history' && state.current) hist.load();
 }
 
 const wideScreen = window.matchMedia('(min-width: 1181px)');
@@ -2923,6 +2929,7 @@ document.addEventListener('visibilitychange', wakeAsleep);
 if (location.hash.slice(1).split('/')[0] === CHAT || (location.hash.length < 2 && prefs.get('llmbox-mode') === 'chat')) document.body.dataset.mode = 'chat';
 
 (async function start() {
+  hist.init();
   theme.show();
   setComposer(false);
   await loadPermissions();

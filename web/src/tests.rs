@@ -13,6 +13,8 @@ use tower::ServiceExt;
 
 use super::*;
 
+mod history;
+
 /// The stand-in router's model list (changed by tests) and the request lines it got.
 #[derive(Clone)]
 struct FakeRouter {
@@ -70,6 +72,11 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_with(&[]).await
+}
+
+/// The same with more options for the server.
+async fn env_with(more: &[&str]) -> Env {
     let dir = tempfile::tempdir().unwrap();
     // A stand-in Pi: answers each command with a response carrying it, and says where it runs
     // and with which options;
@@ -83,30 +90,34 @@ async fn env() -> Env {
     )
     .unwrap();
     let (router_url, router) = fake_router().await;
-    let args = Args::parse_from([
-        "llm-box-web",
-        "--runtime",
-        "local",
-        "--projects",
-        dir.path().join("projects").to_str().unwrap(),
-        "--state",
-        dir.path().join("state").to_str().unwrap(),
-        "--router",
-        &router_url,
-        "--pi",
-        &format!("sh {}", fake_pi.display()),
-        // Not the machine's own file.
-        "--permissions",
-        dir.path().join("permissions").to_str().unwrap(),
-        "--addresses-status",
-        dir.path().join("addresses-status").to_str().unwrap(),
-        // Not the machine's own file either: absent, so the online search is not installed
-        // until a test writes it. The search side is a socket of the test.
-        "--search-file",
-        dir.path().join("search").to_str().unwrap(),
-        "--search-socket",
-        dir.path().join("reader.sock").to_str().unwrap(),
-    ]);
+    let args = Args::parse_from(
+        [
+            "llm-box-web",
+            "--runtime",
+            "local",
+            "--projects",
+            dir.path().join("projects").to_str().unwrap(),
+            "--state",
+            dir.path().join("state").to_str().unwrap(),
+            "--router",
+            &router_url,
+            "--pi",
+            &format!("sh {}", fake_pi.display()),
+            // Not the machine's own file.
+            "--permissions",
+            dir.path().join("permissions").to_str().unwrap(),
+            "--addresses-status",
+            dir.path().join("addresses-status").to_str().unwrap(),
+            // Not the machine's own file either: absent, so the online search is not installed
+            // until a test writes it. The search side is a socket of the test.
+            "--search-file",
+            dir.path().join("search").to_str().unwrap(),
+            "--search-socket",
+            dir.path().join("reader.sock").to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(more.iter().copied()),
+    );
     let app = Arc::new(build_app(&args).await.unwrap());
     let key = std::fs::read_to_string(dir.path().join("state/key"))
         .unwrap()
@@ -1255,7 +1266,7 @@ async fn the_page_learns_what_is_allowed() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let all = |on: bool| {
         json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
-               "model": on, "terminal": on, "addresses": on, "reset": on, "restore": on, "search": on})
+               "model": on, "terminal": on, "addresses": on, "reset": on, "restore": on, "search": on, "rewind": on})
     };
     assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
     permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");

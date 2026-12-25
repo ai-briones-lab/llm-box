@@ -292,6 +292,7 @@ llm-box permissions delete on     # allowed again
 | `reset` | reset a project's system: what was installed in it goes, its files and conversations stay |
 | `restore` | restore a backup as a new project (it needs `create` too) |
 | `search` | search online in the chats, where it is installed (`llm-box search on`, see [Online search in the chats](#online-search-in-the-chats)) |
+| `rewind` | put a project's files back to an earlier state of its history, or clear its history (see [History of a project](#history-of-a-project)); looking at the history is always allowed |
 
 A change applies at once, with nothing to restart: what is off goes from the page (an open page
 follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
@@ -351,7 +352,8 @@ it, so an agent at work is interrupted, as before.
 "Download a backup". `NAME-2026-12-23.tar.gz` holds the project's files (`files/`), its
 conversations with the agent (`conversations/`) and its settings (in `llm-box-backup.json`).
 The tools the agent installed in the project's container are not part of it: after a restore,
-ask the agent to install them again. A `.tar.gz` because it keeps links, permissions and any
+ask the agent to install them again. The project's history (see [History of a project](#history-of-a-project))
+is not part of it either: a restored project starts a new one. A `.tar.gz` because it keeps links, permissions and any
 file name as they are and is written while it is sent, so the box needs no free space for it;
 macOS, Linux and a current Windows 11 open it with a double click (older Windows: 7-Zip, or `tar -xf`).
 A backup can be taken while the agent works; a file it is writing at that moment may be
@@ -388,6 +390,72 @@ The limits are options of the page's server (`llm-box-web --restore-max-mb`,
 not set them. For scripts: `GET /api/projects/NAME/backup` is the file, `POST
 /api/restore?name=NEW` with the file as the body makes the project, `GET /api/restore` says
 the limits.
+
+## History of a project
+
+The page keeps a history of each project's files, in Git: after every answer of the agent that
+changed the folder, the state of the folder is saved, named after the first words of your
+message. What changed in the folder outside the conversations (in the terminal, by an upload)
+is saved before the next answer, as "Changes made outside the conversations", and a folder that
+had files before its history began is saved first as it was. An answer that changed nothing
+adds nothing.
+
+**On the page**: the "History" tab of a project lists the states, newest first, each with its
+time and the number of files changed; a click shows the changes line by line. "Go back to
+here" puts the files back as they were at that state. Nothing is lost by it: going back is
+itself a new entry of the history, so the state you left is still in the list and you can go
+back to it the same way. Under an answer that changed files, "Undo these changes" does the
+same for that one answer. Going back is refused while a conversation of the project works.
+Files that are not in the history (see below) are left alone; if one of them stands where a
+file has to come back, nothing is changed and the page names the reason.
+
+**The conversations are not in the history.** They stay as they are after a step back, so the
+model would remember files that are no longer like that. The page therefore adds one sentence
+to your next message in each conversation of the project, which tells the model that the files
+went back and that it should read a file again before changing it; the page shows a line when
+it did.
+
+**What is left out**, and shown on the page where it matters:
+
+- what the project's own `.gitignore` files name;
+- in a project that has no `.gitignore` at its top: `node_modules/`, `.venv/`, `venv/`,
+  `__pycache__/`, `*.pyc`, `.cache/`, `.npm/`, `.gradle/`, `.tox/`, `.mypy_cache/`,
+  `.pytest_cache/`, `.ruff_cache/`, `target/debug/`, `target/release/`, `.DS_Store`;
+- files larger than 20 MiB (`llm-box-web --history-max-file-mb`): the History tab lists them;
+- a `.git` folder of the project's own, at the top or deeper. It is never read, used or
+  changed: a project can be a Git repository of its own and the agent can use `git` in it. The
+  files of a repository in a subfolder are kept as plain files.
+- More than 100,000 files outside the ignored ones: nothing is saved and the page says so;
+  name the folders that need no history in a `.gitignore`.
+
+Of a file's permissions only "executable or not" is kept, links are kept as links, and empty
+folders and the owners of files are not kept. A save that fails or takes more than two minutes
+never holds an answer back: the answer is there, and the page says that the history of it
+could not be saved.
+
+**Where it is, and why the agent cannot touch it.** The history of project NAME is an ordinary
+Git repository without files of its own, with one branch `main`, in
+`/var/lib/llm-box-web/projects/NAME/history/git`: beside the project's conversations, not in
+its folder, and not among what the project's container sees. So the agent cannot read, change
+or delete it, and it is renamed and deleted with the project. Git itself never runs on the
+box's own system for it: the server runs it in a second small container per project
+(`llmbox-_history-NAME`, from the same image, which has `git`), without network, with a
+read-only system, that sees the project's folder and its history and nothing else, and that
+ends by itself after 20 minutes without use. Whatever a project's files try (hooks, a Git
+configuration, filters named in `.gitattributes`, links that point elsewhere) is not run, and
+could reach no further than the project's own files and history. With `--runtime local`
+(development) the `git` of the machine is used, with the same settings (`--git` names it);
+without it the page says "History is not available: git is not installed." and everything else
+works.
+
+**Disk**: the options of a project (the gear) say how many states are kept and how much room
+they take, and "Clear the history" removes them all (the files of the project stay; it needs
+the permission `rewind`, as going back does). Removing only the older part is not there yet.
+The history is not part of a backup.
+
+For scripts: `GET /api/projects/NAME/history` (`?skip=N` for older entries),
+`GET /api/projects/NAME/history/ID`, `POST /api/projects/NAME/history/rewind` with
+`{"to": "ID"}` or `{"undo": "ID"}`, `DELETE /api/projects/NAME/history`.
 
 ## Online search in the chats
 

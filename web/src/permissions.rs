@@ -50,6 +50,7 @@ permissions! {
     Reset "reset" "reset a project's system",
     Restore "restore" "restore a backup",
     Search "search" "search online in its chats",
+    Rewind "rewind" "put a project's files back to an earlier state",
 }
 
 /// What the file says, as read at one moment.

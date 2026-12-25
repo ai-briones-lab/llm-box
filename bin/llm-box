@@ -417,6 +417,7 @@ addresses change the local addresses a project may reach (printer, another machi
 reset     reset a project's system (what was installed in it goes, its files stay)
 restore   restore a backup of a project, as a new project
 search    search online in the chats (only when it is installed: llm-box search on)
+rewind    put a project's files back to an earlier state of its history, or clear its history
 EOF
 }
 permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }

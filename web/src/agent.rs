@@ -22,7 +22,7 @@ use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
 };
 
-use crate::{App, llama, projects::CHAT, search, sessions};
+use crate::{App, history, llama, projects::CHAT, search, sessions};
 
 /// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused;
 /// the model is the box's, changed through PUT /api/model.
@@ -315,7 +315,7 @@ impl Agent {
     }
 
     /// At work, or about to be: what the limit of conversations at work counts.
-    fn working(&self) -> bool {
+    pub fn working(&self) -> bool {
         self.busy()
             || self
                 .claimed
@@ -522,7 +522,7 @@ impl Agent {
     }
 
     /// Keeps track of what Pi does, from one of its records, before the pages get it.
-    fn watch(&self, line: &str, app: &App) {
+    fn watch(&self, line: &str, app: &Arc<App>) {
         self.watch_take(line);
         match watched(line) {
             Some(Watched::Running(on)) => {
@@ -535,6 +535,13 @@ impl Agent {
                 app.agents.tell_chats(app, &self.project);
                 if !on {
                     app.agents.tidy(&self.project);
+                    // What the run changed in the project's folder becomes one commit.
+                    history::answered(
+                        app,
+                        &self.project,
+                        self as *const Agent as usize,
+                        self.file(),
+                    );
                 }
             }
             Some(Watched::Compacting(on)) => self.compacting.store(on, Ordering::SeqCst),
@@ -1009,6 +1016,10 @@ async fn run(
         Err(e) => e.to_string(),
     };
     let detail = agent.stopped_for.lock().unwrap().take().unwrap_or(detail);
+    if agent.running.load(Ordering::SeqCst) {
+        // It went in the middle of a run: what it had changed by then is committed too.
+        history::answered(&app, &project, Arc::as_ptr(&agent) as usize, agent.file());
+    }
     agent.set_status("exited", &detail);
     app.agents.forget(&project, &agent);
     app.agents.tell_chats(&app, &project);

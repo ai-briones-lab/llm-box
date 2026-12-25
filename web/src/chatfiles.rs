@@ -1187,8 +1187,10 @@ async fn run(
                 Runtime::Podman(p) => app.chatfiles.boxes.quiet(p, id).await,
                 Runtime::Local { .. } => {
                     if let Some(pid) = child.id() {
+                        // Without the "--", procps reads a group such as -12345 as -1: every
+                        // process of this user.
                         let _ = std::process::Command::new("kill")
-                            .args(["-9", &format!("-{pid}")])
+                            .args(["-KILL", "--", &format!("-{pid}")])
                             .status();
                     }
                 }

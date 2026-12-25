@@ -2297,6 +2297,8 @@ async fn an_installed_search_gives_a_chat_its_two_tools_message_by_message() {
         got["got"],
         json!({"id": "w1", "type": "prompt", "message": "see https://example.org/a"})
     );
+    // The start of an answer counts its searches from none: Pi says it before any tool runs.
+    next_text(&mut a, |v| v["type"] == "agent_start").await;
     let t = turn().await;
     assert_eq!(t["search"], true);
     assert_eq!(t["prompt"], search::PROMPT);
@@ -2670,7 +2672,7 @@ async fn a_chat_works_in_its_folder_only_with_the_switch_the_permission_and_a_mo
         &e,
         file,
         "run_command",
-        json!({"command": "sleep 30 & sleep 30", "timeout": 1}),
+        json!({"command": "sleep 30 & echo $! > pid.txt; sleep 30", "timeout": 1}),
     )
     .await;
     assert!(
@@ -2680,6 +2682,19 @@ async fn a_chat_works_in_its_folder_only_with_the_switch_the_permission_and_a_mo
             .contains("stopped after 1 seconds"),
         "{got}"
     );
+    let pid = std::fs::read_to_string(dir.join("pid.txt")).unwrap();
+    let mut left = String::new();
+    for _ in 0..50 {
+        // Gone, or dead and not yet collected by its new parent.
+        left = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
+        if left.is_empty() || left.contains(") Z ") {
+            left.clear();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(left, "", "what the command started still runs");
+    std::fs::remove_file(dir.join("pid.txt")).unwrap();
     // Nothing outside the folder, by any spelling, and not through a link.
     std::os::unix::fs::symlink("/etc", dir.join("out")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", dir.join("name")).unwrap();

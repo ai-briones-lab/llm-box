@@ -766,8 +766,16 @@ context_cmd() {
 }
 
 # Follow the router's events for one model until it is loaded, downloaded, or has failed.
+# Always run in the background (follow ... &): it sets traps of its own.
 follow() {
-  local name=$1 until=$2 kind value last='' loading=''
+  local name=$1 until=$2 kind value last='' loading='' events
+  # curl keeps the stream of events open: it would outlive the command, and a pipe behind it
+  # (llm-box get NAME 2>&1 | tee log) would wait for it. It ends with this subshell, sed and
+  # jq with it.
+  exec {events}< <(exec curl -fsSN --max-time 86400 "$URL/models/sse" 2>/dev/null)
+  # shellcheck disable=SC2064  # the process id of now
+  trap "kill $! 2>/dev/null" EXIT
+  trap 'exit 1' INT TERM
   while read -r kind value; do
     case $kind in
       progress) printf '\r  downloading %s GB   ' "$value" ;;
@@ -782,7 +790,7 @@ follow() {
           unloaded) [ -z "$loading" ] || { printf '\n'; fail "$name did not load (journalctl -u llama -n 50)"; } ;;
         esac ;;
     esac
-  done < <(curl -fsSN --max-time 86400 "$URL/models/sse" 2>/dev/null | sed -un 's/^data: //p' | jq --unbuffered -r --arg m "$name" '
+  done < <(sed -un 's/^data: //p' <&"$events" | jq --unbuffered -r --arg m "$name" '
     def gb: . / 1e8 | round / 10;
     select(.model == $m) |
     if .event == "download_progress" then

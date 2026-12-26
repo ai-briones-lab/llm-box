@@ -51,6 +51,13 @@ echo 'someone else' > "$mc/bin/model"; (BIN_DIR=$mc/bin SBIN_DIR=$mc/sbin LIB_DI
 check 'a model command that is not ours stays' 1 "$(ls "$mc/bin/model" | wc -l)"
 rm -rf "$mc"
 
+# follow with a stand-in curl whose stream of events stays open, as the router's does.
+fo=$(mktemp -d); printf '#!/bin/bash\necho %s\nexec sleep 20\n' "'data: {\"model\":\"m\",\"event\":\"model_status\",\"data\":{\"status\":\"loaded\"}}'" > "$fo/curl"; chmod +x "$fo/curl"
+follow_from=$SECONDS
+check 'llm-box get in a pipe ends when the model is loaded, not when the router next says something' 'loaded' \
+  "$(PATH=$fo:$PATH URL=http://none; export PATH; timeout 8 bash -c '. bin/model; follow m loaded & wait $!' 2>&1 | tr -d ' \n')$([ "$SECONDS" -lt $((follow_from + 8)) ] || echo ' late')"
+rm -rf "${fo:?}"
+
 drm=$(mktemp -d); mkdir -p "$drm/card0/device" "$drm/card1/device"
 echo 17163091968 > "$drm/card1/device/mem_info_vram_total"
 check 'the memory of an AMD card is read from the kernel driver' 16 "$(PATH=/nonexistent:$PATH SYS_DRM=$drm gpu_vram_gb)"

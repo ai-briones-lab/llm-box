@@ -67,9 +67,14 @@ sudo systemctl start llama llm-box-web
 
 `llm-box update` updates everything, with the same options.
 
-`sudo ./web.sh remove` takes the page away and keeps the projects and the permissions. There is no command yet to
-remove the rest (the service `llama`, `/opt/llama.cpp`, `/etc/llm-box`, the models in `/srv/llm`,
-the users `llm` and `llmbox`, the Debian packages). To keep all of it apart from your system, or
+`sudo ./web.sh remove` takes only the page away and keeps the projects and the permissions.
+`llm-box uninstall` (or `sudo ./uninstall.sh`) takes everything of llm-box away: the services,
+llama.cpp, the page with its containers, Pi and the commands. It lists what goes and asks first.
+Your models, projects, conversations and settings stay, and a new install finds them again;
+`llm-box uninstall --all` deletes them too, with the users `llm`, `llmbox` and `agent` (and the
+agent's home). The Debian packages, the graphics driver, Node.js and the VPN stay in both cases:
+it says how to stop the VPN. The model of `llm-box transcribe` stays in `~/.cache/huggingface` of who used it.
+To keep all of it apart from your system, or
 on another system than Debian, use a virtual machine with Debian 13 (not tried yet).
 
 ## What `install.sh` does
@@ -768,7 +773,7 @@ The limits, said plainly:
 
 ## Tests
 
-`tests/test.sh` checks the quant choice, `llm-box context`, the VPN device manager, `report.sh`, `llm-box`, `web.sh`
+`tests/test.sh` checks the quant choice, `llm-box context`, the VPN device manager, `report.sh`, `llm-box`, `uninstall.sh`, `web.sh`
 and its helper for the local addresses (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
 there (`cd web && cargo test`: the server with a stand-in router and agent, no container). The app has
 one of its own (`cd app && cargo test`, with `libwebkitgtk-6.0-dev`).

@@ -88,6 +88,9 @@ Upkeep
   llm-box update --llama      also the newest llama.cpp at once (else when it is 14 days old)
   llm-box report [--speed]    the state of the box, with --speed the model's speed too:
                               send its output to whoever helps you
+  llm-box uninstall           take llm-box off this machine; it says what goes and asks first.
+                              Your models, projects and conversations stay; with --all they
+                              are deleted too
 EOF
 }
 # helper NAME -> the script behind a command: in bin/ of the folder, in $LIB once installed.
@@ -594,6 +597,7 @@ main() {
         *) cmd_vpn "$@" ;;
       esac ;;
     update) as_root "$@"; shift; cmd_update "$@" ;;
+    uninstall) need uninstall.sh; as_root "$@"; shift; exec "$CHECKOUT/uninstall.sh" "$@" ;;
     password)
       need web.sh; as_root "$@"
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }

@@ -104,7 +104,9 @@ async fn env_with(more: &[&str]) -> Env {
         &router_arg,
         "--pi",
         &pi,
-        // Not the machine's own file.
+        // Not the machine's own files.
+        "--names",
+        dir.path().join("names").to_str().unwrap(),
         "--permissions",
         dir.path().join("permissions").to_str().unwrap(),
         "--addresses-status",
@@ -234,6 +236,45 @@ async fn login_sets_a_cookie_that_opens_the_api() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(call(&e.app, req).await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// DNS rebinding: a hostile site's name that leads to the box gets nothing, not even the
+/// sign-in page, whatever else the request carries.
+#[tokio::test]
+async fn a_name_that_is_not_the_box_s_is_refused() {
+    let e = env().await;
+    let ask = |method: &str, uri: &str, host: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", host)
+            .header("origin", format!("http://{host}"))
+            .header("authorization", format!("Bearer {}", e.key))
+            .body(Body::empty())
+            .unwrap()
+    };
+    for (method, uri) in [
+        ("GET", "/"),
+        ("GET", "/login"),
+        ("POST", "/login"),
+        ("GET", "/static/app.js"),
+        ("GET", "/api/projects"),
+        ("GET", "/api/chat/agent"),
+        ("GET", "/view/x/y/z"),
+        ("GET", "/nothing-here"),
+    ] {
+        let (s, _, body) = call(&e.app, ask(method, uri, "evil.example:9932")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}");
+        assert!(body.contains("'evil.example:9932'"), "{body}");
+    }
+    for host in ["127.0.0.1:9932", "192.168.1.50", "localhost:19932"] {
+        let (s, _, _) = call(&e.app, ask("GET", "/api/projects", host)).await;
+        assert_eq!(s, StatusCode::OK, "{host}");
+    }
+    // Root allows a name: no restart needed.
+    std::fs::write(e._dir.path().join("names"), "evil.example\n").unwrap();
+    let (s, _, _) = call(&e.app, ask("GET", "/login", "evil.example:9932")).await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 #[tokio::test]

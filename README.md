@@ -257,6 +257,11 @@ llm-box context qwen4 64k --light on    # the lighter context memory (off again:
   off the network: `sudo ./web.sh --local-only`, then `ssh -L 9932:127.0.0.1:9932 <box>`
   and <http://127.0.0.1:9932>.
   `sudo ./web.sh remove` takes it away and keeps the projects.
+  The page answers to the box's addresses, `localhost` and the machine's own name (also with
+  `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain`), and refuses any other
+  name: otherwise a hostile website could point its name at your box and try passwords through
+  your browser. If you open the page by another name (your own domain, a tunnel), add that name on
+  a line of its own to `/etc/llm-box/names` on the box; it applies at once.
   When the agent finishes while you look at something else, the name of the browser's tab says so
   ("✓ Finished: my-project"). The bell in the top bar adds a sound and, where the browser lets a
   page do it, a notification of your system: browsers allow that on the box itself (`127.0.0.1`,

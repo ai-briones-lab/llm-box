@@ -9,6 +9,7 @@ mod backup;
 mod boxmodel;
 mod chatfiles;
 mod history;
+mod hosts;
 mod limits;
 mod live;
 mod llama;
@@ -86,6 +87,9 @@ pub struct Args {
     /// What the page's users may do: written by root (`llm-box permissions`), read at each request.
     #[arg(long, default_value = "/etc/llm-box/permissions")]
     permissions: PathBuf,
+    /// Further names the page answers to, one a line, written by root (see `hosts`).
+    #[arg(long, default_value = "/etc/llm-box/names")]
+    names: PathBuf,
     /// With these two the server loads each project's network rules in its container.
     #[arg(long, default_value = "nsenter")]
     nsenter: String,
@@ -155,6 +159,8 @@ pub struct App {
     pub working_chats: usize,
     pub model: Arc<boxmodel::BoxModel>,
     pub permissions: Arc<Permissions>,
+    /// The names the page answers to.
+    pub hosts: hosts::Hosts,
     pub addresses_status: PathBuf,
     /// The last readings of what is in use, for the page's side panel.
     pub live: live::Live,
@@ -323,6 +329,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         restore_gate: tokio::sync::Mutex::new(()),
         search,
         chatfiles: chatfiles::ChatFiles::new(args.chat_files_max_mb),
+        hosts: hosts::Hosts::of_machine(args.names.clone()),
         history: history::History::new(args.git.clone(), args.history_max_file_mb),
     })
 }
@@ -384,6 +391,11 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/view/{token}/{name}/{*path}", get(view_file))
         .route("/chatview/{token}/{chat}/{*path}", get(view_chat_file))
         .merge(api)
+        // Around everything, the sign-in page and the static files too.
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            require_own_name,
+        ))
         .with_state(app)
 }
 
@@ -467,6 +479,21 @@ async fn require_key(State(app): State<Arc<App>>, req: Request, next: Next) -> R
     }
     if !same_origin(req.headers()) {
         return text(StatusCode::FORBIDDEN, "request from another site");
+    }
+    next.run(req).await
+}
+
+/// Refuses a request made for a name that is not the box's (see `hosts`).
+async fn require_own_name(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    if let Some(name) = app.hosts.refuses(req.uri(), req.headers()) {
+        return text(
+            StatusCode::FORBIDDEN,
+            format!(
+                "llm-box does not answer to the name '{name}'. Open the page by the box's address, such as http://192.168.1.50.\n\
+                 If this name is really the box's, add it (without a port) as a line of its own to /etc/llm-box/names on the box:\n\
+                 sudo nano /etc/llm-box/names"
+            ),
+        );
     }
     next.run(req).await
 }

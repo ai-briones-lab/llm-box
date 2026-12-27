@@ -1072,15 +1072,15 @@ async fn office(
         Ok(_) => return failed("Give the path of the file."),
         Err(e) => return failed(format!("{path} cannot be used: {e}.")),
     };
-    if what != "write"
-        && let Err(e) = folder.read(path)
-    {
-        return failed(match e.kind() {
-            io::ErrorKind::NotFound => {
-                format!("There is no file {path} in the folder of this chat.")
-            }
-            _ => format!("{path} cannot be read: {e}."),
-        });
+    if what != "write" {
+        if let Err(e) = folder.read(path) {
+            return failed(match e.kind() {
+                io::ErrorKind::NotFound => {
+                    format!("There is no file {path} in the folder of this chat.")
+                }
+                _ => format!("{path} cannot be read: {e}."),
+            });
+        }
     }
     if more
         .iter()
@@ -1098,7 +1098,8 @@ async fn office(
         .await
         .unwrap_or((0, 0));
     let writes = what != "read";
-    if writes && let Some(why) = full(app.chatfiles.total_max, total, own, 0) {
+    let no_room = full(app.chatfiles.total_max, total, own, 0);
+    if let (true, Some(why)) = (writes, no_room) {
         return failed(why);
     }
     let left = CHAT_MAX

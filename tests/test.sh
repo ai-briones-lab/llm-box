@@ -329,6 +329,7 @@ check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 fai
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'web.sh builds its firewall and service' 'web tests: 95 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
 check 'copies of the model go on further cards, and away again' 'copies tests: 15 passed, 0 failed' "$(bash tests/copies.sh 2>&1 | tail -1)"
+check 'the server builds with the Rust of Debian 13' 1 "$(bash tests/rust.sh 2>&1 | tail -1 | grep -cE '^rust tests: (ok|not run)')"
 check 'the helper for the projects'"'"' local addresses refuses what it should' 'web-addresses tests: 95 passed, 0 failed' "$(bash tests/web-addresses.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'Word, Excel and LibreOffice files are read, made and changed (or there is no image here to try it in)' 1 \

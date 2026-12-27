@@ -313,6 +313,7 @@ remove_old_commands() {
   install -D -m 755 "$HERE/bin/agent-shell" "$LIB_DIR/agent-shell"
   install -D -m 755 "$HERE/bin/copies" "$LIB_DIR/copies"
   install -D -m 755 "$HERE/bin/transcribe" "$LIB_DIR/transcribe"
+  install -D -m 755 "$HERE/bin/nextcloud" "$LIB_DIR/nextcloud"
   for f in "$BIN_DIR/model" "$BIN_DIR/agent-shell" "$SBIN_DIR/vpn"; do
     if grep -qs '^# SPDX-License-Identifier: GPL-3.0-or-later' "$f"; then rm -f "$f"; fi
   done

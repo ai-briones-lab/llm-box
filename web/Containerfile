@@ -3,7 +3,7 @@
 FROM docker.io/library/node:24-trixie-slim
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git less nano procps python3 ripgrep socat tmux \
+      bash ca-certificates curl git less nano poppler-utils procps python3 ripgrep socat tmux \
  && rm -rf /var/lib/apt/lists/*
 ARG PI_VERSION=1.10.0
 RUN npm install --global --ignore-scripts --no-fund --no-audit @earendil-works/pi-coding-agent@${PI_VERSION}

@@ -565,8 +565,12 @@ or turned on by root for this.
 - Spreadsheets and documents (`.xlsx`, `.docx`, `.odt`): not directly. They are zip archives of
   XML; the model can open them with Python and often gets the numbers out, but there is no
   spreadsheet library. Saving the sheet as `.csv` first works much better.
-- PDF: no. Nothing on the box reads the text of a PDF, and the model is told to say so. Paste
-  the text, or attach a `.txt`.
+- PDF: its text, with the tables kept in columns, page by page: of a long one the model gets the
+  first pages and reads on from there. The program that takes it apart (poppler) runs in the
+  chat's own container, not on the box. A scan is a picture of a page and holds no text: the
+  model is told so and says it, and names the pages when only some are scans. It does not
+  recognise the words in a picture. A PDF that opens only with a password cannot be read; one
+  cannot be changed here either.
 - Pictures: no. The model cannot see them, and Python has no image library here. You can still
   keep pictures in the folder, and the model can write an SVG drawing or a web page.
 - What runs: Python 3 with its standard library only (no numpy, pandas or matplotlib), Node,

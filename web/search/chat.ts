@@ -126,7 +126,7 @@ export default function (pi: any) {
     { command: text("The command, as for bash"), timeout: { type: "number", description: "Seconds before it is stopped (60 if left out, at most 300)" } },
     ["command"],
   );
-  files("read_file", "Read a file", "Read a file of the chat's folder: text, PDF, Word (.docx), Excel (.xlsx) or LibreOffice (.odt, .ods).",
+  files("read_file", "Read a file", "Read a file of the chat's folder: text, PDF (also scanned), Word (.docx), Excel (.xlsx) or LibreOffice (.odt, .ods).",
     { path, page: { type: "number", description: "For a long file: the page or part to start at (1 if left out)" } }, ["path"]);
   files(
     "write_file",

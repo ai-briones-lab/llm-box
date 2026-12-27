@@ -336,6 +336,8 @@ check 'uninstall.sh removes what it says and nothing else' '0 failed' "$(bash te
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'Word, Excel and LibreOffice files are read, made and changed (or there is no image here to try it in)' 1 \
   "$(bash tests/office.sh 2>&1 | tail -1 | grep -cE '^office tests: (ok|not run)')"
+check 'the words on scanned pages are read (or there is no image here to try it in)' 1 \
+  "$(bash tests/ocr.sh 2>&1 | tail -1 | grep -cE '^scan tests: (ok|not run)')"
 gt=$(mktemp -d)
 check 'install.sh tells llm-box its folder and first model' "$PWD qwen4" "$( (CONF_DIR=$gt; BACKEND=cuda; install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "$CHECKOUT $FIRST_MODEL") )"
 check 'and keeps the options of the install for llm-box update' '3 --backend|cpu|--no-agent| b13171' \

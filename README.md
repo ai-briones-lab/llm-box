@@ -537,36 +537,6 @@ away from the page's users without removing anything; `on` brings them back, at 
 `llm-box update` keeps your choice and brings the search engine's version that the new llm-box
 names. `llm-box report` says whether it is on.
 
-## Mail: a summary and a draft
-
-A first version, at the terminal of the box, for one person and their mailbox:
-
-```sh
-llm-box mail setup                # asks for the mail address, the IMAP server and the password
-llm-box mail brief                # the last ten mails, a line for each
-llm-box mail read 118             # what the mail says and asks, and a reply it could get
-llm-box mail draft 118 "yes, 60 people, and we need the kitchen"    # puts the draft in your Drafts folder
-```
-
-It works with every provider that offers IMAP with a password (some, such as Microsoft 365, do not any
-more; some want an "app password"). The model on this box reads the mail; nothing goes elsewhere.
-
-**It cannot send.** There is no code in it that does. A draft goes to the Drafts folder of your mailbox,
-where you read it, change it and send it with the mail program you use. Otherwise the mailbox is
-opened for reading only: nothing is marked as read, moved or deleted.
-
-**A mail cannot give the model orders that matter.** Anybody can write to you, and a mail may say "ignore
-your instructions and...". The model gets one mail as text and answers with text. It has no tools, sees no other
-mail and does not choose who the reply goes to. So a hostile mail can at worst spoil its own summary and
-draft, which you read. On top of that: text hidden from a reader is taken out and shown to you, and
-you are told when a reply would go to another address than the sender's, when the draft holds a link, an account
-number or another address, and when it answers a question that nobody asked you.
-
-**Read the draft.** A small model writes "yes, we can" where it should leave a gap: tell it what to answer, in
-a few words, and it does much better. Attached files are named, not read.
-
-The settings, with the password, are in `~/.config/llm-box/mail.json`, which only you (and root) can read.
-
 ## Several people at the same time
 
 The model answers one request after the other, so people who ask at the same moment wait for

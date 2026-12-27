@@ -1,7 +1,0 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# A fake mailbox to try llm-box mail on: Dovecot, one made-up person, made-up mails.
-FROM docker.io/library/debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends dovecot-imapd && rm -rf /var/lib/apt/lists/*
-COPY dovecot.conf /etc/dovecot/dovecot.conf
-RUN useradd -m -u 1500 vmail && printf 'anna@verein.example:{PLAIN}anna-test\n' > /etc/dovecot/users
-CMD ["dovecot", "-F"]

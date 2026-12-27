@@ -1876,6 +1876,9 @@ pub fn content_type(path: &std::path::Path) -> &'static str {
 /// Project files for the preview frame. The sandbox CSP gives the page an origin of its own, so
 /// an artifact cannot use this site's cookie or API; the token in the path lets its relative
 /// links load without the cookie.
+/// That origin is nobody's, so to the browser the project's own files are another site's: without
+/// Access-Control-Allow-Origin a page gets none of its module scripts, fetched data or WebGL
+/// textures. Any site may then read them, but only one that knows the token.
 async fn serve_view(app: &App, token: &str, name: &str, path: &str) -> Response {
     if !projects::valid_name(name)
         || !auth::same(token.as_bytes(), view_token(app, name).as_bytes())
@@ -1899,6 +1902,7 @@ async fn serve_view(app: &App, token: &str, name: &str, path: &str) -> Response 
             header::CONTENT_SECURITY_POLICY,
             "sandbox allow-scripts allow-forms allow-modals allow-popups",
         )
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
         .header(header::CACHE_CONTROL, "no-store")

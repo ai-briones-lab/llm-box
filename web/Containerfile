@@ -5,7 +5,8 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bash ca-certificates curl fonts-crosextra-carlito fonts-liberation git less \
       libreoffice-calc-nogui libreoffice-writer-nogui nano poppler-utils procps \
-      python3 python3-docx python3-openpyxl python3-uno ripgrep socat tmux \
+      python3 python3-docx python3-openpyxl python3-uno ripgrep socat tesseract-ocr \
+      tesseract-ocr-script-latn tmux \
  && rm -rf /var/lib/apt/lists/*
 ARG PI_VERSION=1.10.0
 RUN npm install --global --ignore-scripts --no-fund --no-audit @earendil-works/pi-coding-agent@${PI_VERSION}

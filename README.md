@@ -716,9 +716,13 @@ or turned on by root for this.
   A file with a password cannot be opened, and PowerPoint files are not read.
 - PDF: its text, with the tables kept in columns, page by page: of a long one the model gets the
   first pages and reads on from there. The program that takes it apart (poppler) runs in the
-  chat's own container, not on the box. A scan is a picture of a page and holds no text: the
-  model is told so and says it, and names the pages when only some are scans. It does not
-  recognise the words in a picture. A PDF that opens only with a password cannot be read; one
+  chat's own container, not on the box. A scan is a picture of a page: its words are
+  read by a second program there (tesseract), 5 to 20 seconds a page on the processor, also when
+  the page lies on its side. It knows the languages written with Latin letters, not Greek,
+  Cyrillic, Arabic or Asian ones, and no handwriting. It can take a letter or a digit for another
+  one and mix up the columns of a table: the model is told which pages were read this way, and
+  you should check names and amounts on the paper. A page it cannot read is named, not guessed.
+  A PDF that opens only with a password cannot be read; one
   cannot be changed here either.
 - Pictures: no. The model cannot see them, and Python has no image library here. You can still
   keep pictures in the folder, and the model can write an SVG drawing or a web page.

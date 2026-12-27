@@ -67,6 +67,8 @@ The agent
   llm-box copies [on|off]     with several NVIDIA cards: a copy of the model on each, so that as
                               many conversations are answered at once
   llm-box load-test [N...]    how long people wait when 1, 3, 5 and 10 (or N) ask at once
+  llm-box transcribe FILE     a recording becomes a text with times, on this box alone: German,
+                              French, Italian, English... (--help)
   llm-box search on|off       online search in the chats of the page: off unless you turn it
                               on. On, the model may search the web and read pages; the
                               searches go from your address to public search engines
@@ -572,6 +574,7 @@ main() {
     help|-h|--help)
       case ${2:-} in
         models|get|list) h=$(helper model) || exit 1; exec "$h" help ;;
+        transcribe) h=$(helper transcribe) || exit 1; exec "$h" --help ;;
         *) usage ;;
       esac ;;
     # bin/model, bin/vpn and bin/agent-shell do the work; they are not commands of their own.
@@ -599,6 +602,7 @@ main() {
     people) shift; cmd_people "$@" ;;
     copies) shift; [ $# = 0 ] || as_root copies "$@"; h=$(helper copies) || exit 1; exec "$h" "$@" ;;
     load-test) need loadtest.sh; shift; exec "$CHECKOUT/loadtest.sh" "$@" ;;
+    transcribe) shift; h=$(helper transcribe) || exit 1; exec "$h" "$@" ;;
     search) shift; cmd_search "$@" ;;
     key)
       [ -r "$WEB_KEY" ] || as_root "$@"

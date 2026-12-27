@@ -690,6 +690,29 @@ chats already hold stay and can still be viewed and downloaded.
 **Without containers.** `llm-box-web --runtime local` (development only) runs the commands as
 the server's own user, in the chat's folder but with no wall around them.
 
+## Recordings into text
+
+`llm-box transcribe meeting.m4a` writes `meeting.txt` beside the recording: what was said, with the time
+about every half minute. It takes the sound of m4a, mp3, ogg/opus (voice messages), wav, flac, mp4 and the like, in
+German, French, Italian, English and some twenty other languages, recognised by themselves or given with
+`--language de`. Nothing leaves the box. It needs ffmpeg (`sudo apt install ffmpeg`), and downloads its model the
+first time ([Qwen3-ASR](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF), Apache-2.0, about 2.5 GB; with
+`--small` 1 GB).
+
+It works on the processor, at low priority, so the model on the graphics card goes on answering the others. On six
+threads of a desktop processor, with ten read-out sentences per language (FLEURS):
+
+| | wrong words, German | French | Italian | one minute of sound takes |
+|---|---|---|---|---|
+| the usual model | 2.6 % | 2.7 % | 5.8 % | about 20 s |
+| `--small` | 3.7 % | 3.1 % | 7.2 % | about 10 s |
+
+These are clear voices without noise: a meeting around one microphone has more mistakes, names above all. Who is
+speaking is not told apart. **Swiss German** comes out as standard German and is not dependable: of twelve dialect
+sentences full of village names, a third of the words were wrong, most of them the names. Give `--language de` with
+it, or some of it is taken for Dutch. Read the text before you use it, and tell the people in the room that you
+record.
+
 ## Local addresses a project may reach
 
 A project's container is kept off your local network. When its agent has to reach one thing there

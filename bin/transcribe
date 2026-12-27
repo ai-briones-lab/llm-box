@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""llm-box transcribe: a recording (a meeting, a voice message, a film) becomes text, on this box.
+
+  llm-box transcribe FILE [--language LANGUAGE] [--small] [--out FILE.txt]
+
+The text goes to FILE.txt beside the recording, with the time every half minute or so. It reads
+m4a, mp3, ogg/opus, wav, flac, mp4 and the like. Nothing leaves the box; the model (Qwen3-ASR,
+Apache-2.0) is downloaded the first time: 2.5 GB, or 1 GB with --small, which is twice as fast
+and a little less exact. LANGUAGE is de, fr, it, en...: without it the model recognises it.
+
+It runs on the processor, so the graphics card and its model go on working for the others.
+Who is speaking is not told apart. Swiss German comes out as standard German with many mistakes,
+names above all; give --language de with it. Read the text before you use it.
+"""
+import argparse
+import array
+import atexit
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import wave
+
+# Not "llama serve": with a model as its option that hands over to a service which stays behind.
+SERVER = os.path.join(os.environ.get("LLAMA_ROOT", "/opt/llama.cpp"), "current", "llama-server")
+MODELS = {"large": "ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0", "small": "ggml-org/Qwen3-ASR-0.6B-GGUF:Q8_0"}
+LANGUAGES = {"de": "German", "fr": "French", "it": "Italian", "en": "English", "es": "Spanish", "pt": "Portuguese", "nl": "Dutch",
+             "tr": "Turkish", "pl": "Polish", "ro": "Romanian", "ru": "Russian", "ar": "Arabic", "el": "Greek", "hu": "Hungarian",
+             "sv": "Swedish", "da": "Danish", "fi": "Finnish", "cs": "Czech", "fa": "Persian", "zh": "Chinese", "ja": "Japanese",
+             "ko": "Korean", "vi": "Vietnamese", "th": "Thai", "hi": "Hindi", "id": "Indonesian", "ms": "Malay", "mk": "Macedonian"}
+FORMATS = "mov,mp4,m4a,3gp,matroska,webm,mp3,aac,ogg,wav,w64,flac,aiff,caf,amr,asf,avi,mpeg,mpegts"
+RATE = 16000
+STEP = RATE // 10  # the loudness is looked at ten times a second
+SHORTEST, LONGEST = 15, 30  # seconds of a piece: cut at the quietest place between the two
+
+
+class Problem(Exception):
+    """Something to tell the person in one line."""
+
+
+def decode(path):
+    """The recording as 16-bit samples, one channel, 16 kHz."""
+    if not shutil.which("ffmpeg"):
+        raise Problem("ffmpeg is missing: sudo apt install ffmpeg")
+    # Only local files, and no format that names other files (playlists): the recording may come from anybody.
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", FORMATS,
+                        "-i", "file:" + path, "-vn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode or not r.stdout:
+        why = r.stderr.decode(errors="replace").strip().split("\n")[-1][:200]
+        raise Problem(f"no sound can be read from {path}: {why or 'there is none'}")
+    a = array.array("h")
+    a.frombytes(r.stdout[: len(r.stdout) // 2 * 2])
+    return a
+
+
+def loudness(samples):
+    return [sum(abs(s) for s in samples[i:i + STEP:4]) * 4 // STEP for i in range(0, len(samples), STEP)]
+
+
+def pieces(samples):
+    """(start, end) in samples: cut where it is quietest, so that no word is."""
+    loud, out, at = loudness(samples), [], 0
+    n = len(loud)
+    while at < n:
+        if n - at <= LONGEST * 10:
+            end = n
+        else:
+            window = range(at + SHORTEST * 10, at + LONGEST * 10)
+            end = min(window, key=lambda i: (loud[i - 1] + loud[i] * 2 + loud[i + 1] if i + 1 < n else loud[i] * 4, -i))
+        # A silent piece is not asked about: the model would make words up.
+        if max(loud[at:end]) > 150:
+            out.append((at * STEP, min(end * STEP, len(samples))))
+        at = end
+    return out
+
+
+def wav(samples):
+    b = io.BytesIO()
+    with wave.open(b, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(samples.tobytes())
+    return base64.b64encode(b.getvalue()).decode()
+
+
+def clean(said):
+    """The model's words, without its frame; a phrase it repeats without end is kept once."""
+    text = said.split("<asr_text>")[-1]
+    text = re.sub(r"<\|?[^<>]{0,40}\|?>", "", text)
+    text = re.sub(r"(\b.{4,80}?[\s,.!?]+)\1{3,}", r"\1", text, flags=re.S)
+    return " ".join(text.split())
+
+
+def clock(samples):
+    s = samples // RATE
+    return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}"
+
+
+class Model:
+    """A model service of its own for as long as this runs, on the processor only."""
+
+    def __init__(self, size):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        threads = max(2, (os.cpu_count() or 4) // 2)
+        self.log = open(os.path.join(os.environ.get("TMPDIR", "/tmp"), f"llm-box-transcribe-{os.getpid()}.log"), "w+", encoding="utf-8", errors="replace")
+        os.unlink(self.log.name)
+        # -ngl 0 and no device: the card belongs to the box's own model.
+        self.process = subprocess.Popen(
+            ["nice", "-n", "10", SERVER, "-hf", MODELS[size], "--host", "127.0.0.1", "--port", str(self.port), "-c", "4096", "-np", "1",
+             "-t", str(threads), "-ngl", "0", "--device", "none", "--no-mmproj-offload", "--cors-origins", "localhost"],
+            stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, start_new_session=True)
+        atexit.register(self.stop)
+
+    def stop(self):
+        if self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+
+    def ready(self):
+        said = False
+        begun = time.time()
+        while True:
+            if self.process.poll() is not None:
+                self.log.seek(0)
+                lines = [l.strip() for l in self.log if re.search(r"error|failed|unable", l, re.I)]
+                raise Problem("the model did not start: " + (lines[-1][:300] if lines else "no reason given"))
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5) as r:
+                    if r.status == 200:
+                        return
+            except (OSError, urllib.error.URLError):
+                pass
+            if not said and time.time() - begun > 10:
+                print("The model is being loaded (the first time: downloaded)...", file=sys.stderr)
+                said = True
+            time.sleep(0.5)
+
+    def write(self, samples, language):
+        messages = [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": wav(samples), "format": "wav"}}]}]
+        if language:
+            # How this model is told the language: its answer is begun for it.
+            messages.append({"role": "assistant", "content": f"language {language}<asr_text>"})
+        body = {"messages": messages, "temperature": 0, "max_tokens": 600}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=900) as r:
+                return clean(json.load(r)["choices"][0]["message"]["content"] or "")
+        except urllib.error.HTTPError as e:
+            raise Problem(f"the model refused: {e.read(300).decode(errors='replace')}") from None
+        except (OSError, ValueError, KeyError, IndexError) as e:
+            raise Problem(f"the model stopped answering: {e}") from None
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="llm-box transcribe", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("file")
+    p.add_argument("--language", choices=sorted(LANGUAGES), metavar="LANGUAGE")
+    p.add_argument("--small", action="store_true")
+    p.add_argument("--out")
+    a = p.parse_args(argv)
+    if not os.path.isfile(a.file):
+        raise Problem(f"there is no file {a.file}")
+    out = a.out or os.path.splitext(a.file)[0] + ".txt"
+    if os.path.exists(out):
+        raise Problem(f"{out} is there already: move it, or give another name with --out")
+    samples = decode(a.file)
+    parts = pieces(samples)
+    if not parts:
+        raise Problem("the recording is silent")
+    print(f"{clock(len(samples))} of sound, in {len(parts)} pieces.", file=sys.stderr)
+    model = Model("small" if a.small else "large")
+    model.ready()
+    begun = time.time()
+    written = False
+    # Written as it goes: what is done is not lost when it is stopped.
+    for i, (start, end) in enumerate(parts, 1):
+        text = model.write(samples[start:end], LANGUAGES.get(a.language))
+        if text:
+            with open(out, "a" if written else "x", encoding="utf-8") as f:
+                f.write(f"[{clock(start)}] {text}\n\n")
+            written = True
+        left = (time.time() - begun) / i * (len(parts) - i)
+        print(f"\r{100 * i // len(parts)}%, {int(left // 60)} min {int(left % 60)} s left   ", end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr)
+    if not written:
+        raise Problem("no speech was found in it")
+    print(f"Written: {out}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Problem as e:
+        print(f"llm-box transcribe: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nStopped; what was written so far stays.", file=sys.stderr)
+        sys.exit(130)

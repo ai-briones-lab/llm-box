@@ -239,7 +239,33 @@ rm "$t/install.sh.fails"
 echo mine > "$t/clone/new"; echo theirs > "$t/github/new"; publish 'Third version'; update 'INSTALL_ARGS=()'
 ok 'a file changed by hand is kept: nothing is installed' '[ $code != 0 ] && [ -z "$c" ] && [ "$(cat "$t/clone/new")" = mine ] && grep -q "nothing changed" <<<"$out"'
 out=$(LLM_BOX_CONF=$t/conf2 "$B" update --backend cpu 2>&1); c=$(calls)
-ok 'update takes no other option' '[ -z "$c" ] && grep -q "takes no option but --llama" <<<"$out"'
+ok 'update takes no other option' '[ -z "$c" ] && grep -q "takes no option but --llama, --dev and --stable" <<<"$out"'
+# The dev version: a branch of the stand-in GitHub, with a dev.sh that logs.
+git -C "$t/clone" checkout -q -- . ; git -C "$t/clone" fetch -q; rm -f "$t/built"; unit none
+update 'INSTALL_ARGS=()' "$t/none" --dev
+ok 'without a dev version nothing changes' '[ $code != 0 ] && [ -z "$c" ] && [ "$(git -C "$t/clone" symbolic-ref --short HEAD)" = main ] && grep -q "no dev version" <<<"$out"'
+git -C "$t/github" checkout -q -b dev
+printf '#!/bin/bash\necho "dev.sh $*" >> %s/calls\n[ ! -e %s/stay ]\n' "$t" "$t" > "$t/github/dev.sh"; chmod +x "$t/github/dev.sh"; publish 'Dev one'
+git -C "$t/clone" config remote.origin.fetch +refs/heads/main:refs/remotes/origin/main # as cloned with one branch
+update 'INSTALL_ARGS=()'
+ok 'a box that never chose dev stays on main' '[ $code = 0 ] && [ ! -e "$t/clone/dev.sh" ] && ! grep -q "dev version" <<<"$out"'
+echo mine > "$t/clone/new"; update 'INSTALL_ARGS=()' "$t/none" --dev
+ok 'a file changed by hand is kept, and it stays on main' '[ $code != 0 ] && [ -z "$c" ] && [ "$(cat "$t/clone/new")" = mine ]'
+git -C "$t/clone" checkout -q -- .; update 'INSTALL_ARGS=(--no-agent)' "$t/none" --dev
+ok 'update --dev installs the dev version with the same options, and says so' '[ $code = 0 ] && [ "$c" = "install.sh --no-agent|dev.sh arrive" ] && grep -q "This is the dev version" <<<"$out"'
+echo b > "$t/github/two"; publish 'Dev two'; update 'INSTALL_ARGS=()'
+ok 'later updates stay on it' '[ $code = 0 ] && [ -e "$t/clone/two" ] && grep -q "This is the dev version" <<<"$out"'
+update 'INSTALL_ARGS=()' "$t/none" --dev
+ok 'and --dev again is an update' '[ $code = 0 ] && [ "$c" = "install.sh |dev.sh arrive" ]'
+touch "$t/stay"; update 'INSTALL_ARGS=()' "$t/none" --stable; rm "$t/stay"
+ok 'the dev version can say no to leaving' '[ $code != 0 ] && [ "$c" = "dev.sh leave" ] && [ -e "$t/clone/two" ]'
+update 'INSTALL_ARGS=()' "$t/none" --stable
+ok 'update --stable goes back to main' '[ $code = 0 ] && [ "$c" = "dev.sh leave|install.sh " ] && [ ! -e "$t/clone/two" ] && ! grep -q "This is the dev" <<<"$out"'
+git -C "$t/github" checkout -q main; echo z > "$t/github/later"; publish 'Fourth version'; update 'INSTALL_ARGS=()'
+ok 'and later updates follow main again' '[ $code = 0 ] && [ -e "$t/clone/later" ]'
+git -C "$t/clone" checkout -q dev; echo own > "$t/clone/own"; git -C "$t/clone" add own; git -C "$t/clone" commit -q -m own; git -C "$t/clone" checkout -q main
+update 'INSTALL_ARGS=()' "$t/none" --dev
+ok 'commits of one'"'"'s own on that branch are kept' '[ $code != 0 ] && [ -z "$c" ] && git -C "$t/clone" log --format=%s dev | grep -qx own'
 ok 'the steps name the command' '"$B" | grep -q "^Update: llm-box update"'
 
 out=$("$B" list 2>&1)

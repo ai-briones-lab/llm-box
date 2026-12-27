@@ -86,6 +86,9 @@ Upkeep
   llm-box update              the newest llm-box; settings and models stay. Restarts the
                               services: an agent at work is interrupted
   llm-box update --llama      also the newest llama.cpp at once (else when it is 14 days old)
+  llm-box update --dev        the dev version: what is new and still being tried. Later updates
+                              stay on it
+  llm-box update --stable     back from the dev version to the normal one
   llm-box report [--speed]    the state of the box, with --speed the model's speed too:
                               send its output to whoever helps you
   llm-box uninstall           take llm-box off this machine; it says what goes and asks first.
@@ -352,17 +355,43 @@ git_checkout() {
   fi
 }
 
+not_taken() {
+  echo "llm-box: the new version could not be taken (see above), nothing changed. Files changed by hand there? git -C $CHECKOUT status" >&2; exit 1
+}
+
+# switch_version BRANCH NOW: the folder goes to the newest of the other version (main or dev). The
+# folder's branch is the only memory of the choice: later updates follow it.
+switch_version() {
+  # Named in full: a folder cloned with one branch only does not know the other.
+  git_checkout fetch --quiet origin "+refs/heads/$1:refs/remotes/origin/$1" || {
+    echo "llm-box: there is no $1 version to be had now, nothing changed." >&2; exit 1; }
+  # Work of one's own on a branch of that name is not thrown away.
+  if git_checkout show-ref --verify --quiet "refs/heads/$1" && ! git_checkout merge-base --is-ancestor "refs/heads/$1" "refs/remotes/origin/$1"; then
+    echo "llm-box: $CHECKOUT has commits of its own on $1, nothing changed." >&2; exit 1
+  fi
+  [ -z "$(git_checkout status --porcelain --untracked-files=no)" ] || {
+    echo "llm-box: files were changed by hand in $CHECKOUT, nothing changed: git -C $CHECKOUT status" >&2; exit 1; }
+  # What the dev version has to undo before the normal one can go on, if anything; it may ask, and stop here.
+  if [ "$2" = dev ] && [ -x "$CHECKOUT/dev.sh" ]; then "$CHECKOUT/dev.sh" leave || { echo 'Stopped: still the dev version.' >&2; exit 1; }; fi
+  git_checkout checkout --quiet -B "$1" "refs/remotes/origin/$1" || not_taken
+  git_checkout branch --quiet --set-upstream-to="origin/$1" "$1" 2>/dev/null || {
+    git_checkout config "branch.$1.remote" origin; git_checkout config "branch.$1.merge" "refs/heads/$1"; }
+  if [ "$1" = dev ]; then echo 'Now the dev version: what is new and still being tried.'; else echo 'Now the normal version again.'; fi
+}
+
 # The same install again from the newest version of the folder. It opens nothing: the page keeps
 # the addresses it has.
 cmd_update() {
   need install.sh
-  local old new listen=() keep=14
-  case $* in
-    '') ;;
+  local old new now to='' a listen=() keep=14
+  for a in "$@"; do case $a in
+    --dev|--stable)
+      [ -z "$to" ] || { echo 'llm-box: say --dev or --stable, not both' >&2; exit 1; }
+      to=main; [ "$a" = --stable ] || to=dev ;;
     --llama) keep=''
       [ -z "${LLAMA_TAG:-}" ] || { echo "llm-box: the install keeps llama.cpp at $LLAMA_TAG; to follow the newest again, without LLAMA_TAG: sudo $CHECKOUT/install.sh ${INSTALL_ARGS[*]:-}" >&2; exit 1; } ;;
-    *) echo "llm-box: update takes no option but --llama; to change those of the install: sudo $CHECKOUT/install.sh OPTIONS" >&2; exit 1 ;;
-  esac
+    *) echo "llm-box: update takes no option but --llama, --dev and --stable; to change those of the install: sudo $CHECKOUT/install.sh OPTIONS" >&2; exit 1 ;;
+  esac; done
   if ! declare -p INSTALL_ARGS >/dev/null 2>&1; then
     # Installed before the options were kept: read them from what is there.
     INSTALL_ARGS=()
@@ -371,8 +400,9 @@ cmd_update() {
   fi
   echo "Updating $CHECKOUT"
   old=$(git_checkout rev-parse --short HEAD) || { echo "llm-box: $CHECKOUT is not a git folder: nothing updated" >&2; exit 1; }
-  git_checkout pull --ff-only --quiet || {
-    echo "llm-box: the new version could not be taken (see above), nothing changed. Files changed by hand there? git -C $CHECKOUT status" >&2; exit 1; }
+  now=$(git_checkout symbolic-ref --quiet --short HEAD || true)
+  if [ -n "$to" ] && [ "$to" != "$now" ]; then switch_version "$to" "$now"
+  elif ! git_checkout pull --ff-only --quiet; then not_taken; fi
   new=$(git_checkout rev-parse --short HEAD)
   if [ "$old" = "$new" ]; then echo "llm-box is the newest already ($new)."
   else echo "llm-box $old -> $new:"; git_checkout log --format='  %s' "$old..$new"; fi
@@ -392,7 +422,12 @@ cmd_update() {
     printf '\nThe desktop app has a newer version too.\n'
     "$CHECKOUT/web.sh" app || exit 1
   fi
+  # What the dev version has to do once it is there, if anything.
+  if [ -x "$CHECKOUT/dev.sh" ]; then "$CHECKOUT/dev.sh" arrive || exit 1; fi
   printf '\nUpdated: llm-box %s\n' "$new"
+  if [ "$(git_checkout symbolic-ref --quiet --short HEAD)" = dev ]; then
+    echo 'This is the dev version, for trying what is new. Back to the normal one: llm-box update --stable'
+  fi
 }
 
 start_page() {

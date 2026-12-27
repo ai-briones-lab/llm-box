@@ -67,6 +67,9 @@ sudo systemctl start llama llm-box-web
 
 `llm-box update` updates everything, with the same options.
 
+**The dev version.** `llm-box update --dev` installs what is new and still being tried, before it is in the
+normal version. Later updates stay on it, until `llm-box update --stable` goes back. Without `--dev` you never get it.
+
 `sudo ./web.sh remove` takes only the page away and keeps the projects and the permissions.
 `llm-box uninstall` (or `sudo ./uninstall.sh`) takes everything of llm-box away: the services,
 llama.cpp, the page with its containers, Pi and the commands. It lists what goes and asks first.

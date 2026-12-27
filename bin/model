@@ -57,6 +57,14 @@ EOF
 fail() { echo "llm-box: $*" >&2; exit 1; }
 api() { curl -fsS --max-time "${TIMEOUT:-30}" "$@"; }
 post() { api -H 'Content-Type: application/json' -d "$2" "$URL$1"; }
+# order PATH BODY -> posts it; when the router refuses, says why in its own words and returns 1.
+order() {
+  local answer
+  answer=$(curl -sS --fail-with-body --max-time "${TIMEOUT:-30}" -H 'Content-Type: application/json' -d "$2" "$URL$1" 2>&1) && return 0
+  # On a refusal curl adds its own line to the router's answer.
+  sed '/^curl: /d' <<<"$answer" | jq -r '.error.message // empty' 2>/dev/null | grep . || echo "$answer"
+  return 1
+}
 body() { jq -cn --arg m "$1" '{model: $m}'; }
 state() { api "$URL/models" | jq -r --arg m "$1" '.data[] | select(.id == $m) | .status.value'; }
 # The models in memory, one per line: one at most with the service of install.sh (--models-max 1).
@@ -802,13 +810,56 @@ follow() {
 }
 
 load() {
+  local name=$1 pid ordered='' reason others waited=0
   [ "$(state "$1")" = loaded ] && { echo "$1 is loaded."; return; }
   # A model of models.ini is downloaded by its first load.
   follow "$1" loaded &
-  local pid=$!
+  pid=$!
+  # The router goes on loading, and downloading, without us: after Ctrl+C it would keep the only
+  # place for a model taken, and refuse the next one.
+  trap 'stop_load "$name" "$pid" "$ordered"' INT
   sleep 0.5
-  post '/models/load' "$(body "$1")" >/dev/null || { kill $pid 2>/dev/null; fail "the router refused to load $1"; }
-  wait $pid
+  # The router makes room by itself, but not while the model in memory answers or is still
+  # loading: it then refuses ("model limit reached, try again later").
+  ordered=1
+  until reason=$(order '/models/load' "$(body "$1")"); do
+    ordered=''
+    if [[ $reason != *'limit reached'* ]] || [ "$waited" -ge "${LOAD_WAIT:-600}" ]; then
+      kill "$pid" 2>/dev/null || true
+      others=$(loaded) || others=''; others=${others//$'\n'/, }
+      case $reason in
+        *'limit reached'*) reason+=". In memory and busy: ${others:-another model}. To stop it: llm-box unload ${others:-NAME}" ;;
+        *'failed to spawn'*) reason+='. Was llama.cpp updated while it ran? sudo systemctl restart llama' ;;
+        *'already running'*) reason="it is loading or downloading already (llm-box status). To stop that: llm-box unload $1" ;;
+        *) reason+=' (journalctl -u llama -n 50)' ;;
+      esac
+      fail "the router refused to load $1: $reason"
+    fi
+    if [ "$waited" = 0 ]; then
+      others=$(loaded) || others=''; others=${others//$'\n'/, }
+      echo "${others:-Another model} is still answering, loading or downloading: $1 follows when it is done. To stop it instead, in another terminal: llm-box unload ${others:-NAME}" >&2
+    fi
+    sleep 2; waited=$((waited + 2))
+    ordered=1
+  done
+  wait "$pid"
+  trap - INT
+}
+
+# stop_load NAME PID ORDERED: Ctrl+C during load. Before the router took the order there is
+# nothing of ours to stop, and the model may be loading for someone else.
+stop_load() {
+  trap '' INT
+  kill "$2" 2>/dev/null || true
+  printf '\n' >&2
+  if [ -n "$3" ]; then
+    if order '/models/unload' "$(body "$1")" >/dev/null; then
+      echo "Stopped loading $1. What was downloaded is kept: llm-box get $1 goes on from there." >&2
+    else
+      echo "$1 may still be loading. To stop it: llm-box unload $1" >&2
+    fi
+  fi
+  exit 130
 }
 
 # ask [NAME] QUESTION -> sets name and question. Without NAME: the loaded model, else the only one there is.
@@ -837,7 +888,7 @@ ask_model() {
 }
 
 main() {
-  local cmd=${1:-help} name=${2:-} pid question=''
+  local cmd=${1:-help} name=${2:-} pid reason question=''
   case $cmd in
     list)
       if api "$URL/health" >/dev/null 2>&1; then
@@ -858,7 +909,7 @@ main() {
         follow "$name" downloaded &
         pid=$!
         sleep 0.5
-        post '/models' "$(body "$name")" >/dev/null || { kill $pid 2>/dev/null; fail "the router refused to download $name"; }
+        reason=$(order '/models' "$(body "$name")") || { kill $pid 2>/dev/null; fail "the router refused to download $name: $reason"; }
         wait $pid
         # The router names a download owner/repo:QUANT.
         name=$(api "$URL/models?reload=1" | jq -r --arg m "$name" '[.data[].id | select(. == $m or startswith($m + ":"))][0] // empty')

@@ -58,6 +58,45 @@ check 'llm-box get in a pipe ends when the model is loaded, not when the router 
   "$(PATH=$fo:$PATH URL=http://none; export PATH; timeout 8 bash -c '. bin/model; follow m loaded & wait $!' 2>&1 | tr -d ' \n')$([ "$SECONDS" -lt $((follow_from + 8)) ] || echo ' late')"
 rm -rf "${fo:?}"
 
+# llm-box load with a stand-in router: /models/load refuses as often as the file refuse says, with the text of the file why.
+lo=$(mktemp -d); cat > "$lo/curl" <<'EOF'
+#!/bin/bash
+d=${0%/*}
+case "$*" in
+  */models/sse*)
+    until [ -e "$d/up" ]; do sleep 0.1; done
+    echo 'data: {"model":"m","event":"model_status","data":{"status":"loaded"}}'; exec sleep 20 ;;
+  */models/unload*) echo "unload $*" >> "$d/calls" ;;
+  */models/load*)
+    n=$(cat "$d/refuse"); [ "$n" = 0 ] && { echo load >> "$d/calls"; [ -e "$d/slow" ] || touch "$d/up"; exit 0; }
+    echo $((n - 1)) > "$d/refuse"
+    echo 'curl: (22) The requested URL returned error: 500' >&2
+    jq -cn --arg m "$(cat "$d/why")" '{error: {code: 500, message: $m}}'; exit 22 ;;
+  *) echo '{"data":[{"id":"m","status":{"value":"unloaded"}},{"id":"big","status":{"value":"loading"}}]}' ;;
+esac
+EOF
+chmod +x "$lo/curl"
+load_with() { rm -f "$lo/up" "$lo/calls"; echo "$1" > "$lo/refuse"; echo "$2" > "$lo/why"; PATH=$lo:$PATH URL=http://none timeout 15 bash -c '. bin/model; load m' 2>&1; }
+check 'a refused load gives the reason of the router' 'llm-box: the router refused to load m: no such thing (journalctl -u llama -n 50)' "$(load_with 1 'no such thing')"
+check 'a load waits for the model that is busy, and names it' '1 load' \
+  "$(load_with 1 'model limit reached, try again later' | grep -c '^big is still answering') $(cat "$lo/calls")"
+check 'and gives up after a while' 1 "$(LOAD_WAIT=0 load_with 9 'model limit reached, try again later' | grep -c 'In memory and busy: big. To stop it: llm-box unload big')"
+touch "$lo/slow"; rm -f "$lo/up" "$lo/calls"; echo 0 > "$lo/refuse"
+# Ctrl+C reaches the whole process group; a shell in the background would ignore it, so Python sends it.
+check 'Ctrl+C during a load stops the router too' '130 unload' "$(PATH=$lo:$PATH URL=http://none python3 - "$lo/calls" <<'EOF'
+import os, signal, subprocess, sys, time
+p = subprocess.Popen(['bash', '-c', '. bin/model; load m'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                     preexec_fn=lambda: signal.signal(signal.SIGINT, signal.default_int_handler))
+for _ in range(100):
+    if os.path.exists(sys.argv[1]): break
+    time.sleep(0.1)
+time.sleep(0.5)
+os.killpg(p.pid, signal.SIGINT)
+print(p.wait(15), end=' ')
+EOF
+grep -o '^unload' "$lo/calls")"
+rm -rf "${lo:?}"
+
 drm=$(mktemp -d); mkdir -p "$drm/card0/device" "$drm/card1/device"
 echo 17163091968 > "$drm/card1/device/mem_info_vram_total"
 check 'the memory of an AMD card is read from the kernel driver' 16 "$(PATH=/nonexistent:$PATH SYS_DRM=$drm gpu_vram_gb)"

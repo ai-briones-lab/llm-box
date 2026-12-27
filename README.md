@@ -721,6 +721,31 @@ sentences full of village names, a third of the words were wrong, most of them t
 it, or some of it is taken for Dutch. Read the text before you use it, and tell the people in the room that you
 record.
 
+## Answers from your files in a Nextcloud
+
+    llm-box nextcloud setup https://cloud.example.org     you sign in and allow it, in your browser
+    llm-box nextcloud ask "Until when can we cancel the hall for free?"
+
+The answer comes from the model of the box, with the files it used and a link to each. It reads text, Markdown, CSV,
+HTML, PDF (`sudo apt install poppler-utils`), Word, Excel, PowerPoint and LibreOffice files; pictures and scans it
+names as not read (`llm-box nextcloud files`). `--folder Projects/2026` looks in one folder only.
+
+**Who sees what is decided by the Nextcloud.** Each person connects an account of their own, and at each
+question the box asks the Nextcloud what this person may read at that moment. What is not shared with them is
+not found; a share taken back is out of the next answer, and its text is deleted from the box. There is no
+account that sees everything. On the box, the access and the text of files already read are in the person's home
+folder, for them alone (root of the box can read them, as everything there).
+
+**It only reads.** Nothing is written, moved or shared in the Nextcloud. `llm-box nextcloud forget`, or in the
+Nextcloud Settings, Security, ends the access.
+
+**Check what matters.** The model may leave something out or misread it: open the source. The program says when an
+answer names no source, or holds a number that stands in none of the files it was given. A small model
+takes about half a minute on a processor.
+
+With thousands of files the first question takes long (each is fetched once), and the search goes by words, not by
+meaning. Tried with Nextcloud 35.
+
 ## Local addresses a project may reach
 
 A project's container is kept off your local network. When its agent has to reach one thing there

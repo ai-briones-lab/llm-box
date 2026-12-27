@@ -11,7 +11,12 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
-use crate::{App, permissions::Permission, runtime::Runtime};
+use crate::{
+    App,
+    accounts::{self, Person},
+    permissions::Permission,
+    runtime::Runtime,
+};
 
 #[derive(Deserialize)]
 struct Resize {
@@ -44,7 +49,7 @@ pub fn shell_argv(runtime: &Runtime, project: &str) -> Vec<String> {
     }
 }
 
-pub async fn serve(app: Arc<App>, project: String, socket: WebSocket) {
+pub async fn serve(app: Arc<App>, who: Arc<Person>, project: String, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     if let Err(e) = app.runtime.ensure_running(&app.store, &project).await {
         let _ = ws_tx
@@ -135,7 +140,12 @@ pub async fn serve(app: Arc<App>, project: String, socket: WebSocket) {
     // more, and it closes within two seconds. What runs in its tmux session goes on.
     let mut allowed = tokio::time::interval(std::time::Duration::from_secs(2));
     loop {
-        if !app.permissions.allows(Permission::Terminal) {
+        if !app
+            .permissions
+            .read()
+            .allows_to(Permission::Terminal, who.admin)
+            || !accounts::still(&app, &who, Some(&project))
+        {
             let _ = ws_tx.send(Message::Text(GONE.into())).await;
             break;
         }

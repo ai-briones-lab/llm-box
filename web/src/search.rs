@@ -43,7 +43,6 @@ use crate::{
     agent::Agent,
     chatfiles, llama,
     permissions::Permission,
-    projects::CHAT,
     sessions,
     weburl::{self, Addr},
 };
@@ -759,9 +758,13 @@ const MAX_HEAD: usize = 16 * 1024;
 /// A request of the extension; one `write` holds a whole file.
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
-/// Listens for the extension, in the one folder the chat's container shares with the server.
-pub async fn serve(app: Arc<App>) -> io::Result<()> {
-    let dir = app.store.agent_dir(CHAT);
+/// Listens for the extension of a chat space, in the one folder its container shares with the
+/// server: once for each space, when the server starts or when its first Pi does.
+pub fn serve(app: &Arc<App>, space: &str) -> io::Result<()> {
+    if !app.chat_sockets.lock().unwrap().insert(space.to_string()) {
+        return Ok(());
+    }
+    let dir = app.store.agent_dir(space);
     std::fs::create_dir_all(&dir)?;
     // What an earlier version left there under other names.
     let _ = std::fs::remove_file(dir.join("search.sock"));
@@ -769,14 +772,15 @@ pub async fn serve(app: Arc<App>) -> io::Result<()> {
     let socket = dir.join(SOCKET);
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
+    let (app, space) = (app.clone(), space.to_string());
     tokio::spawn(async move {
         loop {
             let Ok((client, _)) = listener.accept().await else {
                 continue;
             };
-            let app = app.clone();
+            let (app, space) = (app.clone(), space.clone());
             tokio::spawn(async move {
-                let _ = one(client, &app).await;
+                let _ = one(client, &app, &space).await;
             });
         }
     });
@@ -786,7 +790,7 @@ pub async fn serve(app: Arc<App>) -> io::Result<()> {
 /// One request of the extension: `POST /turn`, `/search`, `/fetch` or `/tool` with a JSON
 /// body that names the conversation (`session`: the file Pi holds). When the extension goes
 /// away before the answer (the person stopped the model), a command that runs is stopped.
-async fn one(mut client: UnixStream, app: &Arc<App>) -> io::Result<()> {
+async fn one(mut client: UnixStream, app: &Arc<App>, space: &str) -> io::Result<()> {
     let mut buf = Vec::new();
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -825,7 +829,7 @@ async fn one(mut client: UnixStream, app: &Arc<App>) -> io::Result<()> {
         body.truncate(length);
         let asked: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let gone = Notify::new();
-        let work = handle_until(app, &path, &asked, &gone);
+        let work = handle_until(app, space, &path, &asked, &gone);
         tokio::pin!(work);
         let mut listening = true;
         loop {
@@ -853,14 +857,21 @@ async fn one(mut client: UnixStream, app: &Arc<App>) -> io::Result<()> {
 /// the instructions that go with them. A tool call: the text for the model.
 #[cfg(test)]
 pub async fn handle(app: &Arc<App>, path: &str, asked: &Value) -> Value {
-    handle_until(app, path, asked, &Notify::new()).await
+    handle_until(app, crate::projects::CHAT, path, asked, &Notify::new()).await
 }
 
 /// `gone` is told when the one who asked no longer waits for the answer.
-pub async fn handle_until(app: &Arc<App>, path: &str, asked: &Value, gone: &Notify) -> Value {
+/// `space`: whose chats the asking Pi is of; it is answered for those only.
+pub async fn handle_until(
+    app: &Arc<App>,
+    space: &str,
+    path: &str,
+    asked: &Value,
+    gone: &Notify,
+) -> Value {
     let session = asked["session"].as_str().unwrap_or("");
     let agent = if sessions::valid_file(session) {
-        app.agents.holder(CHAT, session)
+        app.agents.holder(space, session)
     } else {
         None
     };

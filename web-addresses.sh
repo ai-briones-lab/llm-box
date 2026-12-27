@@ -48,7 +48,7 @@ permitted() {
       eq = index($0, "="); name = substr($0, 1, eq - 1); value = substr($0, eq + 1)
       gsub(/^[ \t]+|[ \t]+$/, "", name); gsub(/^[ \t]+|[ \t]+$/, "", value)
       if (!eq || !(name in known)) off = 1
-      else if (name == "addresses" && value != "on") off = 1
+      else if (name == "addresses" && value != "on" && value != "admins") off = 1
     }
     END { exit off ? 1 : 0 }' "$PERMISSIONS"
 }

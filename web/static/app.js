@@ -138,7 +138,8 @@ async function loadProjects() {
     const [projects, box] = await Promise.all([api('/api/projects'), api('/api/model').catch(() => null)]);
     state.projects = projects;
     state.working = (box && box.busy) || [];
-    if (box) done.projects(state.working);
+    // What others work at is one word for all of it, and not told when it ends.
+    if (box) done.projects(state.working.filter((name) => name !== '_others'));
     setBox(true);
   } catch (e) { console.error(e); setBox(false); return; }
   // Deleted or renamed from another page.
@@ -224,6 +225,8 @@ function projectItem(p) {
   chev.classList.add('chev');
   fold.append(chev, el('span', 'name', p.name));
   if (!p.running) fold.append(el('span', 'off', 'stopped'));
+  if (!p.mine) fold.append(el('span', 'off', p.owner ? `of ${p.owner}` : 'nobody\'s'));
+  else if (p.shared.length) fold.append(el('span', 'off', 'shared'));
   fold.addEventListener('click', () => {
     if (open) state.unfolded.delete(p.name); else { state.unfolded.add(p.name); loadSessions(p.name); }
     renderProjects();
@@ -728,6 +731,8 @@ const options = {
     this.addresses = p && p.addresses ? [...p.addresses] : [];
     $('opt-addr-new').value = '';
     this.addressError('');
+    people.startSharing(p);
+    if (p) people.load().then(() => { if (this.project === p.name) people.fillSharing(p); });
     this.fill();
     $('options').hidden = false;
     if (!this.info) this.loadLimits();
@@ -760,7 +765,9 @@ const options = {
       $('opt-run-state').replaceChildren(pip, p.running ? 'Running.' : 'Stopped. It starts again when you open one of its conversations.');
       $('opt-run').textContent = p.running ? 'Stop' : 'Start';
     } else title.textContent = 'New project';
-    $('opt-name-set').hidden = !!p && !can('rename');
+    const own = !p || p.mine || p.owner === null;
+    $('opt-name-set').hidden = !!p && !(can('rename') && own);
+    $('opt-delete-set').hidden = !(can('delete') && own);
     // Taken away while the dialog was open: the switch is gone, so it shows what the project has.
     if (!can('internet')) this.internet = !!(p && p.internet);
     $('opt-net').setAttribute('aria-checked', String(this.internet));
@@ -1147,6 +1154,7 @@ const options = {
     if (p && this.internet !== !!p.internet) change.internet = this.internet;
     if (p && lim.changed) change.limits = lim.own;
     if (p && can('addresses') && this.addressesChanged(p)) change.addresses = this.addresses;
+    if (p && people.sharingChanged(p)) change.shared = people.shared;
     if (Object.keys(change).length) {
       const here = p.name === state.current;
       if (here) chat.hold = true;
@@ -1190,6 +1198,12 @@ $('opt-delete-name').addEventListener('keydown', (ev) => {
   if (!$('opt-delete-go').disabled) options.remove();
 });
 $('opt-delete-go').addEventListener('click', () => options.remove());
+$('me-btn').addEventListener('click', () => people.open());
+$('me-close').addEventListener('click', () => people.close());
+$('me').addEventListener('mousedown', (ev) => { if (ev.target === $('me')) people.close(); });
+$('me').addEventListener('keydown', (ev) => trapTab($('me'), ev));
+$('me-form').addEventListener('submit', (ev) => { ev.preventDefault(); people.password(); });
+$('me-out').addEventListener('click', async () => { try { await fetch('/logout', { method: 'POST' }); } finally { location.href = '/login'; } });
 $('opt-close').addEventListener('click', () => options.close());
 $('opt-cancel').addEventListener('click', () => options.close());
 $('options').addEventListener('mousedown', (ev) => { if (ev.target === $('options') && !options.upload) options.close(); });
@@ -1217,7 +1231,8 @@ $('sidebar').addEventListener('keydown', (ev) => { if (document.body.dataset.dra
 // Esc closes what is open over the page, the topmost first.
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Escape') return;
-  if (!$('options').hidden) options.close();
+  if (!$('me').hidden) people.close();
+  else if (!$('options').hidden) options.close();
   else if (usage.open) closeUsagePanel();
   else if (document.body.dataset.drawer === 'open') drawer(false);
   // Not from the terminal: its programs use Esc.
@@ -3314,7 +3329,7 @@ if (location.hash.slice(1).split('/')[0] === CHAT || (location.hash.length < 2 &
   theme.show();
   setComposer(false);
   await loadPermissions();
-  await Promise.all([loadProjects(), loadModels(), options.loadLimits()]);
+  await Promise.all([people.load(), loadProjects(), loadModels(), options.loadLimits()]);
   // #project, or #project/conversation (its file) as the page writes it once one is open.
   // #_chat or #_chat/conversation is a chat (no project has that name). Without an address,
   // the mode this browser was in last.

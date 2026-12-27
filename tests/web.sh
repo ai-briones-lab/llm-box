@@ -10,7 +10,7 @@ t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 
 : > "$t/empty"
 check 'first subordinate range' '100000-165535' "$(next_subid_range "$t/empty")"
-printf 'andres:100000:65536\nother:165536:65536\n' > "$t/subuid"
+printf 'anna:100000:65536\nother:165536:65536\n' > "$t/subuid"
 check 'next range after the last one' '231072-296607' "$(next_subid_range "$t/subuid")"
 check 'missing file' '100000-165535' "$(next_subid_range "$t/none")"
 
@@ -257,14 +257,14 @@ check 'an installed page is told again, once each' 'ExecStart=/x --router http:/
 # The accounts, with a stand-in for the server's commands.
 user_env() {
   BIN=/bin/true STATE=$t/user-state
-  as_user() { shift 3; echo "$*" >> "$t/user-calls"; case $1 in accounts) printf 'andres\tadmin\t-\nMaría\tmember\t1f2e\n' ;; remove-account) [ "$2" != andres ] ;; esac; }
+  as_user() { shift 3; echo "$*" >> "$t/user-calls"; case $1 in accounts) printf 'anna\tadmin\t-\nMaría\tmember\t1f2e\n' ;; remove-account) [ "$2" != anna ] ;; esac; }
 }
-check 'the accounts are listed in plain words' 'Who may sign in to the page:|  andres admin (looks after the box)|  María member' \
+check 'the accounts are listed in plain words' 'Who may sign in to the page:|  anna admin (looks after the box)|  María member' \
   "$( (user_env; cmd_user) | sed 's/\([^ ]\)  */\1 /g' | head -3 | paste -sd'|')"
 : > "$t/user-calls"; (user_env; cmd_user admin María on; cmd_user admin María off; cmd_user remove María) > "$t/user-out"
 check 'a role and a removal go to the server' 'account-role María admin|account-role María member|remove-account María' "$(paste -sd'|' "$t/user-calls")"
 check 'removing says that nothing is deleted' 1 "$(grep -c 'Nothing of theirs is deleted' "$t/user-out")"
-check 'what the server refuses is a failure' 'web.sh failed: nothing is changed (see above)' "$( (user_env; cmd_user remove andres) 2>&1)"
+check 'what the server refuses is a failure' 'web.sh failed: nothing is changed (see above)' "$( (user_env; cmd_user remove anna) 2>&1)"
 for bad in 'add' 'add --admin' 'add a b' 'admin María' 'admin María yes' 'remove' 'password' 'password nobody' 'list all' 'delete María'; do
   : > "$t/user-calls"
   # shellcheck disable=SC2086  # the words of the command

@@ -10,7 +10,7 @@ mkdir -p "$t"/{state,https,lib}; touch "$t/bin"; chmod +x "$t/bin"
 # shellcheck disable=SC2030,SC2031,SC2034,SC2329  # the variables and functions of web.sh and dev.sh, in a subshell
 run() ( # run ANSWER WHAT
   . "$here/../dev.sh"; set +e
-  STATE=$t/state BIN=$t/bin PERM_FILE=$t/permissions HTTPS_DIR=$t/https LIB=$t/lib ASIDE=$t/state/accounts-of-dev
+  STATE=$t/state BIN=$t/bin PERM_FILE=$t/permissions HTTPS_DIR=$t/https LIB=$t/lib COPIES_FILE=$t/copies ASIDE=$t/state/accounts-of-dev
   as_user() { "$@"; }
   asks() { true; }
   cmd_https() { echo "https $1" >> "$t/calls"; rm -f "$HTTPS_DIR/on"; }
@@ -45,5 +45,9 @@ check 'a name is not there twice' 'Ben cleo' "$(cut -f1 "$t/state/account" | pas
 printf '%s\n' "$one"$'\t-\tmember' "$cleo" > "$t/state/account"; run yes leave >/dev/null
 check 'a first account that was no admin is written plainly' "$one" "$(cat "$t/state/account")"
 rm "$t/state/account" "$t/state/accounts-of-dev"; run yes leave >/dev/null; check 'a box without an account leaves too' 0 $?
+printf '9941\n' > "$t/copies"; printf '#!/bin/sh\necho "copies $1" >> "%s/calls"\n' "$t" > "$t/lib/copies"; chmod +x "$t/lib/copies"; : > "$t/calls"
+run yes leave >/dev/null; check 'copies on NVIDIA cards stay' '' "$(cat "$t/calls")"
+printf '# Vulkan cards: Vulkan0 Vulkan1\n9941\n' > "$t/copies"; rm "$t/bin"
+run yes leave >/dev/null; check 'copies on other cards go off, also without the page' 'copies off' "$(cat "$t/calls")"
 echo "dev tests: $passed passed, $failed failed"
 [ $failed = 0 ]

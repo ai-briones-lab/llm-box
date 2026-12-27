@@ -328,7 +328,7 @@ check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh;
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'web.sh builds its firewall and service' 'web tests: 117 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
-check 'copies of the model go on further cards, and away again' 'copies tests: 15 passed, 0 failed' "$(bash tests/copies.sh 2>&1 | tail -1)"
+check 'copies of the model go on further cards, and away again' 'copies tests: 25 passed, 0 failed' "$(bash tests/copies.sh 2>&1 | tail -1)"
 check 'a recording becomes a text' OK "$(python3 tests/transcribe_test.py 2>&1 | tail -1)"
 check 'answers from a Nextcloud, each person from their own files only' OK "$(python3 -W ignore tests/nextcloud_test.py 2>&1 | tail -1)"
 check 'the server builds with the Rust of Debian 13' 1 "$(bash tests/rust.sh 2>&1 | tail -1 | grep -cE '^rust tests: (ok|not run)')"
@@ -336,7 +336,7 @@ check 'the helper for the projects'"'"' local addresses refuses what it should' 
 check 'a mail is read and answered in a draft, and nothing can be sent' 1 "$(bash tests/mail.sh 2>&1 | tail -1 | grep -c '^mail tests: ok')"
 check 'uninstall.sh removes what it says and nothing else' '0 failed' "$(bash tests/uninstall.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'the certificate of the encrypted page is made, renewed and held to the box' 'web-certificate tests: 14 passed, 0 failed' "$(bash tests/web-certificate.sh 2>&1 | tail -1)"
-check 'the way from the dev version to the normal one, and back' 'dev tests: 16 passed, 0 failed' "$(bash tests/dev.sh 2>&1 | tail -1)"
+check 'the way from the dev version to the normal one, and back' 'dev tests: 18 passed, 0 failed' "$(bash tests/dev.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'Word, Excel and LibreOffice files are read, made and changed (or there is no image here to try it in)' 1 \
   "$(bash tests/office.sh 2>&1 | tail -1 | grep -cE '^office tests: (ok|not run)')"

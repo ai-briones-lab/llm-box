@@ -94,7 +94,7 @@ remove_service() {
   local units p; units=$(dirname "$LLAMA_UNIT")
   # The copies on further cards (llm-box copies): a new install starts without them.
   for p in $(grep -xE '994[1-9]' "$CONF_DIR/copies" 2>/dev/null); do systemctl disable --now "llama-copy@${p#994}.service" 2>/dev/null || true; done
-  rm -f "$units/llama-copy@.service" "$LLAMA_UNIT.d/copies.conf" "$CONF_DIR/copies"
+  rm -f "$units"/llama-copy@*.service "$LLAMA_UNIT.d/copies.conf" "$CONF_DIR/copies"
   rmdir "$LLAMA_UNIT.d" 2>/dev/null || true
   systemctl disable --now llama.service 2>/dev/null || true
   rm -f "$LLAMA_UNIT"

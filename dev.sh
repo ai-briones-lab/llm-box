@@ -22,8 +22,11 @@ other_accounts() { awk -F'\t' 'NF == 7 && $6 != "-"' "$STATE/account" 2>/dev/nul
 
 asks() { [ -t 0 ]; }
 
+# The normal version makes copies of the model with NVIDIA cards only.
+other_copies() { grep -q '^# Vulkan cards: ' "$COPIES_FILE" 2>/dev/null; }
+
 leave() {
-  [ -x "$BIN" ] || return 0
+  [ -x "$BIN" ] || other_copies || return 0
   local others n answer='' line
   others=$(other_accounts); n=$(grep -c . <<<"$others" || true)
   echo 'Back to the normal version. Projects, chats, models and settings stay on the box. What changes:'
@@ -35,11 +38,13 @@ leave() {
   fi
   ! https_is_on || echo '  - the encrypted connection goes off: the page is at its http address again'
   [ ! -d "$STATE/mail" ] || echo '  - mail is gone from the page; the connected mailboxes come back with the dev version'
+  ! other_copies || echo '  - the copies of the model go off: one card answers. In the dev version again: llm-box copies on'
   echo '  - the commands of the dev version go (user, https, mail, nextcloud); what they saved stays'
   asks || { echo 'Run it in a terminal: it asks before it goes on.' >&2; return 1; }
   read -rp 'Go on? Type yes: ' answer
   [ "$answer" = yes ] || return 1
   ! https_is_on || cmd_https off
+  ! other_copies || "$LIB/copies" off
   if [ "$n" -gt 0 ] || awk -F'\t' 'NF == 7 { f = 1 } END { exit !f }' "$STATE/account" 2>/dev/null; then
     line=$(first_account)
     [ -n "$line" ] || { echo 'The first account was not found: nothing is changed. Set it with: sudo llm-box password' >&2; return 1; }
@@ -63,6 +68,7 @@ arrive() {
 }
 
 LIB=${LIB_DIR:-/usr/local/lib/llm-box}
+COPIES_FILE=${CONF_DIR:-/etc/llm-box}/copies
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   [ "$(id -u)" = 0 ] || { echo 'run as root: llm-box update runs this' >&2; exit 1; }
   case ${1:-} in leave) leave ;; arrive) arrive ;; *) echo 'dev.sh leave or dev.sh arrive' >&2; exit 1 ;; esac

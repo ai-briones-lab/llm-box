@@ -688,14 +688,17 @@ In a trial with a small model on a processor, three people's second messages the
 3 seconds instead of 10. The four share one context: when long conversations fill it, some are
 read again as before. Compare with `llm-box load-test` before and after on your own machine.
 
-**Several graphics cards.** With two or more NVIDIA cards in the box, `llm-box copies on` puts a copy of the
+**Several graphics cards.** With two or more graphics cards in the box (NVIDIA, or
+Radeon and Arc through Vulkan), `llm-box copies on` puts a copy of the
 model on each (a model service of its own per card), and the page shares the conversations among
 them: two cards answer two conversations at once, each at full speed. A conversation stays with the copy
 that remembers it, and moves only when that one is busy and another has nothing to do. The model must
 fit on one card. `llm-box copies` shows what each has loaded, `llm-box copies off` goes back to one
-model over all cards, which leaves room for a larger one. When a copy stops, the others go on.
+model: over all NVIDIA cards, which leaves room for a larger one, but on one Vulkan card only (the `device`
+line in `/etc/llm-box/models.ini`). The graphics chip of a processor gets no copy. When a copy stops, the others go on.
 `llm-box ask`, `llm-box load-test` and the agent in the terminal use the first copy only. Tried with two copies on a
-processor and with stand-ins for the cards, not yet on a box with two real cards.
+processor, with two Vulkan devices made in software and with stand-ins for the cards, not yet on a box with
+two real cards.
 
 ## Files and code in the chats
 

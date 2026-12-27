@@ -12,6 +12,7 @@ mod chatfiles;
 mod copies;
 mod history;
 mod hosts;
+mod https;
 mod limits;
 mod live;
 mod llama;
@@ -101,6 +102,15 @@ pub struct Args {
     /// the work of --router (`llm-box copies`; see `copies`).
     #[arg(long, value_name = "URL")]
     copy: Vec<String>,
+    /// Also serve over an encrypted connection here, with the certificate in --https-dir (see
+    /// `https`). The other addresses then serve the page to this machine only.
+    #[arg(long, value_name = "ADDRESS:PORT")]
+    https: Vec<std::net::SocketAddr>,
+    #[arg(long, default_value = "/etc/llm-box/https")]
+    https_dir: PathBuf,
+    /// The port in the encrypted page's address, when the firewall sends another one here.
+    #[arg(long, value_name = "PORT")]
+    https_port: Option<u16>,
     /// With these two the server loads each project's network rules in its container.
     #[arg(long, default_value = "nsenter")]
     nsenter: String,
@@ -253,15 +263,31 @@ async fn main() -> io::Result<()> {
             }
         });
     }
-    let router = routes(app);
+    let router = routes(app.clone());
     let mut servers = Vec::new();
+    let mut plain = router.clone();
+    if let Some(first) = args.https.first() {
+        let certificate = Arc::new(https::Certificate::load(&args.https_dir)?);
+        let port = args.https_port.unwrap_or(first.port());
+        plain = https::on_plain(plain, app, certificate.clone(), port);
+        for addr in &args.https {
+            let tcp = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;
+            let listener = https::Encrypted::new(tcp, certificate.clone())?;
+            eprintln!("llm-box-web: serving on https://{addr}");
+            servers.push(tokio::spawn(
+                axum::serve(listener, https::on_encrypted(router.clone())).into_future(),
+            ));
+        }
+    }
     for addr in &args.listen {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;
         eprintln!("llm-box-web: serving on http://{addr}");
         servers.push(tokio::spawn(
-            axum::serve(listener, router.clone()).into_future(),
+            axum::serve(listener, plain.clone()).into_future(),
         ));
     }
     for s in servers {

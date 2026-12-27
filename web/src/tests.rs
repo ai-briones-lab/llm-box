@@ -15,6 +15,7 @@ use super::*;
 
 mod history;
 mod people;
+mod tls;
 
 /// The stand-in router's model list (changed by tests) and the request lines it got.
 #[derive(Clone)]

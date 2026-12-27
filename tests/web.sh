@@ -75,11 +75,11 @@ else
 fi
 
 printf 'table\n  chain output {\n' > "$t/fw-local"
-check 'an installed table kept local is rewritten local' 'local no-port80' "$(fw_mode "$t/fw-local")"
+check 'an installed table kept local is rewritten local' 'local no-port80 no-https' "$(fw_mode "$t/fw-local")"
 nft_rules 990 lan no-port80 > "$t/fw-lan"
-check 'one on the network stays on the network' 'lan no-port80' "$(fw_mode "$t/fw-lan")"
+check 'one on the network stays on the network' 'lan no-port80 no-https' "$(fw_mode "$t/fw-lan")"
 nft_rules 990 lan port80 > "$t/fw-80"
-check 'and keeps port 80' 'lan port80' "$(fw_mode "$t/fw-80")"
+check 'and keeps port 80' 'lan port80 no-https' "$(fw_mode "$t/fw-80")"
 # shellcheck disable=SC2046
 check 'rewriting changes only what the version changes' "$(cat "$t/fw-80")" "$(nft_rules 990 $(fw_mode "$t/fw-80"))"
 
@@ -271,6 +271,20 @@ for bad in 'add' 'add --admin' 'add a b' 'admin María' 'admin María yes' 'remo
   check "'user $bad' is refused and changes nothing" 'failed 0' \
     "$(said=$( (user_env; cmd_user $bad) 2>&1 </dev/null); [[ $said = 'web.sh failed: '* ]] && echo -n 'failed '; grep -vc '^accounts' "$t/user-calls")"
 done
+
+# The encrypted page: the same table when it is off, both ports kept to private addresses when on.
+nft_rules 990 lan port80 https443 > "$t/fw-https"
+check 'its port is for private addresses only, as the other one' 2 "$(grep -c 'dport { 9932, 9933 }.* drop$' "$t/fw-https")"
+check 'ports 80 and 443 each go to their own' 2 "$(grep -c 'dport 80 redirect to :9932$\|dport 443 redirect to :9933$' "$t/fw-https")"
+check 'an update keeps it' 'lan port80 https443' "$(fw_mode "$t/fw-https")"
+check 'also where another program has port 443' 'lan no-port80 https' "$(nft_rules 990 lan no-port80 https > "$t/fw-h2"; fw_mode "$t/fw-h2")"
+mkdir -p "$t/https"
+https_start() { (HTTPS_DIR=$t/https FW_FILE=$t/fw-https; exec_start "$@") | grep -oE -- '--(https|listen)[a-z-]* [^ ]*' | paste -sd' ' -; }
+check 'off, the server is not told to encrypt' '--listen 0.0.0.0:9932' "$(https_start --lan)"
+touch "$t/https/on"
+check 'on, it is, with the port devices see' '--listen 0.0.0.0:9932 --https 0.0.0.0:9933 --https-port 443' "$(https_start --lan)"
+check 'kept to one address, so is the encryption' '--listen 127.0.0.1:9932 --listen 10.9.0.1:9932 --https 10.9.0.1:9933' "$(https_start 10.9.0.1)"
+check 'the status says it is off' 'Encrypted connection: off. Who listens on your network could read what goes to the page and back.' "$(HTTPS_DIR=$t/none https_status | head -1)"
 
 echo "web tests: $passed passed, $failed failed"
 [ $failed = 0 ]

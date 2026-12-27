@@ -12,6 +12,7 @@ EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
 WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
 WEB_KEY=${WEB_KEY:-/var/lib/llm-box-web/key}
 WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
+HTTPS_DIR=${LLM_BOX_HTTPS_DIR:-/etc/llm-box/https}
 WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
 APP_BUILT=${APP_BUILT:-/usr/local/share/llm-box-app/built-from}
@@ -62,6 +63,10 @@ The agent
   llm-box user password NAME  a new password for it (signs it out everywhere)
   llm-box user admin NAME on|off     make it an admin, or not
   llm-box user remove NAME    it can no longer sign in; its projects and chats stay on the box
+  llm-box https               whether the connection to the page is encrypted, and how to trust it
+  llm-box https on|off        encrypt it: the box makes its own certificate, which each device
+                              installs once (needs no domain and no Internet)
+  llm-box https own CERTIFICATE KEY   with a certificate you have, for a domain of yours
   llm-box app [remove]        the page in a window of its own, on this computer's desktop
   llm-box key                 the page server's own key (for scripts on the box)
   llm-box permissions         what the people who use the page may do (create or delete
@@ -213,7 +218,7 @@ web_step() {
       step 'Agent in a web page' 'TO DO, nobody can sign in yet' \
         'llm-box password    choose the name and password everyone will type'
     elif web_lan; then
-      step 'Agent in a web page' "done: http://$(page_address) from this network" \
+      step 'Agent in a web page' "done: $(page_url) from this network" \
         'llm-box web         how to open it (and starts it if it stopped)' \
         'llm-box password    a new name or password'
     else
@@ -240,6 +245,17 @@ lan_address() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*
 # web.sh sends port 80 to the page when nothing else had it: then the address needs no port.
 page_port() { grep -q 'redirect to :9932' "$WEB_FW" 2>/dev/null || echo :9932; }
 page_address() { local a; a=$(lan_address); echo "${a:-THIS_BOX}$(page_port)"; }
+# Served encrypted (llm-box https on), which web.sh wrote in the unit.
+web_https() { grep -q -- ' --https ' "$WEB_UNIT" 2>/dev/null; }
+# page_url -> the page's address for the devices of the local network.
+page_url() {
+  local a name=''
+  web_https || { echo "http://$(page_address)"; return; }
+  a=$(lan_address)
+  # A certificate from elsewhere is for a name, not for the address.
+  [ ! -e "$HTTPS_DIR/own" ] || name=$(openssl x509 -in "$HTTPS_DIR/cert.pem" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | cut -d: -f2 | grep -v '[*]' | head -1)
+  echo "https://${name:-${a:-THIS_BOX}}$(grep -q 'redirect to :9933' "$WEB_FW" 2>/dev/null || echo :9933)"
+}
 # Same as web.sh's web_fingerprint, which writes WEB_BUILT after each build.
 web_fingerprint() {
   (cd "$1" && find . -type f ! -path './target/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
@@ -265,7 +281,7 @@ from_your_computer() {
   printf '   ssh %s\n' "$to"
   printf '   chat page:  ssh -L 9931:127.0.0.1:9931 %s   then open http://127.0.0.1:9931\n' "$to"
   if web_lan; then
-    printf '   agent page: http://%s   (no SSH needed, from any device on this network)\n' "$(page_address)"
+    printf '   agent page: %s   (no SSH needed, from any device on this network)\n' "$(page_url)"
   elif [ -e "$WEB_UNIT" ]; then
     printf '   agent page: ssh -L 9932:127.0.0.1:9932 %s   then open http://127.0.0.1:9932\n' "$to"
   fi
@@ -315,14 +331,15 @@ cmd_web() {
   fi
   printf '\nThe agent'\''s page:\n'
   if web_lan; then
-    printf '   from any computer or phone on this network: http://%s\n' "$(page_address)"
-    ! vpn_on || printf '   through the VPN:    http://%s%s\n' "$VPN_ADDRESS" "$(page_port)"
+    printf '   from any computer or phone on this network: %s\n' "$(page_url)"
+    ! vpn_on || web_https || printf '   through the VPN:    http://%s%s\n' "$VPN_ADDRESS" "$(page_port)"
     if no_account; then
       printf '   nobody can sign in yet: llm-box password   (the name and password everyone will type)\n'
     else
       printf '   it asks for the name and password chosen with: llm-box password (also to change them)\n'
     fi
-    printf '   not encrypted: fine on your own network, not on one you do not trust\n'
+    if web_https; then printf '   encrypted; a device that does not know the certificate yet: http://%s says how\n' "$(page_address)"
+    else printf '   not encrypted: fine on your own network, not on one you do not trust (llm-box https on)\n'; fi
   else
     local to; to=$(ssh_target)
     printf '   on this computer:   http://127.0.0.1:9932, or in a window of its own: llm-box app\n'
@@ -656,6 +673,10 @@ main() {
       need web.sh; as_root "$@"
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
       exec "$CHECKOUT/web.sh" password ;;
+    https)
+      need web.sh; as_root "$@"; shift
+      [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
+      exec "$CHECKOUT/web.sh" https "$@" ;;
     user)
       need web.sh; as_root "$@"; shift
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }

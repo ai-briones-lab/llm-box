@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-box: the encrypted page</title>
+<style>
+:root { color-scheme: light dark; }
+body { font: 16px/1.55 system-ui, sans-serif; max-width: 38rem; margin: 0 auto; padding: 2rem 1.2rem 4rem; }
+h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
+a.go { display: inline-block; padding: .6rem 1rem; border: 1px solid; border-radius: 10px; text-decoration: none; font-weight: 600; overflow-wrap: anywhere; }
+details { border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent); padding: .6rem 0; }
+summary { cursor: pointer; font-weight: 600; }
+.soft { opacity: .75; font-size: .92rem; }
+</style>
+</head>
+<body>
+<h1>This box now speaks over an encrypted connection</h1>
+<p id="trying" hidden>Looking whether this device knows it already…</p>
+<p><a class="go" href="{HTTPS}/">{HTTPS}</a></p>
+<h2>The first time on this device</h2>
+<p>The box made its own certificate, which your device does not know: it would warn you. Install the
+box's certificate once, then open the address above, and keep it as a bookmark.</p>
+<p><a class="go" href="/llm-box-ca.crt">Download the certificate</a></p>
+<details><summary>Windows</summary><p>Open the file, "Install Certificate", "Current User", then "Place all
+certificates in the following store" and choose "Trusted Root Certification Authorities".</p></details>
+<details><summary>Mac</summary><p>Open the file: Keychain Access adds it. Find "llm-box" in it, open it, and under
+"Trust" choose "Always Trust".</p></details>
+<details><summary>iPhone and iPad</summary><p>Open this page in Safari and download the file. In Settings, "Profile
+Downloaded", install it. Then General, About, Certificate Trust Settings: switch it on.</p></details>
+<details><summary>Android</summary><p>In Settings, search for "CA certificate", choose to install one, and pick the
+file. The wording differs from phone to phone.</p></details>
+<details><summary>Linux, and Firefox on any system</summary><p>Firefox: Settings, "Certificates", "View Certificates",
+"Authorities", "Import", and tick "identify websites". Chrome and Chromium on Linux: Settings, Privacy and security,
+Security, "Manage certificates", and import it as trusted.</p></details>
+<p class="soft">To be sure that it is the box's own: whoever looks after the box sees its fingerprint with
+<code>llm-box https</code>, and your device shows the same one when it installs the certificate.</p>
+<script>
+// Where the certificate is known, go straight on.
+const trying = document.getElementById('trying');
+trying.hidden = false;
+fetch('{HTTPS}/login', { mode: 'no-cors', cache: 'no-store' }).then(() => location.replace('{HTTPS}/'), () => { trying.hidden = true; });
+</script>
+</body>
+</html>

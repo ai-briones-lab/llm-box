@@ -14,6 +14,8 @@ use tower::ServiceExt;
 use super::*;
 
 mod history;
+mod people;
+mod tls;
 
 /// The stand-in router's model list (changed by tests) and the request lines it got.
 #[derive(Clone)]
@@ -69,6 +71,14 @@ struct Env {
     app: Arc<App>,
     key: String,
     router: FakeRouter,
+}
+
+fn set_account(
+    state: &std::path::Path,
+    input: impl io::BufRead,
+    iterations: u32,
+) -> io::Result<()> {
+    on_accounts(&Command::SetAccount, state, input, iterations)
 }
 
 async fn env() -> Env {
@@ -375,7 +385,7 @@ async fn projects_are_created_listed_and_changed() {
     let list: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         list,
-        json!([{"name": "site", "internet": true, "limits": null, "own_limits": {}, "limits_in_force": null, "limits_refused": false, "addresses": [], "addresses_refused": null, "running": true}]),
+        json!([{"name": "site", "internet": true, "limits": null, "own_limits": {}, "limits_in_force": null, "limits_refused": false, "addresses": [], "addresses_refused": null, "running": true, "mine": true, "owner": null, "shared": []}]),
         "without containers there are no limits"
     );
 

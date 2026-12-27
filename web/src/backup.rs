@@ -46,7 +46,9 @@ use tokio::{
 };
 
 use crate::{
-    App, ProjectUpdate, addresses,
+    App, ProjectUpdate,
+    accounts::Person,
+    addresses,
     permissions::Permission,
     projects::Settings,
     runtime::Runtime,
@@ -962,8 +964,15 @@ fn name_free(app: &App, name: &str) -> Result<(), Refusal> {
 
 /// The settings of the backup that a change from the page would be allowed to set now, and
 /// which of `internet`, `limits` and `addresses` were left at their default, each with why.
-fn settings_allowed(app: &App, asked: Value) -> (Settings, Vec<(&'static str, String)>) {
-    let mut settings = Settings::default();
+fn settings_allowed(
+    app: &App,
+    who: &Person,
+    asked: Value,
+) -> (Settings, Vec<(&'static str, String)>) {
+    let mut settings = Settings {
+        owner: who.id.clone(),
+        ..Settings::default()
+    };
     let mut dropped = Vec::new();
     if asked.is_null() {
         return (settings, dropped);
@@ -972,7 +981,8 @@ fn settings_allowed(app: &App, asked: Value) -> (Settings, Vec<(&'static str, St
         dropped.push(("settings", "The settings of the backup were not understood: the project has the settings of a new one.".to_string()));
         return (settings, dropped);
     };
-    let not_let = |p: Permission| !app.permissions.allows(p);
+    let read = app.permissions.read();
+    let not_let = |p: Permission| !read.allows_to(p, who.admin);
     if asked.internet == Some(true) {
         if not_let(Permission::Internet) {
             dropped.push(("internet", "Internet access was on in the backup. This box does not let the page switch it on: it is off.".into()));
@@ -1169,6 +1179,7 @@ fn count(n: u64, one: &str, many: &str) -> String {
 /// Gives the unpacked folders the project's name, with its settings: from here it exists.
 async fn commit(
     app: &App,
+    who: &Person,
     asked: Option<String>,
     manifest: Manifest,
     tally: Tally,
@@ -1183,7 +1194,7 @@ async fn commit(
         )
     };
     let _writing = app.settings_gate.lock().await;
-    let (settings, dropped) = settings_allowed(app, manifest.settings);
+    let (settings, dropped) = settings_allowed(app, who, manifest.settings);
     let state = app.store.state_dir(&name);
     if let Some(parent) = state.parent() {
         std::fs::create_dir_all(parent).map_err(failed)?;
@@ -1266,7 +1277,7 @@ async fn commit(
         t.files, t.conversations
     );
     Ok(json!({
-        "project": crate::project_json(app, &name).await,
+        "project": crate::project_json(app, who, &name).await,
         "files": t.files,
         "folders": t.folders,
         "bytes": t.bytes,
@@ -1278,13 +1289,14 @@ async fn commit(
 
 async fn restore_from(
     app: &App,
+    who: &Person,
     asked: Option<String>,
     headers: &HeaderMap,
     upload: &mut BodyDataStream,
 ) -> Result<Value, Refusal> {
     // A restore makes a project: both are needed.
     for p in [Permission::Restore, Permission::Create] {
-        if let Some(r) = crate::refused(app, p) {
+        if let Some(r) = crate::refused(app, who, p) {
             return Err(Refusal(r, false));
         }
     }
@@ -1315,7 +1327,7 @@ async fn restore_from(
         )
     })?;
     let done = match unpack(app, &staging, upload).await {
-        Ok((manifest, tally)) => commit(app, asked, manifest, tally, &staging).await,
+        Ok((manifest, tally)) => commit(app, who, asked, manifest, tally, &staging).await,
         Err(e) => Err(e),
     };
     if done.is_err() {
@@ -1331,12 +1343,13 @@ async fn restore_from(
 /// about everything left out or changed.
 pub async fn restore(
     app: Arc<App>,
+    who: Arc<Person>,
     asked: Option<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
     let mut upload = body.into_data_stream();
-    match restore_from(&app, asked, &headers, &mut upload).await {
+    match restore_from(&app, &who, asked, &headers, &mut upload).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(Refusal(answer, _)) => {
             // A browser reads the answer only once its upload was taken: the rest of it is

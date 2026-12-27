@@ -42,7 +42,7 @@ check 'llm-box context goes to it too, without sudo when models.ini can be writt
 printf '#!/bin/sh\necho "sudo $*"\n' > "$mc/sbin/sudo"; chmod +x "$mc/sbin/sudo"
 check 'and asks for sudo when it cannot' "sudo $mc/bin/llm-box context a 64k" \
   "$(PATH=$mc/sbin:$PATH LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none LLM_BOX_INI=$mc/none "$mc/bin/llm-box" context a 64k)"
-check 'llm-box help lists every command' 'agent app ask context copies get help key list load load-test password people permissions reload report rm search status transcribe uninstall unload update vpn web' \
+check 'llm-box help lists every command' 'agent app ask context copies get help https key list load load-test password people permissions reload report rm search status transcribe uninstall unload update user vpn web' \
   "$(bash bin/llm-box help | sed -n 's/^  llm-box \([a-z][a-z-]*\).*/\1/p' | sort -u | paste -sd' ')"
 check 'llm-box search takes on, off or status and nothing else' 'llm-box: say on, off or status: llm-box search on, llm-box search off, llm-box search status' \
   "$(LLM_BOX_CONF=$mc/none bash bin/llm-box search maybe 2>&1)"
@@ -327,12 +327,13 @@ check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-check 'web.sh builds its firewall and service' 'web tests: 95 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'web.sh builds its firewall and service' 'web tests: 117 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
 check 'copies of the model go on further cards, and away again' 'copies tests: 15 passed, 0 failed' "$(bash tests/copies.sh 2>&1 | tail -1)"
 check 'a recording becomes a text' OK "$(python3 tests/transcribe_test.py 2>&1 | tail -1)"
 check 'the server builds with the Rust of Debian 13' 1 "$(bash tests/rust.sh 2>&1 | tail -1 | grep -cE '^rust tests: (ok|not run)')"
-check 'the helper for the projects'"'"' local addresses refuses what it should' 'web-addresses tests: 95 passed, 0 failed' "$(bash tests/web-addresses.sh 2>&1 | tail -1)"
+check 'the helper for the projects'"'"' local addresses refuses what it should' 'web-addresses tests: 96 passed, 0 failed' "$(bash tests/web-addresses.sh 2>&1 | tail -1)"
 check 'uninstall.sh removes what it says and nothing else' '0 failed' "$(bash tests/uninstall.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
+check 'the certificate of the encrypted page is made, renewed and held to the box' 'web-certificate tests: 14 passed, 0 failed' "$(bash tests/web-certificate.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'Word, Excel and LibreOffice files are read, made and changed (or there is no image here to try it in)' 1 \
   "$(bash tests/office.sh 2>&1 | tail -1 | grep -cE '^office tests: (ok|not run)')"

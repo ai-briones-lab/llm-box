@@ -15,7 +15,7 @@ use crate::{
     addresses,
     limits::{Limits, Machine, Resolved},
     permissions::{Permission, Permissions},
-    projects::{CHAT, Settings, Store},
+    projects::{Settings, Store, is_chat},
 };
 
 /// The router's address seen from inside a container: the container's own relay to the
@@ -187,7 +187,7 @@ impl Podman {
         // A network (pasta) for the Internet or for the project's local addresses; what it
         // reaches through it is decided by the rules `secure` loads after the start.
         // The chat space never has one, whatever it is given here.
-        let network = if project != CHAT && settings.has_network() {
+        let network = if !is_chat(project) && settings.has_network() {
             "pasta"
         } else {
             "none"
@@ -195,7 +195,7 @@ impl Podman {
         let mut a: Vec<String> = vec!["run".into(), "-d".into()];
         a.extend(["--name".into(), container_name(project)]);
         // The chat space's name is no host name.
-        let host = if project == CHAT { "chat" } else { project };
+        let host = if is_chat(project) { "chat" } else { project };
         a.extend(["--hostname".into(), host.to_string()]);
         a.extend(["--network".into(), network.into()]);
         a.extend(["--label".into(), "llm-box=agent".into()]);
@@ -1177,6 +1177,7 @@ impl Runtime {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::projects::CHAT;
 
     fn setup() -> (tempfile::TempDir, Store, Podman) {
         let t = tempfile::tempdir().unwrap();
@@ -2064,6 +2065,7 @@ esac
             internet: true,
             limits: Limits::default(),
             addresses: vec!["192.168.1.40:631".into()],
+            ..Default::default()
         };
         for settings in [store.settings(CHAT), open] {
             let args = podman

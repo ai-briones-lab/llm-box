@@ -226,7 +226,14 @@ body[data-mode=code] .chat-only { display: none !important; }
 .working { width: 12px; height: 12px; flex: none; border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .working { animation: none; border-right-color: var(--accent); background: var(--accent); } }
-.side-foot { border-top: 1px solid var(--border); padding: 10px 14px; font-size: 13px; color: var(--muted); }
+.side-foot { border-top: 1px solid var(--border); padding: 10px 14px; font-size: 13px; color: var(--muted); display: flex; align-items: center; }
+.side-foot .me-btn { margin-left: auto; width: auto; max-width: 50%; padding: 4px 8px; font-size: 13px; }
+.side-foot .me-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.share { display: flex; align-items: center; gap: 8px; font-size: 14px; overflow-wrap: anywhere; }
+.me-fields { display: grid; gap: 10px; margin-top: 10px; font-size: 13px; }
+.me-fields .field { display: block; width: 100%; margin-top: 4px; }
+#me-out { margin-right: auto; }
 .pip { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); margin-right: 6px; vertical-align: 1px; }
 .pip.on { background: var(--accent); }
 .pip.bad { background: var(--danger); }

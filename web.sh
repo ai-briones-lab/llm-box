@@ -9,6 +9,8 @@
 #   sudo ./web.sh --local-only [--listen ADDRESS]...   only 127.0.0.1 (SSH) and the ADDRESSes
 #   sudo ./web.sh app [remove]             the page in a window of its own, on this computer's desktop
 #   sudo ./web.sh password                 set the page's name and password (signs everyone out)
+#   sudo ./web.sh user [add|password|admin|remove NAME]   the accounts, one for each person
+#   sudo ./web.sh https on|off|status     an encrypted connection from the local network (more: llm-box help)
 #   sudo ./web.sh key                      the server's own key (for scripts on the box)
 #   sudo ./web.sh firewall                 rewrite the firewall table of an installed page (install.sh does)
 #   sudo ./web.sh search on|off|status     online search in the chats: a search engine in a container (off unless turned on)
@@ -19,8 +21,8 @@
 # cargo (to build the server); a user 'llmbox' without login or sudo who runs the page and the
 # containers (rootless Podman); the service llm-box-web on port 9932 of every address, which
 # the firewall opens to private addresses only (home network, VPN), never to the Internet; port
-# 80 sent to it when nothing else uses port 80; one account (a name and a password) shared by
-# everyone. The connection is not encrypted: fine on your own network, not on one you do not
+# 80 sent to it when nothing else uses port 80; one account (a name and a password), and more when
+# you add them (each has their own chats and projects). The connection is not encrypted: fine on your own network, not on one you do not
 # trust. The same firewall table keeps the user llmbox, and so every container, off the local
 # network: a project with Internet reaches the outside only, and the local addresses it was given
 # on the page (an ADDRESS:PORT each, when the permission 'addresses' is on): a helper of root,
@@ -58,6 +60,14 @@ ADDR_UNIT=/etc/systemd/system/llm-box-web-addresses.service
 ADDR_PATH_UNIT=/etc/systemd/system/llm-box-web-addresses.path
 ADDR_LIST=$STATE/addresses
 ADDR_STATUS=/run/llm-box-web-addresses
+# The encrypted connection: root's helper (web-certificate.sh) keeps the certificate in HTTPS_DIR,
+# a timer runs it every hour; the file 'on' in it says that the page is served with it.
+HTTPS_DIR=/etc/llm-box/https
+HTTPS_PORT=9933
+NAMES_FILE=/etc/llm-box/names
+CERT_BIN=/usr/local/sbin/llm-box-web-certificate
+CERT_UNIT=/etc/systemd/system/llm-box-web-certificate.service
+CERT_TIMER=/etc/systemd/system/llm-box-web-certificate.timer
 # What the page's users may do: the server reads it at each request, 'llm-box permissions' writes it.
 PERM_FILE=/etc/llm-box/permissions
 DELEGATE_FILE=/etc/systemd/system/user@.service.d/llm-box-delegate.conf
@@ -95,33 +105,39 @@ next_subid_range() {
 # copy_ports -> the ports of the copies, one a line.
 copy_ports() { grep -xE '994[1-9]' "$COPIES_FILE" 2>/dev/null || true; }
 
-# nft_rules UID [lan|local] [port80|no-port80] -> the firewall table. Packets of that user (the
+
+# nft_rules UID [lan|local] [port80|no-port80] [no-https|https|https443] -> the firewall table. Packets of that user (the
 # page and, through pasta, every container) may answer connections, reach the model service and
 # DNS, and go to the Internet; never to private, loopback or link-local addresses, except to
 # the ADDRESS . PORT of the set allowed_local (empty when the table is loaded; root's helper
 # fills it), and even those never when the address is this box's own. With lan, the
-# page's port takes connections from private addresses only, and port80 sends port 80 to it.
+# page's port takes connections from private addresses only, and port80 sends port 80 to it. The
+# same for the port of the encrypted page with https, and https443 sends port 443 to that one.
 # The drops name the user: a packet the kernel makes itself (WireGuard's handshake to an endpoint
 # with a private address) has no owner, and 'meta skuid != UID' does not match it either.
 nft_rules() {
   local models=$LLAMA_PORT copies
   copies=$(copy_ports | paste -sd, - | sed 's/,/, /g')
   [ -z "$copies" ] || models="{ $LLAMA_PORT, $copies }"
+
+  local ports=$PORT
+  case ${4:-no-https} in https*) ports="{ $PORT, $HTTPS_PORT }" ;; esac
   echo 'table inet llm_box_web {'
   if [ "${2:-local}" = lan ]; then
     cat <<EOF
   chain input {
     type filter hook input priority filter; policy accept;
-    tcp dport $PORT ip saddr != { $PRIVATE } drop
-    meta nfproto ipv6 tcp dport $PORT drop
+    tcp dport $ports ip saddr != { $PRIVATE } drop
+    meta nfproto ipv6 tcp dport $ports drop
   }
 EOF
-    [ "${3:-}" != port80 ] || cat <<EOF
-  chain prerouting {
-    type nat hook prerouting priority dstnat; policy accept;
-    fib daddr type local tcp dport 80 redirect to :$PORT
-  }
-EOF
+    if [ "${3:-}" = port80 ] || [ "${4:-}" = https443 ]; then
+      echo '  chain prerouting {'
+      echo '    type nat hook prerouting priority dstnat; policy accept;'
+      [ "${3:-}" != port80 ] || echo "    fib daddr type local tcp dport 80 redirect to :$PORT"
+      [ "${4:-}" != https443 ] || echo "    fib daddr type local tcp dport 443 redirect to :$HTTPS_PORT"
+      echo '  }'
+    fi
   fi
   cat <<EOF
   set allowed_local {
@@ -149,6 +165,14 @@ exec_start() {
   else
     line="$BIN --listen 127.0.0.1:$PORT"
     for a in "$@"; do line+=" --listen $a:$PORT"; done
+  fi
+  if https_is_on; then
+    if [ "${1:-}" = --lan ]; then
+      line+=" --https 0.0.0.0:$HTTPS_PORT"
+      ! grep -q "redirect to :$HTTPS_PORT" "$FW_FILE" 2>/dev/null || line+=' --https-port 443'
+    else
+      for a in "$@"; do line+=" --https $a:$HTTPS_PORT"; done
+    fi
   fi
   line+=" --projects $PROJECTS --state $STATE --router http://127.0.0.1:$LLAMA_PORT --image localhost/$IMAGE"
   for a in $(copy_ports); do line+=" --copy http://127.0.0.1:$a"; done
@@ -254,10 +278,11 @@ build_image() {
   as_user podman build --pull=newer -t $IMAGE -f $STATE/src/Containerfile $STATE/src
 }
 
-# port80_user -> what listens on port 80 (empty when it is free).
+# port80_user [PORT] -> what listens on port 80, or on PORT (empty when it is free).
 port80_user() {
-  ss -Htlnp 'sport = :80' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u | paste -sd, - |
-    grep . || { ss -Htln 'sport = :80' 2>/dev/null | grep -q . && echo 'another program'; } || true
+  local p=${1:-80}
+  ss -Htlnp "sport = :$p" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u | paste -sd, - |
+    grep . || { ss -Htln "sport = :$p" 2>/dev/null | grep -q . && echo 'another program'; } || true
 }
 
 # lan_address -> this box's address on the local network.
@@ -341,12 +366,16 @@ install_addresses() {
 run_addresses() { $ADDR_BIN || true; }
 
 install_firewall() {
-  local mode=lan port80=no-port80
+  local mode=lan port80=no-port80 https=no-https
   install -d -m 755 /etc/llm-box
   if [ -n "$LOCAL_ONLY" ]; then mode=local
   elif [ -z "$(port80_user)" ]; then port80=port80
   fi
-  nft_rules "$(id -u $USER_NAME)" $mode $port80 > $FW_FILE
+  if https_is_on; then
+    https=https
+    [ -n "$(port80_user 443)" ] || https=https443
+  fi
+  nft_rules "$(id -u $USER_NAME)" $mode $port80 $https > $FW_FILE
   nft -c -f $FW_FILE || fail "the firewall rules do not load (see above)"
   install_addresses || true
 }
@@ -365,12 +394,14 @@ EOF
   chmod 644 "$PERM_FILE"
 }
 
-# fw_mode FILE -> "lan|local port80|no-port80": what an installed firewall file was written with.
+# fw_mode FILE -> "lan|local port80|no-port80 no-https|https|https443": what an installed firewall file was written with.
 fw_mode() {
-  local mode=local port80=no-port80
+  local mode=local port80=no-port80 https=no-https
   ! grep -q 'hook input' "$1" || mode=lan
-  ! grep -q 'hook prerouting' "$1" || port80=port80
-  echo "$mode $port80"
+  ! grep -q "redirect to :$PORT" "$1" || port80=port80
+  ! grep -q "dport { $PORT, $HTTPS_PORT }" "$1" || https=https
+  ! grep -q "redirect to :$HTTPS_PORT" "$1" || https=https443
+  echo "$mode $port80 $https"
 }
 
 # Rewrites the firewall file of an installed page with the rules of this version, same choices
@@ -382,7 +413,7 @@ cmd_firewall() {
   [ -e $FW_FILE ] && id $USER_NAME >/dev/null 2>&1 || { echo 'The page is not installed: no firewall table to refresh.'; return 0; }
   local new table='' helper='' active=''
   new=$(mktemp)
-  # shellcheck disable=SC2046  # two words: the mode and the port 80 choice
+  # shellcheck disable=SC2046  # three words: the mode, port 80, https
   nft_rules "$(id -u $USER_NAME)" $(fw_mode $FW_FILE) > "$new"
   if cmp -s "$new" $FW_FILE; then rm -f "$new"
   else
@@ -492,6 +523,7 @@ cmd_install() {
     search_install || echo 'Warning: the image of the search engine could not be pulled: online search may not work (sudo llm-box search on).'
   fi
   say 'Firewall and service'
+  if https_is_on; then install_certificate || fail 'the certificate of the encrypted page is not right (see above)'; fi
   install_firewall
   install_permissions
   # Asked before the service starts: the server then removes the containers without limits.
@@ -531,10 +563,137 @@ cmd_install() {
   before were removed and are made anew at their project's next start: $old.
   What was installed in them is kept, and so are files and conversations.
 EOF
+  if https_is_on; then echo; https_status
+  else echo '  Not encrypted: fine on your own network, not on one you do not trust (llm-box https on).'
+  fi
+  echo 'What comes next: llm-box'
+}
+
+https_is_on() { [ -e "$HTTPS_DIR/on" ]; }
+
+cert_unit() {
   cat <<EOF
-  Not encrypted: fine on your own network, not on one you do not trust.
-What comes next: llm-box
+[Unit]
+Description=llm-box-web: keeps the certificate of the encrypted page
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$CERT_BIN
 EOF
+}
+cert_timer() {
+  cat <<EOF
+[Unit]
+Description=llm-box-web: looks after the certificate every hour (new address, renewal)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+# The helper, as this version has it, a certificate made or taken now, and the timer.
+install_certificate() {
+  command -v openssl >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssl
+  put_file 755 $CERT_BIN < "$HERE/web-certificate.sh" || true
+  cert_unit | put_file 644 $CERT_UNIT || true
+  cert_timer | put_file 644 $CERT_TIMER || true
+  $CERT_BIN "$@" || return 1
+  systemctl daemon-reload
+  systemctl enable --now llm-box-web-certificate.timer
+}
+
+# Puts the page back as it was installed (local network or not, the same addresses), now with or
+# without the encrypted port.
+serve_again() {
+  LOCAL_ONLY='' LISTEN=()
+  if grep -qx "$LOCAL_ONLY_MARK" $UNIT; then
+    LOCAL_ONLY=1
+    mapfile -t LISTEN < <(sed -n '/^ExecStart=/p' $UNIT | grep -oE -- '--listen [0-9.]+' | cut -d' ' -f2 | grep -vx '127.0.0.1')
+  fi
+  install_firewall
+  install_service
+}
+
+# https_url -> the encrypted page's address from the network, by the box's address.
+https_url() {
+  local port=":$HTTPS_PORT" a
+  ! grep -q "redirect to :$HTTPS_PORT" "$FW_FILE" 2>/dev/null || port=''
+  a=$(lan_address)
+  # With a certificate from elsewhere, by its name.
+  [ ! -e "$HTTPS_DIR/own" ] || a=$(cert_names | head -1)
+  echo "https://${a:-THIS_BOX}$port"
+}
+
+# cert_names -> the names the certificate served is for, without those with a star.
+cert_names() {
+  openssl x509 -in "$HTTPS_DIR/cert.pem" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | cut -d: -f2 | grep -v '[*]'
+}
+
+https_status() {
+  if ! https_is_on; then
+    echo 'Encrypted connection: off. Who listens on your network could read what goes to the page and back.'
+    echo 'To turn it on: sudo llm-box https on'
+    return 0
+  fi
+  echo "Encrypted connection: on, at $(https_url)"
+  echo "  the certificate is good until $(openssl x509 -in $HTTPS_DIR/cert.pem -noout -enddate | cut -d= -f2), and for: $(openssl x509 -in $HTTPS_DIR/cert.pem -noout -ext subjectAltName | grep -oE '(DNS|IP Address):[^, ]+' | sed 's/^[^:]*://' | paste -sd' ' -)"
+  if [ -e $HTTPS_DIR/own ]; then
+    echo "  it is yours ($(sed -n 's/^certificate *= *//p' $HTTPS_DIR/own)): a new one put there is taken within the hour"
+    return 0
+  fi
+  cat <<EOF
+  it is made and renewed by this box, so each device has to be told once to trust it: open
+  http://$(lan_address)$(grep -q "redirect to :$PORT" $FW_FILE || echo ":$PORT") on the device, which says how. The device then shows this fingerprint (SHA-256):
+  $(openssl x509 -in $HTTPS_DIR/ca.crt -noout -fingerprint -sha256 | cut -d= -f2)
+EOF
+}
+
+# The encrypted connection to the page: on, off, how it stands, or a certificate from elsewhere.
+cmd_https() {
+  local what=${1:-status} name
+  [ -x $BIN ] && [ -e $UNIT ] || fail 'the page is not installed: sudo ./web.sh'
+  case $what in
+    status) https_status ;;
+    on|new-authority|own)
+      if grep -qx "$LOCAL_ONLY_MARK" $UNIT && ! grep -qE -- '--listen [1-9][0-9]*\.[0-9.]+:[0-9]+ .*--listen ' $UNIT; then
+        fail 'the page is kept on this machine (--local-only): there is no network to protect it on'
+      fi
+      install -d -m 755 $HTTPS_DIR
+      case $what in
+        own)
+          [ $# = 3 ] && [ -r "$2" ] && [ -r "$3" ] || fail 'say which files: llm-box https own CERTIFICATE KEY (the certificate with those above it, both as PEM)'
+          printf '# The certificate of the page, copied from these files when they change.\ncertificate = %s\nkey = %s\n' "$(realpath -s "$2")" "$(realpath -s "$3")" > $HTTPS_DIR/own ;;
+        on) [ $# = 1 ] || fail 'https on takes nothing more' ;;
+        new-authority) [ ! -e $HTTPS_DIR/own ] || fail 'the page has a certificate of your own (llm-box https off, then on, goes back to the box'"'"'s)' ;;
+      esac
+      if [ "$what" = new-authority ]; then install_certificate new-authority; else install_certificate; fi || {
+        [ "$what" != own ] || rm -f $HTTPS_DIR/own
+        fail 'nothing is changed: the certificate is not right (see above)'; }
+      if [ "$what" = own ]; then
+        # The page answers to names it knows only (see web/src/hosts.rs).
+        for name in $(cert_names); do
+          grep -qixF -- "$name" $NAMES_FILE 2>/dev/null || { echo "$name" >> $NAMES_FILE; chmod 644 $NAMES_FILE; echo "The page answers to $name now ($NAMES_FILE)."; }
+        done
+      fi
+      touch $HTTPS_DIR/on
+      serve_again
+      echo; https_status
+      echo '  Everyone signs in once more, at the new address. On this machine, and through SSH, the page stays'
+      echo "  at http://127.0.0.1:$PORT." ;;
+    off)
+      https_is_on || { echo 'The encrypted connection is off already.'; return 0; }
+      systemctl disable --now llm-box-web-certificate.timer 2>/dev/null || true
+      rm -f $HTTPS_DIR/on $HTTPS_DIR/own
+      serve_again
+      echo 'Off: the page is at the address it had before, without encryption. The box keeps its own certificate, so'
+      echo 'devices that trust it need nothing if you turn this on again.' ;;
+    *) fail "https takes on, off, status, own or new-authority, got '$what'" ;;
+  esac
 }
 
 # search_file -> root's file that turns the online search on, with the image of this version.
@@ -660,15 +819,9 @@ cmd_search() {
   esac
 }
 
-# Asks for a name and a password (twice), and has the server save them as user llmbox.
-cmd_password() {
-  [ -x $BIN ] || fail 'the page is not installed: sudo ./web.sh'
-  [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
-  local old name pw pw2
-  old=$(cut -f1 $STATE/account 2>/dev/null || true)
-  read -rp "Name${old:+ [$old]}: " name
-  name=${name:-$old}
-  [ -n "$name" ] || fail 'a name is needed'
+# ask_password -> the password typed twice, in pw (of the caller).
+ask_password() {
+  local pw2
   while :; do
     read -rsp 'Password (8 characters or more): ' pw; echo
     [ ${#pw} -ge 8 ] || { echo 'Too short.'; continue; }
@@ -676,9 +829,66 @@ cmd_password() {
     [ "$pw" = "$pw2" ] && break
     echo 'Not the same, again.'
   done
+}
+
+# Asks for a name and a password (twice), and has the server save them as user llmbox.
+cmd_password() {
+  [ -x $BIN ] || fail 'the page is not installed: sudo ./web.sh'
+  [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
+  local old name pw
+  old=$(cut -f1 $STATE/account 2>/dev/null || true)
+  read -rp "Name${old:+ [$old]}: " name
+  name=${name:-$old}
+  [ -n "$name" ] || fail 'a name is needed'
+  ask_password
   printf '%s\n%s\n' "$name" "$pw" | as_user $BIN --state $STATE set-account ||
     fail 'the password was not saved (see above)'
-  echo "Saved. Everyone types: $name and this password. Those signed in before must sign in again."
+  echo "Saved. To open the page, type: $name and this password. Who was signed in with this account must sign in again."
+}
+
+# accounts -> "NAME<tab>admin|member<tab>ID" for each account.
+accounts() { as_user $BIN --state $STATE accounts; }
+
+# The accounts of the page, one for each person. The server's own commands write them.
+cmd_user() {
+  local what=${1:-list} name=${2:-} pw n role
+  [ -x $BIN ] || fail 'the page is not installed: sudo ./web.sh'
+  case $what in
+    list)
+      [ $# -le 1 ] || fail 'user list takes nothing more'
+      n=$(accounts) || fail 'the accounts cannot be read (see above)'
+      [ -n "$n" ] || { echo 'No account yet: sudo llm-box password'; return 0; }
+      echo 'Who may sign in to the page:'
+      while IFS=$'\t' read -r name role _; do
+        printf '  %-20s %s\n' "$name" "$([ "$role" = admin ] && echo 'admin (looks after the box)' || echo member)"
+      done <<<"$n"
+      echo 'One more: sudo llm-box user add NAME' ;;
+    add)
+      case $#:${3:-} in 2:|3:--admin) ;; *) fail 'say: llm-box user add NAME, or llm-box user add NAME --admin' ;; esac
+      [ -n "$name" ] && [ "${name#-}" = "$name" ] || fail "'$name' is not a name"
+      [ -n "$(accounts)" ] || fail 'set the first account before: sudo llm-box password'
+      [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
+      ask_password
+      printf '%s\n%s\n' "$name" "$pw" | as_user $BIN --state $STATE add-account ${3:+--admin} || fail 'the account was not made (see above)'
+      echo "Saved: $name can sign in, and may change this password on the page (the name, at the foot of the list)." ;;
+    password)
+      [ $# = 2 ] || fail 'say whose: llm-box user password NAME'
+      accounts | cut -f1 | grep -qixF -- "$name" || fail "there is no account '$name': llm-box user"
+      [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
+      ask_password
+      printf '%s\n%s\n' "$name" "$pw" | as_user $BIN --state $STATE account-password || fail 'the password was not saved (see above)'
+      echo "Saved. Where $name was signed in, it is signed out." ;;
+    admin)
+      case $#:${3:-} in 3:on) role="admin" ;; 3:off) role=member ;; *) fail 'say: llm-box user admin NAME on, or llm-box user admin NAME off' ;; esac
+      as_user $BIN --state $STATE account-role "$name" $role || fail 'nothing is changed (see above)'
+      echo "$name is $([ $role = admin ] && echo 'an admin: may do what is kept for admins (llm-box permissions)' || echo 'no admin any more')." ;;
+    remove)
+      [ $# = 2 ] || fail 'say who: llm-box user remove NAME'
+      as_user $BIN --state $STATE remove-account "$name" || fail 'nothing is changed (see above)'
+      echo "$name can no longer sign in, and is signed out. Nothing of theirs is deleted: the chats stay in"
+      echo "$PROJECTS, and an admin sees the projects on the page, to share or delete them." ;;
+    *) fail "user takes list, add, password, admin or remove, got '$what'" ;;
+  esac
 }
 
 # app_entry -> the app's line in the applications menu.
@@ -742,6 +952,8 @@ cmd_remove() {
     as_user sh -c "podman images -q $SEARCH_REPOSITORY | sort -u | xargs -r podman rmi -f" >/dev/null 2>&1 || true
   fi
   rm -f $UNIT $FW_UNIT $FW_FILE $BIN $BUILT $DELEGATE_FILE
+  systemctl disable --now llm-box-web-certificate.timer 2>/dev/null || true
+  rm -f $CERT_BIN $CERT_UNIT $CERT_TIMER
   rm -f $ADDR_BIN $ADDR_UNIT $ADDR_PATH_UNIT $ADDR_STATUS $ADDR_STATUS.lock
   rmdir "$(dirname $DELEGATE_FILE)" 2>/dev/null || true
   remove_app
@@ -751,8 +963,9 @@ cmd_remove() {
 Removed the service, the desktop app, the firewall table and the containers, with what was
 installed in them. Kept: the projects ($PROJECTS),
 the key, settings and conversations ($STATE), what the page's users may do ($PERM_FILE), whether
-the chats search online ($SEARCH_FILE, if it was turned on) and the user $USER_NAME. To delete them too:
-  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -rf $PROJECTS $PERM_FILE $SEARCH_FILE
+the chats search online ($SEARCH_FILE, if it was turned on), the box's certificate ($HTTPS_DIR, if
+there is one) and the user $USER_NAME. To delete them too:
+  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -rf $PROJECTS $PERM_FILE $SEARCH_FILE $HTTPS_DIR
 EOF
 }
 
@@ -760,8 +973,10 @@ main() {
   [ "$(id -u)" = 0 ] || fail 'run as root: sudo ./web.sh'
   case ${1:-} in
     key) cmd_key ;;
+    https) shift; cmd_https "$@" ;;
     app) shift; cmd_app "$@" ;;
     password) cmd_password ;;
+    user) shift; cmd_user "$@" ;;
     firewall) cmd_firewall ;;
     copies) cmd_copies ;;
     search) shift; cmd_search "$@" ;;

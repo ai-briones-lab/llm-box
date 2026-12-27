@@ -36,7 +36,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -48,10 +48,11 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::{
     App,
+    accounts::{Person, Who},
     agent::Agent,
     io_error,
     permissions::Permission,
-    projects::CHAT,
+    projects::is_chat,
     refused,
     runtime::{Podman, Runtime, WORK_DIR_IN_CONTAINER},
     text, to_the_end,
@@ -636,7 +637,7 @@ pub async fn before(
     agent: &Arc<Agent>,
     command: &str,
 ) -> Result<String, String> {
-    if project == CHAT || agent.busy() {
+    if is_chat(project) || agent.busy() {
         return Ok(command.to_string());
     }
     let gate = app.history.gate(project);
@@ -698,7 +699,7 @@ pub async fn before(
 /// A page opened a conversation of the project: its history container is started now, so
 /// that the first message does not wait for it. Nothing is waited for and nothing is said.
 pub fn warm(app: &Arc<App>, project: &str) {
-    if project == CHAT || !matches!(app.runtime, Runtime::Podman(_)) {
+    if is_chat(project) || !matches!(app.runtime, Runtime::Podman(_)) {
         return;
     }
     let Ok(one) = app.history.gate(project).one.clone().try_lock_owned() else {
@@ -719,7 +720,7 @@ pub fn warm(app: &Arc<App>, project: &str) {
 /// after the message that started it. Not waited for: the answer is there already, and the
 /// pages are told how it went.
 pub fn answered(app: &Arc<App>, project: &str, agent: usize, conversation: Option<String>) {
-    if project == CHAT {
+    if is_chat(project) {
         return;
     }
     let asked = app.history.asked.lock().unwrap().remove(&agent);
@@ -918,14 +919,15 @@ impl Drop for Rewinding {
 /// was the last. The conversations are not changed.
 async fn rewind(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(name): Path<String>,
     Json(r): Json<Rewind>,
 ) -> Response {
-    to_the_end(rewind_now(app, name, r)).await
+    to_the_end(rewind_now(app, who, name, r)).await
 }
 
-async fn rewind_now(app: Arc<App>, name: String, r: Rewind) -> Response {
-    if let Some(no) = refused(&app, Permission::Rewind) {
+async fn rewind_now(app: Arc<App>, who: Arc<Person>, name: String, r: Rewind) -> Response {
+    if let Some(no) = refused(&app, &who, Permission::Rewind) {
         return no;
     }
     if let Err(e) = app.store.project_dir(&name) {
@@ -1029,9 +1031,13 @@ async fn rewind_now(app: Arc<App>, name: String, r: Rewind) -> Response {
 
 /// Forgets the project's whole history: its files stay as they are, and a new history starts
 /// with the next answer. Under the same permission as going back: it takes the way back away.
-async fn clear_history(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+async fn clear_history(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(name): Path<String>,
+) -> Response {
     to_the_end(async move {
-        if let Some(no) = refused(&app, Permission::Rewind) {
+        if let Some(no) = refused(&app, &who, Permission::Rewind) {
             return no;
         }
         if let Err(e) = app.store.project_dir(&name) {

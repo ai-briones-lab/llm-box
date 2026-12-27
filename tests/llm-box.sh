@@ -346,6 +346,12 @@ for bad in 'delete' 'delete maybe' 'delete on off'; do
   perms $bad
   ok "'permissions $bad' is refused" '[ $code = 1 ] && grep -q "say on or off" <<<"$out" && grep -qx "delete = on" "$LLM_BOX_PERMISSIONS"'
 done
+perms delete admins
+ok 'one can be for admins only' '[ $code = 0 ] && [ "$out" = "delete is for admins: only they can delete projects." ] && grep -qx "delete = admins" "$LLM_BOX_PERMISSIONS" && [ "$(state delete)" = admins ]'
+perms search admins
+ok 'what belongs to the box cannot' '[ $code = 1 ] && grep -q "for everybody or for nobody" <<<"$out" && ! grep -q search "$LLM_BOX_PERMISSIONS"'
+printf 'chatcode = admins\nmodel = admins\nmodel = off\n' > "$LLM_BOX_PERMISSIONS"; perms
+ok 'written by hand, that is off, and so is one given both ways' '[ $code = 1 ] && [ "$(state chatcode) $(state model)" = "off off" ]'
 # A file changed by hand, read as the server reads it.
 printf 'internet = no\nrename = on\nrename = off\n' > "$LLM_BOX_PERMISSIONS"; perms
 ok 'a value that is neither on nor off turns that name off, and is shown' '[ $code = 1 ] && [ "$(state internet)" = off ] && grep -q "line 1: .internet = no.: neither on nor off: internet is off" <<<"$out"'

@@ -258,10 +258,12 @@ llm-box context qwen4 64k --light on    # the lighter context memory (off again:
   `models.ini`, and does nothing on models whose chat template has no thinking switch). Page: from
   any computer or phone on your local network, open <http://ADDRESS_OF_THE_BOX> (`llm-box web`
   prints it; `:9932` is added when another program already holds port 80) and type the
-  name and password chosen with `llm-box password`, one account for everyone (the install
-  asks for it; the same command changes it and signs everyone out). The firewall opens
+  name and password chosen with `llm-box password` (the install asks for them; the same command
+  changes them and signs that account out). Several people: one account for everyone, or
+  [one for each](#an-account-for-each-person). The firewall opens
   the page to private addresses only (home network, VPN), never to the Internet. The
-  connection is not encrypted: fine on your own network, not on one you do not trust.
+  connection is not encrypted until you turn that on ([how](#an-encrypted-connection)): fine on
+  your own network, not on one you do not trust.
   `llm-box web` again says how to open it and starts it if it stopped. To keep the page
   off the network: `sudo ./web.sh --local-only`, then `ssh -L 9932:127.0.0.1:9932 <box>`
   and <http://127.0.0.1:9932>.
@@ -299,6 +301,7 @@ allows everything. On the box:
 llm-box permissions               # the list: each name, on or off, and what it means
 llm-box permissions delete off    # nobody deletes a project from the page any more
 llm-box permissions delete on     # allowed again
+llm-box permissions delete admins # only the accounts that are admins
 ```
 
 | name | what it lets the page's users do |
@@ -327,13 +330,79 @@ runs commands in its project.
 
 The choices are in `/etc/llm-box/permissions`, a file only root can change (the command asks for
 sudo), which the server reads at each request and which no project's container can see: one
-`NAME = on` or `NAME = off` a line, lines starting with `#` are notes, and a name that is not there
+`NAME = on`, `NAME = off` or `NAME = admins` a line, lines starting with `#` are notes, and a name that is not there
 is on. `web.sh` writes it at the first install with no name in it, and neither an update nor
 `web.sh remove` touches what it holds. If you change it by hand and something in it cannot be
-understood, nothing is opened by mistake: a name with anything but `on` or `off`, or given both, is
+understood, nothing is opened by mistake: a name with anything else, or given both on and off, is
 off; a line that names no permission (a typing mistake in a name) or a file that cannot be read
 turns everything in the list off. `llm-box permissions` shows such lines, and the server writes
 them in its log (`journalctl -u llm-box-web`).
+
+## An account for each person
+
+At first the page has one account, which everyone who uses the box may share. When people should
+have their own chats and projects, give each of them an account, on the box:
+
+```sh
+llm-box user                      # who may sign in
+llm-box user add maria            # asks for a password; Maria can change it on the page
+llm-box user add paul --admin     # Paul may also do what is kept for admins
+llm-box user password maria       # forgotten: a new one, and Maria is signed out everywhere
+llm-box user admin paul off       # no admin any more
+llm-box user remove maria         # can no longer sign in
+```
+
+- **Chats** are each person's own: nobody else sees them on the page, admins neither.
+- **A project** belongs to whoever made it, and only they see it until they share it: its options
+  have "Who sees it", with everybody or with the people chosen there. Who it is shared with works in it like the owner: files,
+  conversations, terminal, settings. Only the owner renames it, deletes it and changes who sees it.
+- **What was there before** the second account (projects and chats) belongs to the first one.
+- **Admins** may do what you keep for them: `llm-box permissions model admins` lets only admins
+  change the model. `search` and `chatcode` are for everybody or for nobody. An admin does not see
+  the private projects of others. There is always at least one admin.
+- **Who is removed** is signed out within seconds. Nothing is deleted: admins then see the projects on the
+  page, to share or delete them, and the chats stay in a folder on the box (`/srv/llm-box/projects/_chat.ID`).
+- **The model is shared**: while it works for someone, the others wait, and see that it is busy,
+  not with what. See [Several people at the same time](#several-people-at-the-same-time).
+
+This keeps people apart on the page. It does not hide anything from whoever has root on the box: they
+can read every file, as on any server. The name at the foot of the list opens your account: a new
+password, and "Sign out".
+
+## An encrypted connection
+
+Without it, whoever can listen on your network (a guest on the Wi-Fi, a hacked device) can read the passwords and
+conversations that go to the page. `llm-box https on` encrypts them, with no domain, no Internet and
+no VPN:
+
+```sh
+llm-box https on          # makes the box's certificate and serves the page at https://ADDRESS_OF_THE_BOX
+llm-box https             # whether it is on, until when the certificate is good, its fingerprint
+llm-box https off         # back to before
+```
+
+- **Each device has to be told once** to trust the box's certificate: open the old address
+  (`http://ADDRESS_OF_THE_BOX`) on it, which gives the file and says where to click on Windows, Mac,
+  iPhone, Android, Linux and Firefox. Compare the fingerprint it shows with that of `llm-box https`.
+  A device that skips this gets the browser's warning.
+- **What a device trusts then is narrow**: the box's authority may only speak for the box's own names,
+  those you put in `/etc/llm-box/names`, and private addresses (10., 172.16. to 172.31., 192.168.). If someone stole
+  its key, they could not pose as your bank. A name added later needs `llm-box https new-authority`, and each device
+  installs the certificate again.
+- **It renews itself**, and follows a changed address of the box, within the hour; devices need nothing for that.
+- From the network, the unencrypted address then only leads to the encrypted one. On the box itself and
+  through SSH, `http://127.0.0.1:9932` works as before.
+
+With a domain of your own and a certificate for it (from your provider, or an ACME client such as
+`certbot` with its DNS check), devices need nothing at all:
+
+```sh
+llm-box https own /etc/letsencrypt/live/box.example.org/fullchain.pem /etc/letsencrypt/live/box.example.org/privkey.pem
+```
+
+The domain is yours to choose at each installation: its DNS entry has to give the box's private address on
+your network, and the page answers to that name from then on. When the files change (a renewal),
+the page takes the new ones within the hour.
 
 ## Tools installed in a project
 

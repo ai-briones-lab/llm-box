@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Who may use the page: one account (a name and a password, shared by everyone on the local
-//! network), the server's own key (a secret in a file, also accepted as a Bearer token on the
-//! box), a session cookie derived from both, and per-project tokens for the artifact view.
+//! Who may use the page: accounts (a name and a password each, see `accounts`), the server's own key (a secret in a file, also accepted as a Bearer token on the
+//! box), a session cookie derived from the key and the account, and per-project tokens for the artifact view.
 
 use std::{io::Read, path::Path};
 
@@ -16,13 +15,18 @@ pub const ITERATIONS: u32 = 600_000;
 const SCHEME: &str = "pbkdf2-sha256";
 pub const MIN_PASSWORD: usize = 8;
 
-/// The one account, kept as a line `name<TAB>pbkdf2-sha256<TAB>iterations<TAB>salt<TAB>hash`.
+/// One account, kept as a line `name<TAB>pbkdf2-sha256<TAB>iterations<TAB>salt<TAB>hash`, and
+/// but for the box's first one also `<TAB>id<TAB>admin` or `<TAB>id<TAB>member`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
     pub name: String,
     iterations: u32,
     salt: Vec<u8>,
     hash: Vec<u8>,
+    /// What this person's things are kept under, whatever the name becomes. Empty: the first.
+    pub id: String,
+    /// Whether this person looks after the box (see `permissions`).
+    pub admin: bool,
 }
 
 impl Account {
@@ -46,50 +50,81 @@ impl Account {
             iterations,
             salt,
             hash,
+            id: String::new(),
+            admin: true,
         })
+    }
+
+    /// A new password for the same person: the browsers signed in with the old one are out.
+    pub fn with_password(&self, password: &str, iterations: u32) -> Result<Self, String> {
+        Ok(Account {
+            id: self.id.clone(),
+            admin: self.admin,
+            ..Account::new(&self.name, password, iterations)?
+        })
+    }
+
+    pub fn new_id() -> std::io::Result<String> {
+        let mut bytes = [0u8; 4];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(hex::encode(bytes))
+    }
+
+    /// Names are told apart whatever the size of their letters.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.to_lowercase() == name.trim().to_lowercase()
     }
 
     pub fn parse(line: &str) -> Option<Self> {
         let mut f = line.trim_end_matches(['\n', '\r']).split('\t');
         let (name, scheme, iterations, salt, hash) =
             (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-        if scheme != SCHEME || f.next().is_some() || name.is_empty() {
+        if scheme != SCHEME || name.is_empty() {
             return None;
         }
+        let (id, admin) = match (f.next(), f.next(), f.next()) {
+            (None, None, None) => ("", true),
+            (Some(id), Some(role @ ("admin" | "member")), None)
+                if id == "-" || id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                (if id == "-" { "" } else { id }, role == "admin")
+            }
+            _ => return None,
+        };
         Some(Account {
             name: name.to_string(),
             iterations: iterations.parse().ok().filter(|&n| n > 0)?,
             salt: hex::decode(salt).ok()?,
             hash: hex::decode(hash).ok().filter(|h| h.len() == 32)?,
+            id: id.to_string(),
+            admin,
         })
     }
 
     pub fn line(&self) -> String {
-        format!(
+        let line = format!(
             "{}\t{SCHEME}\t{}\t{}\t{}",
             self.name,
             self.iterations,
             hex::encode(&self.salt),
             hex::encode(&self.hash)
-        )
+        );
+        match (self.id.as_str(), self.admin) {
+            // As before there were several.
+            ("", true) => line,
+            (id, admin) => format!(
+                "{line}\t{}\t{}",
+                if id.is_empty() { "-" } else { id },
+                if admin { "admin" } else { "member" }
+            ),
+        }
     }
 
     /// Takes the time of one derivation whatever the name, so a wrong name says nothing more.
     pub fn matches(&self, name: &str, password: &str) -> bool {
         let hash = derive(password, &self.salt, self.iterations);
         let same_hash = same(&hash, &self.hash);
-        same(name.trim().as_bytes(), self.name.as_bytes()) & same_hash
-    }
-
-    pub fn read(path: &Path) -> Option<Self> {
-        Self::parse(&std::fs::read_to_string(path).ok()?)
-    }
-
-    /// Replaces the file at once (mode 600), so a sign-in never reads half of it.
-    pub fn write(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("new");
-        write_private(&tmp, &format!("{}\n", self.line()))?;
-        std::fs::rename(&tmp, path)
+        self.is_named(name) & same_hash
     }
 }
 
@@ -133,7 +168,7 @@ impl Keys {
         hex::encode(mac.finalize().into_bytes())
     }
 
-    /// Tied to the account: a new name or password signs everyone out.
+    /// The browser of this account: it goes with the password, the account and the role.
     pub fn session_cookie(&self, account: &Account) -> String {
         self.mac(&format!("session:{}", account.line()))
     }
@@ -159,8 +194,15 @@ impl Keys {
     }
 }
 
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A private file, whole or as it was.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("new");
+    write_private(&tmp, text)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
@@ -225,8 +267,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("account");
-        a.write(&path).unwrap();
-        assert_eq!(Account::read(&path), Some(a.clone()));
+        write_whole(&path, &format!("{}\n", a.line())).unwrap();
+        assert_eq!(crate::accounts::read(&path), vec![a.clone()]);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -239,6 +281,36 @@ mod tests {
         assert_ne!(k.session_cookie(&a), k.session_cookie(&b));
         assert!(k.cookie_matches(&a, &k.session_cookie(&a)));
         assert!(!k.cookie_matches(&b, &k.session_cookie(&a)));
+    }
+
+    #[test]
+    fn an_account_keeps_its_id_and_its_role() {
+        let first = Account::new("Ann", "a long password", 1).unwrap();
+        assert_eq!(
+            first.line().split('\t').count(),
+            5,
+            "as older boxes wrote it"
+        );
+        assert!(first.admin && first.id.is_empty());
+        let ben = Account {
+            id: Account::new_id().unwrap(),
+            admin: false,
+            ..Account::new("Ben", "a long password", 1).unwrap()
+        };
+        let less = Account {
+            admin: false,
+            ..first.clone()
+        };
+        for a in [&first, &ben, &less] {
+            assert_eq!(Account::parse(&a.line()).as_ref(), Some(a));
+        }
+        assert!(ben.is_named(" bEN ") && ben.matches("BEN", "a long password"));
+        let again = ben.with_password("another password", 1).unwrap();
+        assert_eq!((&again.id, again.admin), (&ben.id, false));
+        assert!(again.matches("Ben", "another password"));
+        for end in ["\tadmin", "\t../x\tadmin", "\t-\tboss", "\t-\tadmin\tx"] {
+            assert_eq!(Account::parse(&(first.line() + end)), None, "{end}");
+        }
     }
 
     #[test]

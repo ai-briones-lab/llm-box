@@ -12,6 +12,7 @@ EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}
 WEB_UNIT=${WEB_UNIT:-/etc/systemd/system/llm-box-web.service}
 WEB_KEY=${WEB_KEY:-/var/lib/llm-box-web/key}
 WEB_ACCOUNT=${WEB_ACCOUNT:-/var/lib/llm-box-web/account}
+HTTPS_DIR=${LLM_BOX_HTTPS_DIR:-/etc/llm-box/https}
 WEB_FW=${WEB_FW:-/etc/llm-box/web-firewall.nft}
 WEB_BUILT=${WEB_BUILT:-/usr/local/share/llm-box-web/built-from}
 APP_BUILT=${APP_BUILT:-/usr/local/share/llm-box-app/built-from}
@@ -56,12 +57,22 @@ The agent
   llm-box agent               the agent in a terminal: then type pi. Ctrl-b then d leaves it
                               working, llm-box agent brings you back
   llm-box web                 the agent's web page: installs or starts it, says how to open it
-  llm-box password            set the name and password the page asks for
+  llm-box password            set the name and password the page asks for (the first account)
+  llm-box user                who may sign in; each has their own chats and projects
+  llm-box user add NAME [--admin]    one more account; admin: may do what you keep for admins
+  llm-box user password NAME  a new password for it (signs it out everywhere)
+  llm-box user admin NAME on|off     make it an admin, or not
+  llm-box user remove NAME    it can no longer sign in; its projects and chats stay on the box
+  llm-box https               whether the connection to the page is encrypted, and how to trust it
+  llm-box https on|off        encrypt it: the box makes its own certificate, which each device
+                              installs once (needs no domain and no Internet)
+  llm-box https own CERTIFICATE KEY   with a certificate you have, for a domain of yours
   llm-box app [remove]        the page in a window of its own, on this computer's desktop
   llm-box key                 the page server's own key (for scripts on the box)
   llm-box permissions         what the people who use the page may do (create or delete
                               projects, switch the Internet on, the terminal...)
   llm-box permissions NAME on|off   allow one of them or not; applies at once
+                              (admins instead of on: only for the accounts that are admins)
   llm-box people [N]          for how many people at the same time the chats are made (2 at
                               first); the page starts again
   llm-box copies [on|off]     with several NVIDIA cards: a copy of the model on each, so that as
@@ -207,7 +218,7 @@ web_step() {
       step 'Agent in a web page' 'TO DO, nobody can sign in yet' \
         'llm-box password    choose the name and password everyone will type'
     elif web_lan; then
-      step 'Agent in a web page' "done: http://$(page_address) from this network" \
+      step 'Agent in a web page' "done: $(page_url) from this network" \
         'llm-box web         how to open it (and starts it if it stopped)' \
         'llm-box password    a new name or password'
     else
@@ -234,6 +245,17 @@ lan_address() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*
 # web.sh sends port 80 to the page when nothing else had it: then the address needs no port.
 page_port() { grep -q 'redirect to :9932' "$WEB_FW" 2>/dev/null || echo :9932; }
 page_address() { local a; a=$(lan_address); echo "${a:-THIS_BOX}$(page_port)"; }
+# Served encrypted (llm-box https on), which web.sh wrote in the unit.
+web_https() { grep -q -- ' --https ' "$WEB_UNIT" 2>/dev/null; }
+# page_url -> the page's address for the devices of the local network.
+page_url() {
+  local a name=''
+  web_https || { echo "http://$(page_address)"; return; }
+  a=$(lan_address)
+  # A certificate from elsewhere is for a name, not for the address.
+  [ ! -e "$HTTPS_DIR/own" ] || name=$(openssl x509 -in "$HTTPS_DIR/cert.pem" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | cut -d: -f2 | grep -v '[*]' | head -1)
+  echo "https://${name:-${a:-THIS_BOX}}$(grep -q 'redirect to :9933' "$WEB_FW" 2>/dev/null || echo :9933)"
+}
 # Same as web.sh's web_fingerprint, which writes WEB_BUILT after each build.
 web_fingerprint() {
   (cd "$1" && find . -type f ! -path './target/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
@@ -259,7 +281,7 @@ from_your_computer() {
   printf '   ssh %s\n' "$to"
   printf '   chat page:  ssh -L 9931:127.0.0.1:9931 %s   then open http://127.0.0.1:9931\n' "$to"
   if web_lan; then
-    printf '   agent page: http://%s   (no SSH needed, from any device on this network)\n' "$(page_address)"
+    printf '   agent page: %s   (no SSH needed, from any device on this network)\n' "$(page_url)"
   elif [ -e "$WEB_UNIT" ]; then
     printf '   agent page: ssh -L 9932:127.0.0.1:9932 %s   then open http://127.0.0.1:9932\n' "$to"
   fi
@@ -309,14 +331,15 @@ cmd_web() {
   fi
   printf '\nThe agent'\''s page:\n'
   if web_lan; then
-    printf '   from any computer or phone on this network: http://%s\n' "$(page_address)"
-    ! vpn_on || printf '   through the VPN:    http://%s%s\n' "$VPN_ADDRESS" "$(page_port)"
+    printf '   from any computer or phone on this network: %s\n' "$(page_url)"
+    ! vpn_on || web_https || printf '   through the VPN:    http://%s%s\n' "$VPN_ADDRESS" "$(page_port)"
     if no_account; then
       printf '   nobody can sign in yet: llm-box password   (the name and password everyone will type)\n'
     else
       printf '   it asks for the name and password chosen with: llm-box password (also to change them)\n'
     fi
-    printf '   not encrypted: fine on your own network, not on one you do not trust\n'
+    if web_https; then printf '   encrypted; a device that does not know the certificate yet: http://%s says how\n' "$(page_address)"
+    else printf '   not encrypted: fine on your own network, not on one you do not trust (llm-box https on)\n'; fi
   else
     local to; to=$(ssh_target)
     printf '   on this computer:   http://127.0.0.1:9932, or in a window of its own: llm-box app\n'
@@ -496,9 +519,13 @@ EOF
 permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }
 permission_meaning() { permission_table | sed -n "s/^$1  *//p"; }
 
-# permission_states -> "NAME on|off" for each permission, then "! PROBLEM" for each thing in the
+# What cannot be for some of the accounts only: these belong to the box, not to who asks.
+permission_for_all() { case $1 in search|chatcode) return 0 ;; *) return 1 ;; esac; }
+
+# permission_states -> "NAME on|off|admins" for each permission, then "! PROBLEM" for each thing in the
 # file that is not understood. The server's rules (web/src/permissions.rs): no file or no line
-# means on; a known name with anything but on or off is off, and so is one given both; a line
+# means on; admins means only the accounts that look after the box; a known name with anything
+# else is off, and so is one given both on and off; a line
 # that names no permission, or a file that cannot be read, turns everything off.
 permission_states() {
   local name
@@ -522,6 +549,7 @@ permission_states() {
         else why = "no permission is called \047" name "\047"
         problems[++p] = "line " NR ": \047" $0 "\047: " why ": everything is off"
       } else if (value == "on") on[name] = 1
+      else if (value == "admins" && name != "search" && name != "chatcode") admins[name] = 1
       else {
         off[name] = 1
         if (value != "off") problems[++p] = "line " NR ": \047" $0 "\047: neither on nor off: " name " is off"
@@ -530,8 +558,8 @@ permission_states() {
     END {
       for (i = 1; i <= n; i++) {
         name = order[i]
-        if ((name in on) && (name in off)) problems[++p] = name " is given more than once: it is off"
-        print name, (all_off || (name in off)) ? "off" : "on"
+        if (((name in on) || (name in admins)) && (name in off)) problems[++p] = name " is given more than once: it is off"
+        print name, (all_off || (name in off)) ? "off" : (name in admins) ? "admins" : "on"
       }
       for (i = 1; i <= p; i++) print "! " problems[i]
     }' "$PERMISSIONS"
@@ -549,7 +577,7 @@ cmd_search() {
   exec "$CHECKOUT/web.sh" search "${1:-status}"
 }
 
-# The list, or NAME on|off: writes the line of NAME in the file, which only root can change and
+# The list, or NAME on|off|admins: writes the line of NAME in the file, which only root can change and
 # the page's server reads at each request.
 cmd_permissions() {
   local name=${1:-} value=${2:-} states problems tmp
@@ -557,10 +585,11 @@ cmd_permissions() {
     states=$(permission_states)
     printf 'What the people who use the page may do (%s):\n\n' "$PERMISSIONS"
     while read -r name value; do
-      printf '  %-9s %-4s %s\n' "$name" "$value" "$(permission_meaning "$name")"
+      printf '  %-9s %-6s %s\n' "$name" "$value" "$(permission_meaning "$name")"
     done < <(grep -v '^!' <<<"$states")
     printf '\nTo change one: llm-box permissions NAME on|off   (applies at once, nothing to restart)\n'
-    printf 'What is off is gone from the page, and its server refuses it.\n'
+    printf 'What is off is gone from the page, and its server refuses it. For admins only, where people\n'
+    printf 'have accounts of their own (llm-box user): llm-box permissions NAME admins\n'
     problems=$(sed -n 's/^! /  /p' <<<"$states")
     [ -z "$problems" ] || {
       printf '\nNot understood in %s:\n%s\n' "$PERMISSIONS" "$problems"
@@ -571,8 +600,11 @@ cmd_permissions() {
   if ! permission_names | tr ' ' '\n' | grep -qxF -- "$name"; then
     echo "llm-box: no permission is called '$name'. The names: $(permission_names)" >&2; return 1
   fi
-  if [ $# != 2 ] || { [ "$value" != on ] && [ "$value" != off ]; }; then
+  if [ $# != 2 ] || { [ "$value" != on ] && [ "$value" != off ] && [ "$value" != admins ]; }; then
     echo "llm-box: say on or off: llm-box permissions $name on, or llm-box permissions $name off" >&2; return 1
+  fi
+  if [ "$value" = admins ] && permission_for_all "$name"; then
+    echo "llm-box: $name is for everybody or for nobody: say on or off" >&2; return 1
   fi
   # Reading needs no root; changing does.
   as_root permissions "$@"
@@ -593,7 +625,11 @@ cmd_permissions() {
   # Readable by the page's server (user llmbox), changed by root only.
   { chmod 644 "$tmp" && mv "$tmp" "$PERMISSIONS"; } ||
     { rm -f "$tmp"; echo "llm-box: $PERMISSIONS cannot be written" >&2; return 1; }
-  echo "$name is $value: the people who use the page $([ "$value" = on ] && echo can || echo cannot) $(permission_meaning "$name")."
+  case $value in
+    on) echo "$name is on: the people who use the page can $(permission_meaning "$name")." ;;
+    off) echo "$name is off: the people who use the page cannot $(permission_meaning "$name")." ;;
+    admins) echo "$name is for admins: only they can $(permission_meaning "$name")." ;;
+  esac
   # Off, no project reaches a local address any more: the firewall is told now (systemd, which
   # watches the file, does the same a moment later).
   if [ "$name" = addresses ] && [ -x "$ADDRESSES_HELPER" ]; then
@@ -637,6 +673,14 @@ main() {
       need web.sh; as_root "$@"
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
       exec "$CHECKOUT/web.sh" password ;;
+    https)
+      need web.sh; as_root "$@"; shift
+      [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
+      exec "$CHECKOUT/web.sh" https "$@" ;;
+    user)
+      need web.sh; as_root "$@"; shift
+      [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
+      exec "$CHECKOUT/web.sh" user "$@" ;;
     permissions) shift; cmd_permissions "$@" ;;
     people) shift; cmd_people "$@" ;;
     copies) shift; [ $# = 0 ] || as_root copies "$@"; h=$(helper copies) || exit 1; exec "$h" "$@" ;;

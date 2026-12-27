@@ -262,7 +262,8 @@ llm-box context qwen4 64k --light on    # the lighter context memory (off again:
   changes them and signs that account out). Several people: one account for everyone, or
   [one for each](#an-account-for-each-person). The firewall opens
   the page to private addresses only (home network, VPN), never to the Internet. The
-  connection is not encrypted: fine on your own network, not on one you do not trust.
+  connection is not encrypted until you turn that on ([how](#an-encrypted-connection)): fine on
+  your own network, not on one you do not trust.
   `llm-box web` again says how to open it and starts it if it stopped. To keep the page
   off the network: `sudo ./web.sh --local-only`, then `ssh -L 9932:127.0.0.1:9932 <box>`
   and <http://127.0.0.1:9932>.
@@ -367,6 +368,41 @@ llm-box user remove maria         # can no longer sign in
 This keeps people apart on the page. It does not hide anything from whoever has root on the box: they
 can read every file, as on any server. The name at the foot of the list opens your account: a new
 password, and "Sign out".
+
+## An encrypted connection
+
+Without it, whoever can listen on your network (a guest on the Wi-Fi, a hacked device) can read the passwords and
+conversations that go to the page. `llm-box https on` encrypts them, with no domain, no Internet and
+no VPN:
+
+```sh
+llm-box https on          # makes the box's certificate and serves the page at https://ADDRESS_OF_THE_BOX
+llm-box https             # whether it is on, until when the certificate is good, its fingerprint
+llm-box https off         # back to before
+```
+
+- **Each device has to be told once** to trust the box's certificate: open the old address
+  (`http://ADDRESS_OF_THE_BOX`) on it, which gives the file and says where to click on Windows, Mac,
+  iPhone, Android, Linux and Firefox. Compare the fingerprint it shows with that of `llm-box https`.
+  A device that skips this gets the browser's warning.
+- **What a device trusts then is narrow**: the box's authority may only speak for the box's own names,
+  those you put in `/etc/llm-box/names`, and private addresses (10., 172.16. to 172.31., 192.168.). If someone stole
+  its key, they could not pose as your bank. A name added later needs `llm-box https new-authority`, and each device
+  installs the certificate again.
+- **It renews itself**, and follows a changed address of the box, within the hour; devices need nothing for that.
+- From the network, the unencrypted address then only leads to the encrypted one. On the box itself and
+  through SSH, `http://127.0.0.1:9932` works as before.
+
+With a domain of your own and a certificate for it (from your provider, or an ACME client such as
+`certbot` with its DNS check), devices need nothing at all:
+
+```sh
+llm-box https own /etc/letsencrypt/live/box.example.org/fullchain.pem /etc/letsencrypt/live/box.example.org/privkey.pem
+```
+
+The domain is yours to choose at each installation: its DNS entry has to give the box's private address on
+your network, and the page answers to that name from then on. When the files change (a renewal),
+the page takes the new ones within the hour.
 
 ## Tools installed in a project
 

@@ -29,9 +29,21 @@ pub struct Settings {
     /// The local addresses the project may reach, each `ADDRESS:PORT` (see `addresses`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    /// The account it belongs to, by its id (see `accounts`); empty: the box's first one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// The ids of the accounts it is shared with, or `accounts::EVERYONE`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<String>,
 }
 
 impl Settings {
+    pub fn owner_is_there(&self, accounts: &Path) -> bool {
+        crate::accounts::read(accounts)
+            .iter()
+            .any(|a| a.id == self.owner)
+    }
+
     /// Whether the project's container gets a network at all: for the Internet, or for its
     /// local addresses only (then the rules loaded in it refuse everything else).
     pub fn has_network(&self) -> bool {
@@ -53,6 +65,17 @@ pub struct Entry {
 /// addresses (`/api/chat/...`), a folder of its own under the server's state, and a container
 /// that never has a network (`Store::settings`).
 pub const CHAT: &str = "_chat";
+
+/// Every person has a chat space of their own: `CHAT` is the first account's, `CHAT.ID` that of
+/// the account ID. What is said above holds for all of them.
+pub fn is_chat(space: &str) -> bool {
+    space.strip_prefix(CHAT).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('.')
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+    })
+}
 
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
@@ -84,10 +107,10 @@ impl Store {
     /// (empty: its agent has no tools to read or write files with), made when it is not there.
     /// Only for what runs an agent; what a page asks of a project goes by `project_dir`.
     pub fn space_dir(&self, name: &str) -> io::Result<PathBuf> {
-        if name != CHAT {
+        if !is_chat(name) {
             return self.project_dir(name);
         }
-        let dir = self.state_dir(CHAT).join("work");
+        let dir = self.state_dir(name).join("work");
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -167,11 +190,11 @@ impl Store {
 
     /// The chat space has no settings to change: never a network, limits of its own.
     pub fn settings(&self, name: &str) -> Settings {
-        if name == CHAT {
+        if is_chat(name) {
             return Settings {
                 internet: false,
                 limits: self.chat_limits,
-                addresses: Vec::new(),
+                ..Settings::default()
             };
         }
         std::fs::read_to_string(self.state_dir(name).join("settings.json"))
@@ -181,7 +204,7 @@ impl Store {
     }
 
     pub fn save_settings(&self, name: &str, settings: Settings) -> io::Result<()> {
-        if name == CHAT {
+        if is_chat(name) {
             return Err(not_found());
         }
         let dir = self.state_dir(name);
@@ -287,6 +310,7 @@ mod tests {
             internet: true,
             limits: Limits::default(),
             addresses: vec!["192.168.1.40:631".into()],
+            ..Default::default()
         };
         assert!(s.save_settings(CHAT, open.clone()).is_err());
         // Even a settings file put there by hand gives it no network.
@@ -347,6 +371,7 @@ mod tests {
             internet: true,
             limits: own,
             addresses: vec!["192.168.1.40:631".into()],
+            ..Default::default()
         };
         s.save_settings("web", set.clone()).unwrap();
         assert_eq!(s.settings("web"), set);

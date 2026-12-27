@@ -2,6 +2,7 @@
 //! llm-box-web: a light web page to work with the Pi coding agent on a local model, one
 //! container per project, with a terminal and a frame that shows the pages the agent writes.
 
+mod accounts;
 mod addresses;
 mod agent;
 mod auth;
@@ -29,7 +30,7 @@ mod weburl;
 use std::{io, path::PathBuf, sync::Arc};
 
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     body::Body,
     extract::{Path, Query, Request, State, WebSocketUpgrade, ws::Message},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -43,10 +44,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
+    accounts::{Person, Who},
     agent::Agents,
     auth::Keys,
     permissions::{Permission, Permissions},
-    projects::{CHAT, Settings, Store},
+    projects::{CHAT, Settings, Store, is_chat},
     runtime::{Podman, Runtime},
 };
 
@@ -141,9 +143,27 @@ pub struct Args {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// Sets the page's one account: reads the name, then the password, one per line on stdin.
-    /// Everyone signed in is signed out.
+    /// Sets the name and the password of the box's first account: reads the name, then the
+    /// password, one per line on stdin. Who was signed in with it is signed out.
     SetAccount,
+    /// The accounts, one a line: name, admin or member, id.
+    Accounts,
+    /// A new account: name and password on stdin, one per line.
+    AddAccount {
+        /// Looks after the box: may do what the box keeps for admins.
+        #[arg(long)]
+        admin: bool,
+    },
+    /// A new password for an account: name and password on stdin.
+    AccountPassword,
+    /// Makes an account an admin, or a member again.
+    AccountRole {
+        name: String,
+        #[arg(value_parser = ["admin", "member"])]
+        role: String,
+    },
+    /// Takes an account away. Its chats and projects stay on the disk.
+    RemoveAccount { name: String },
 }
 
 pub struct App {
@@ -182,6 +202,8 @@ pub struct App {
     pub search: searchbox::SearchBox,
     /// The folders of the chats and the containers their commands run in.
     pub chatfiles: chatfiles::ChatFiles,
+    /// The chat spaces whose extension is listened to (`search::serve`).
+    pub chat_sockets: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The projects' history: a commit after each answer, and the way back.
     pub history: history::History,
 }
@@ -189,15 +211,18 @@ pub struct App {
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
-    if let Some(Command::SetAccount) = args.command {
-        if let Err(e) = set_account(&args.state, io::stdin().lock(), auth::ITERATIONS) {
+    if let Some(command) = &args.command {
+        if let Err(e) = on_accounts(command, &args.state, io::stdin().lock(), auth::ITERATIONS) {
             eprintln!("llm-box-web: {e}");
             std::process::exit(1);
         }
         return Ok(());
     }
     let app = Arc::new(build_app(&args).await?);
-    search::serve(app.clone()).await?;
+    search::serve(&app, CHAT)?;
+    for space in accounts::chat_spaces(&app.store) {
+        search::serve(&app, &space)?;
+    }
     if app.search.installed() {
         // Made now rather than at the first search, which would wait for it.
         let app = app.clone();
@@ -245,22 +270,82 @@ async fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn set_account(
+fn on_accounts(
+    command: &Command,
     state: &std::path::Path,
     input: impl io::BufRead,
     iterations: u32,
 ) -> io::Result<()> {
+    let file = state.join("account");
     let mut lines = input.lines();
     let mut next = || -> io::Result<String> {
         let line = lines.next().transpose()?.unwrap_or_default();
         Ok(line.trim_end_matches('\r').to_string())
     };
-    let (name, password) = (next()?, next()?);
-    let account = auth::Account::new(&name, &password, iterations)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    std::fs::create_dir_all(state)?;
-    account.write(&state.join("account"))?;
-    eprintln!("llm-box-web: account '{}' saved", account.name);
+    let taken = |all: &[auth::Account], name: &str, id: &str| match all
+        .iter()
+        .find(|a| a.is_named(name) && a.id != id)
+    {
+        Some(a) => Err(format!("there is an account '{}' already", a.name)),
+        None => Ok(()),
+    };
+    match command {
+        Command::SetAccount => {
+            let (name, password) = (next()?, next()?);
+            let name = accounts::change(&file, |all| {
+                let mut new = auth::Account::new(&name, &password, iterations)?;
+                taken(all, &name, "")?;
+                let name = new.name.clone();
+                match all.iter_mut().find(|a| a.id.is_empty()) {
+                    Some(a) => {
+                        new.admin = a.admin;
+                        *a = new;
+                    }
+                    None => all.insert(0, new),
+                }
+                Ok(name)
+            })?;
+            eprintln!("llm-box-web: account '{name}' saved");
+        }
+        Command::Accounts => {
+            for a in accounts::read(&file) {
+                let role = if a.admin { "admin" } else { "member" };
+                let id = if a.id.is_empty() { "-" } else { &a.id };
+                println!("{}\t{role}\t{id}", a.name);
+            }
+        }
+        Command::AddAccount { admin } => {
+            let (name, password) = (next()?, next()?);
+            let id = auth::Account::new_id()?;
+            accounts::change(&file, |all| {
+                let mut new = auth::Account::new(&name, &password, iterations)?;
+                taken(all, &name, "?")?;
+                // The first one looks after the box, and has what was there before it.
+                if !all.is_empty() {
+                    (new.id, new.admin) = (id, *admin);
+                }
+                all.push(new);
+                Ok(())
+            })?;
+        }
+        Command::AccountPassword => {
+            let (name, password) = (next()?, next()?);
+            accounts::change(&file, |all| {
+                let a = accounts::find(all, &name)?;
+                *a = a.with_password(&password, iterations)?;
+                Ok(())
+            })?;
+        }
+        Command::AccountRole { name, role } => accounts::change(&file, |all| {
+            accounts::find(all, name)?.admin = role == "admin";
+            accounts::still_looked_after(all)
+        })?,
+        Command::RemoveAccount { name } => accounts::change(&file, |all| {
+            let id = accounts::find(all, name)?.id.clone();
+            all.retain(|a| a.id != id);
+            accounts::still_looked_after(all)
+        })?,
+    }
     Ok(())
 }
 
@@ -340,6 +425,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         restore_gate: tokio::sync::Mutex::new(()),
         search,
         chatfiles: chatfiles::ChatFiles::new(args.chat_files_max_mb),
+        chat_sockets: Default::default(),
         hosts: hosts::Hosts::of_machine(args.names.clone()),
         history: history::History::new(args.git.clone(), args.history_max_file_mb),
     })
@@ -392,11 +478,18 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/models", get(list_models))
         .route("/api/model", get(get_model).put(set_model))
         .route("/api/permissions", get(get_permissions))
+        .route("/api/me", get(me))
+        .route("/api/me/password", post(own_password))
         .merge(history::routes())
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            require_own_project,
+        ))
         .layer(middleware::from_fn_with_state(app.clone(), require_key));
     Router::new()
         .route("/", get(index))
         .route("/login", get(login_page).post(login))
+        .route("/logout", post(logout))
         .route("/static/{file}", get(static_file))
         .route("/view/{token}/{name}/", get(view_root))
         .route("/view/{token}/{name}/{*path}", get(view_file))
@@ -429,22 +522,29 @@ fn io_error(e: io::Error) -> Response {
     text(status, e.to_string())
 }
 
-fn authorised(app: &App, headers: &HeaderMap) -> bool {
-    let account = auth::Account::read(&app.account_file);
-    let cookie = account.is_some_and(|account| {
-        headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .filter_map(|h| auth::cookie_value(h, auth::COOKIE))
-            .any(|v| app.keys.cookie_matches(&account, v))
-    });
+/// Who asks: the account of the browser's cookie, or the box itself with its key.
+fn who_asks(app: &App, headers: &HeaderMap) -> Option<Person> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .is_some_and(|k| app.keys.key_matches(k));
-    cookie || bearer
+    if bearer {
+        return Some(Person::the_box());
+    }
+    let cookies: Vec<&str> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|h| auth::cookie_value(h, auth::COOKIE))
+        .collect();
+    if cookies.is_empty() {
+        return None;
+    }
+    accounts::read(&app.account_file)
+        .iter()
+        .find(|a| cookies.iter().any(|c| app.keys.cookie_matches(a, c)))
+        .map(Person::of)
 }
 
 /// A browser always sends Origin on WebSockets and on POST: it must be this page's own.
@@ -459,39 +559,164 @@ fn same_origin(headers: &HeaderMap) -> bool {
     origin.split_once("://").map(|(_, h)| h) == Some(host)
 }
 
-/// The answer to what the box's permissions (see `permissions`) do not allow, or None.
-pub fn refused(app: &App, p: Permission) -> Option<Response> {
-    if app.permissions.allows(p) {
+/// The answer to what the box's permissions (see `permissions`) do not let this person do, or
+/// None.
+pub fn refused(app: &App, who: &Person, p: Permission) -> Option<Response> {
+    let read = app.permissions.read();
+    if read.allows_to(p, who.admin) {
         return None;
     }
     Some(text(
         StatusCode::FORBIDDEN,
-        format!(
-            "This box does not let the page {}. Whoever looks after the box can allow it: sudo llm-box permissions {} on",
-            p.what(),
-            p.name()
-        ),
+        if read.allows(p) {
+            format!(
+                "Only those who look after this box may {} here. One of them can do it, or allow it to all: sudo llm-box permissions {} on",
+                p.what(),
+                p.name()
+            )
+        } else {
+            format!(
+                "This box does not let the page {}. Whoever looks after the box can allow it: sudo llm-box permissions {} on",
+                p.what(),
+                p.name()
+            )
+        },
     ))
 }
 
-/// What the page may do, for it to show only the controls that work: `{"create": true, ...}`.
-async fn get_permissions(State(app): State<Arc<App>>) -> Response {
+/// What this person may do, for the page to show only the controls that work:
+/// `{"create": true, ...}`.
+async fn get_permissions(State(app): State<Arc<App>>, Extension(who): Who) -> Response {
     let read = app.permissions.read();
     let all: serde_json::Map<String, serde_json::Value> = Permission::ALL
         .iter()
-        .map(|p| (p.name().to_string(), json!(read.allows(*p))))
+        .map(|p| (p.name().to_string(), json!(read.allows_to(*p, who.admin))))
         .collect();
     Json(all).into_response()
 }
 
-async fn require_key(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
-    if !authorised(&app, req.headers()) {
-        return text(StatusCode::UNAUTHORIZED, "not signed in");
+/// Who is signed in, and the others a project can be shared with.
+async fn me(State(app): State<Arc<App>>, Extension(who): Who) -> Response {
+    let others: Vec<serde_json::Value> = accounts::read(&app.account_file)
+        .iter()
+        .filter(|a| a.id != who.id)
+        .map(|a| json!({"id": a.id, "name": a.name}))
+        .collect();
+    Json(json!({"name": who.name, "admin": who.admin, "box": who.all, "others": others}))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct NewPassword {
+    old: String,
+    new: String,
+}
+
+/// A person's own new password. The browser that asked stays signed in, the others are out.
+async fn own_password(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Json(p): Json<NewPassword>,
+) -> Response {
+    if who.all {
+        return text(StatusCode::BAD_REQUEST, "the box's key has no password");
     }
+    // As a sign-in: one at a time, and a wrong password takes a second.
+    let _gate = app.login_gate.lock().await;
+    let (file, id) = (app.account_file.clone(), who.id.clone());
+    let changed = tokio::task::spawn_blocking(move || {
+        accounts::change(&file, |all| {
+            let a = all
+                .iter_mut()
+                .find(|a| a.id == id)
+                .ok_or("this account is gone")?;
+            if !a.matches(&a.name, &p.old) {
+                return Err("wrong".into());
+            }
+            *a = a.with_password(&p.new, auth::ITERATIONS)?;
+            Ok(a.clone())
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(io::Error::other(e)));
+    match changed {
+        Ok(a) => signed_in(&app, &a, StatusCode::NO_CONTENT.into_response()),
+        Err(e) if e.to_string() == "wrong" => {
+            tokio::time::sleep(app.login_delay).await;
+            text(
+                StatusCode::FORBIDDEN,
+                "The password you have now is another one.",
+            )
+        }
+        Err(e) => io_error(e),
+    }
+}
+
+async fn logout(headers: HeaderMap) -> Response {
+    if !same_origin(&headers) {
+        return text(StatusCode::FORBIDDEN, "request from another site");
+    }
+    let mut r = Redirect::to("/login").into_response();
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("llmbox=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
+    );
+    r
+}
+
+/// Puts the account's cookie on an answer.
+fn signed_in(app: &App, account: &auth::Account, mut answer: Response) -> Response {
+    let cookie = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
+        auth::COOKIE,
+        app.keys.session_cookie(account)
+    );
+    answer.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).expect("ascii"),
+    );
+    answer
+}
+
+async fn require_key(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let Some(who) = who_asks(&app, req.headers()) else {
+        return text(StatusCode::UNAUTHORIZED, "not signed in");
+    };
     if !same_origin(req.headers()) {
         return text(StatusCode::FORBIDDEN, "request from another site");
     }
+    req.extensions_mut().insert(Arc::new(who));
     next.run(req).await
+}
+
+/// Every address of a project (`/api/projects/{name}...`) is only for those who see it: for
+/// the others there is no such project. The name is taken as the handlers take it.
+async fn require_own_project(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    params: axum::extract::RawPathParams,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !who.all && req.uri().path().starts_with("/api/projects/") {
+        let name = params.iter().find(|(k, _)| *k == "name").map(|(_, v)| v);
+        let seen = name.is_some_and(|name| sees(&app, &who, name));
+        if !seen {
+            return io_error(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no such project or file",
+            ));
+        }
+    }
+    next.run(req).await
+}
+
+fn sees(app: &App, who: &Person, project: &str) -> bool {
+    app.store.project_dir(project).is_ok()
+        && who.sees(
+            &app.store.settings(project),
+            &accounts::read(&app.account_file),
+        )
 }
 
 /// Refuses a request made for a name that is not the box's (see `hosts`).
@@ -529,7 +754,7 @@ fn html(body: &'static str) -> Response {
 }
 
 async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if authorised(&app, &headers) {
+    if who_asks(&app, &headers).is_some() {
         let mut r = html(INDEX);
         r.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
@@ -552,9 +777,12 @@ struct LoginForm {
 }
 
 async fn login(State(app): State<Arc<App>>, Form(form): Form<LoginForm>) -> Response {
-    let Some(account) = auth::Account::read(&app.account_file) else {
+    let all = accounts::read(&app.account_file);
+    let Some(first) = all.first() else {
         return Redirect::to("/login?none=1").into_response();
     };
+    // A name nobody has takes as long as a wrong password.
+    let account = all.iter().find(|a| a.is_named(&form.name)).unwrap_or(first);
     let _gate = app.login_gate.lock().await;
     let check = account.clone();
     let ok = tokio::task::spawn_blocking(move || check.matches(&form.name, &form.password))
@@ -564,17 +792,7 @@ async fn login(State(app): State<Arc<App>>, Form(form): Form<LoginForm>) -> Resp
         tokio::time::sleep(app.login_delay).await;
         return Redirect::to("/login?bad=1").into_response();
     }
-    let cookie = format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
-        auth::COOKIE,
-        app.keys.session_cookie(&account)
-    );
-    let mut r = Redirect::to("/").into_response();
-    r.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).expect("ascii"),
-    );
-    r
+    signed_in(&app, account, Redirect::to("/").into_response())
 }
 
 fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
@@ -589,6 +807,10 @@ fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
         ),
         "notify.js" => (
             include_bytes!("../static/notify.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "people.js" => (
+            include_bytes!("../static/people.js"),
             "text/javascript; charset=utf-8",
         ),
         "theme.js" => (
@@ -642,8 +864,9 @@ async fn static_file(Path(file): Path<String>) -> Response {
 /// those of `limits` its container really runs with (null without containers), less where a
 /// cgroup controller is missing, none when `limits_refused`: Podman refused to create the
 /// container with them and it runs without. `addresses`: the local addresses it may reach;
+/// `mine`, `owner` (null: that account is gone) and `shared`: whose it is and who sees it.
 /// `addresses_refused`: why the box's firewall lets none of them through now, when it does not.
-async fn project_json(app: &App, name: &str) -> serde_json::Value {
+async fn project_json(app: &App, who: &Person, name: &str) -> serde_json::Value {
     let settings = app.store.settings(name);
     let (running, refused) = app.runtime.state(name).await;
     let in_force = match app.runtime.enforceable(&settings).await {
@@ -665,6 +888,9 @@ async fn project_json(app: &App, name: &str) -> serde_json::Value {
         "addresses": settings.addresses,
         "addresses_refused": addresses_refused,
         "running": running,
+        "mine": who.owns(&settings),
+        "owner": accounts::read(&app.account_file).iter().find(|a| a.id == settings.owner).map(|a| a.name.clone()),
+        "shared": settings.shared,
     })
 }
 
@@ -690,12 +916,15 @@ async fn limits_info(State(app): State<Arc<App>>) -> Response {
     .into_response()
 }
 
-async fn list_projects(State(app): State<Arc<App>>) -> Response {
+async fn list_projects(State(app): State<Arc<App>>, Extension(who): Who) -> Response {
     match app.store.list() {
         Ok(names) => {
             let mut out = Vec::new();
             for n in names {
-                out.push(project_json(&app, &n).await);
+                if !who.all && !sees(&app, &who, &n) {
+                    continue;
+                }
+                out.push(project_json(&app, &who, &n).await);
             }
             Json(out).into_response()
         }
@@ -713,11 +942,16 @@ struct NewProject {
     limits: Option<limits::LimitsRequest>,
 }
 
-async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) -> Response {
+async fn create_project(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Json(p): Json<NewProject>,
+) -> Response {
     let settings = Settings {
         internet: p.internet,
         limits: p.limits.map(Into::into).unwrap_or_default(),
-        addresses: Vec::new(),
+        owner: who.id.clone(),
+        ..Settings::default()
     };
     // A project made with Internet is the Internet switch too, and one with limits of its
     // own is a change of limits.
@@ -728,7 +962,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
     if settings.limits != Default::default() {
         needed.push(Permission::Limits);
     }
-    if let Some(no) = needed.iter().find_map(|p| refused(&app, *p)) {
+    if let Some(no) = needed.iter().find_map(|p| refused(&app, &who, *p)) {
         return no;
     }
     if let Err(e) = app.machine.validate(&settings.limits) {
@@ -742,7 +976,11 @@ async fn create_project(State(app): State<Arc<App>>, Json(p): Json<NewProject>) 
         return io_error(e);
     }
     match app.store.create(&p.name, settings) {
-        Ok(()) => (StatusCode::CREATED, Json(project_json(&app, &p.name).await)).into_response(),
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(project_json(&app, &who, &p.name).await),
+        )
+            .into_response(),
         Err(e) => io_error(e),
     }
 }
@@ -756,11 +994,43 @@ struct ProjectUpdate {
     internet: Option<bool>,
     limits: Option<limits::LimitsRequest>,
     addresses: Option<Vec<String>>,
+    /// Replaces the ids of the accounts it is shared with; only its owner may.
+    shared: Option<Vec<String>>,
 }
 
 /// Runs a change of a project to its end, also when the page that asked goes away meanwhile:
 /// saving a project's system takes a while, and half a change (settings saved, the container
 /// not made anew) must not be left behind.
+/// What is only for the owner of a project: its name, its deletion, and who else sees it.
+fn not_yours(app: &App, s: &Settings) -> Response {
+    let owner = accounts::read(&app.account_file)
+        .into_iter()
+        .find(|a| a.id == s.owner)
+        .map_or("its owner".to_string(), |a| a.name);
+    text(
+        StatusCode::FORBIDDEN,
+        format!("This project belongs to {owner}, who alone can rename it, delete it or share it."),
+    )
+}
+
+/// The ids a project is shared with, each of an account there is, or everyone.
+fn shareable(app: &App, asked: Vec<String>) -> Result<Vec<String>, String> {
+    if asked.iter().any(|x| x == accounts::EVERYONE) {
+        return Ok(vec![accounts::EVERYONE.to_string()]);
+    }
+    let all = accounts::read(&app.account_file);
+    let mut out: Vec<String> = Vec::new();
+    for id in asked {
+        if !all.iter().any(|a| a.id == id) {
+            return Err("There is no such account any more: open the options again.".into());
+        }
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 async fn to_the_end(change: impl Future<Output = Response> + Send + 'static) -> Response {
     match tokio::spawn(change).await {
         Ok(response) => response,
@@ -770,13 +1040,19 @@ async fn to_the_end(change: impl Future<Output = Response> + Send + 'static) -> 
 
 async fn update_project(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(name): Path<String>,
     Json(u): Json<ProjectUpdate>,
 ) -> Response {
-    to_the_end(update_project_now(app, name, u)).await
+    to_the_end(update_project_now(app, who, name, u)).await
 }
 
-async fn update_project_now(app: Arc<App>, name: String, u: ProjectUpdate) -> Response {
+async fn update_project_now(
+    app: Arc<App>,
+    who: Arc<Person>,
+    name: String,
+    u: ProjectUpdate,
+) -> Response {
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
@@ -794,6 +1070,17 @@ async fn update_project_now(app: Arc<App>, name: String, u: ProjectUpdate) -> Re
         internet: u.internet.unwrap_or(before.internet),
         limits: u.limits.map_or(before.limits, Into::into),
         addresses,
+        owner: before.owner.clone(),
+        shared: match u.shared {
+            None => before.shared.clone(),
+            Some(_) if !who.owns(&before) && before.owner_is_there(&app.account_file) => {
+                return not_yours(&app, &before);
+            }
+            Some(list) => match shareable(&app, list) {
+                Ok(list) => list,
+                Err(e) => return text(StatusCode::BAD_REQUEST, e),
+            },
+        },
     };
     let changes = [
         (after.internet != before.internet, Permission::Internet),
@@ -801,7 +1088,7 @@ async fn update_project_now(app: Arc<App>, name: String, u: ProjectUpdate) -> Re
         (after.addresses != before.addresses, Permission::Addresses),
     ];
     for (changed, permission) in changes {
-        if let (true, Some(no)) = (changed, refused(&app, permission)) {
+        if let (true, Some(no)) = (changed, refused(&app, &who, permission)) {
             return no;
         }
     }
@@ -868,32 +1155,42 @@ async fn update_project_now(app: Arc<App>, name: String, u: ProjectUpdate) -> Re
                     return io_error(e);
                 }
             }
-        } else if let Err(e) = app.runtime.reload_rules(&app.store, &name).await {
-            // Its container was stopped: the agent in it is gone with it.
-            app.agents.restart(&name, "network rules not loaded");
-            return io_error(e);
+        } else if after.addresses != before.addresses {
+            if let Err(e) = app.runtime.reload_rules(&app.store, &name).await {
+                // Its container was stopped: the agent in it is gone with it.
+                app.agents.restart(&name, "network rules not loaded");
+                return io_error(e);
+            }
         }
     }
-    Json(project_json(&app, &name).await).into_response()
+    Json(project_json(&app, &who, &name).await).into_response()
 }
 
-async fn start_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+async fn start_project(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(name): Path<String>,
+) -> Response {
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
     match app.runtime.ensure_running(&app.store, &name).await {
-        Ok(()) => Json(project_json(&app, &name).await).into_response(),
+        Ok(()) => Json(project_json(&app, &who, &name).await).into_response(),
         Err(e) => io_error(e),
     }
 }
 
-async fn stop_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+async fn stop_project(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(name): Path<String>,
+) -> Response {
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
     app.agents.restart(&name, "project stopped");
     match app.runtime.stop(&name).await {
-        Ok(()) => Json(project_json(&app, &name).await).into_response(),
+        Ok(()) => Json(project_json(&app, &who, &name).await).into_response(),
         Err(e) => io_error(e),
     }
 }
@@ -910,12 +1207,16 @@ async fn project_system(State(app): State<Arc<App>>, Path(name): Path<String>) -
 
 /// Back to the box's system: the project's container and its own image go, with everything
 /// installed in them; its files and conversations stay. A running project runs again after.
-async fn reset_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
-    to_the_end(reset_project_now(app, name)).await
+async fn reset_project(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(name): Path<String>,
+) -> Response {
+    to_the_end(reset_project_now(app, who, name)).await
 }
 
-async fn reset_project_now(app: Arc<App>, name: String) -> Response {
-    if let Some(no) = refused(&app, Permission::Reset) {
+async fn reset_project_now(app: Arc<App>, who: Arc<Person>, name: String) -> Response {
+    if let Some(no) = refused(&app, &who, Permission::Reset) {
         return no;
     }
     if let Err(e) = app.store.project_dir(&name) {
@@ -932,7 +1233,7 @@ async fn reset_project_now(app: Arc<App>, name: String) -> Response {
             return io_error(e);
         }
     }
-    Json(project_json(&app, &name).await).into_response()
+    Json(project_json(&app, &who, &name).await).into_response()
 }
 
 #[derive(Deserialize)]
@@ -945,18 +1246,28 @@ struct NewName {
 /// name too, and the next start makes a container from it.
 async fn rename_project(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(name): Path<String>,
     Json(to): Json<NewName>,
 ) -> Response {
-    to_the_end(rename_project_now(app, name, to)).await
+    to_the_end(rename_project_now(app, who, name, to)).await
 }
 
-async fn rename_project_now(app: Arc<App>, name: String, to: NewName) -> Response {
-    if let Some(no) = refused(&app, Permission::Rename) {
+async fn rename_project_now(
+    app: Arc<App>,
+    who: Arc<Person>,
+    name: String,
+    to: NewName,
+) -> Response {
+    if let Some(no) = refused(&app, &who, Permission::Rename) {
         return no;
     }
+    let settings = app.store.settings(&name);
+    if !who.owns(&settings) && settings.owner_is_there(&app.account_file) {
+        return not_yours(&app, &settings);
+    }
     if to.name == name {
-        return Json(project_json(&app, &name).await).into_response();
+        return Json(project_json(&app, &who, &name).await).into_response();
     }
     if let Err(e) = app.store.check_rename(&name, &to.name) {
         return io_error(e);
@@ -996,19 +1307,27 @@ async fn rename_project_now(app: Arc<App>, name: String, to: NewName) -> Respons
             }
         }
     }
-    Json(project_json(&app, &to.name).await).into_response()
+    Json(project_json(&app, &who, &to.name).await).into_response()
 }
 
 /// Deletes the project for good: its agent, its container and its own image, its folder, its
 /// settings and conversations. The page asks the person to type the name first.
-async fn delete_project(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
-    if let Some(no) = refused(&app, Permission::Delete) {
+async fn delete_project(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(name): Path<String>,
+) -> Response {
+    if let Some(no) = refused(&app, &who, Permission::Delete) {
         return no;
     }
     let dir = match app.store.project_dir(&name) {
         Ok(d) => d,
         Err(e) => return io_error(e),
     };
+    let settings = app.store.settings(&name);
+    if !who.owns(&settings) && settings.owner_is_there(&app.account_file) {
+        return not_yours(&app, &settings);
+    }
     app.agents.stop(&name);
     // Its history goes with its settings and conversations.
     app.history.release(&app, &name).await;
@@ -1044,11 +1363,12 @@ struct RestoreQuery {
 
 async fn restore_project(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Query(q): Query<RestoreQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    backup::restore(app, q.name, headers, body).await
+    backup::restore(app, who, q.name, headers, body).await
 }
 
 async fn list_models(State(app): State<Arc<App>>) -> Response {
@@ -1074,13 +1394,35 @@ fn busy_projects(app: &App) -> Vec<String> {
     busy
 }
 
-async fn get_model(State(app): State<Arc<App>>) -> Response {
+/// In what a person is told is at work: the chats and projects of others that they do not see.
+const OTHERS: &str = "_others";
+
+/// The same for one person: their own chats are `CHAT`, what they do not see is `OTHERS`.
+fn busy_seen(app: &App, who: &Person) -> Vec<String> {
+    let mut busy: Vec<String> = busy_projects(app)
+        .into_iter()
+        .map(|name| {
+            if name == who.chats() {
+                CHAT.to_string()
+            } else if !is_chat(&name) && (who.all || sees(app, who, &name)) {
+                name
+            } else {
+                OTHERS.to_string()
+            }
+        })
+        .collect();
+    busy.sort();
+    busy.dedup();
+    busy
+}
+
+async fn get_model(State(app): State<Arc<App>>, Extension(who): Who) -> Response {
     let models = llama::models(&app.router).await.unwrap_or_default();
     let model = app
         .model
         .resolve(&models, app.default_model.as_deref())
         .or_else(|| app.model.current());
-    Json(json!({"model": model, "busy": busy_projects(&app)})).into_response()
+    Json(json!({"model": model, "busy": busy_seen(&app, &who)})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1090,8 +1432,12 @@ struct ModelChoice {
 
 /// Puts every project on one model. Refused while an agent works: the router would have to
 /// unload the model under it.
-async fn set_model(State(app): State<Arc<App>>, Json(choice): Json<ModelChoice>) -> Response {
-    if let Some(no) = refused(&app, Permission::Model) {
+async fn set_model(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Json(choice): Json<ModelChoice>,
+) -> Response {
+    if let Some(no) = refused(&app, &who, Permission::Model) {
         return no;
     }
     let models = match llama::models(&app.router).await {
@@ -1104,7 +1450,7 @@ async fn set_model(State(app): State<Arc<App>>, Json(choice): Json<ModelChoice>)
             format!("the model service has no model '{}'", choice.model),
         );
     };
-    let busy = busy_projects(&app);
+    let busy = busy_seen(&app, &who);
     if !busy.is_empty() {
         return text(
             StatusCode::CONFLICT,
@@ -1112,12 +1458,14 @@ async fn set_model(State(app): State<Arc<App>>, Json(choice): Json<ModelChoice>)
                 "{} working with the model: wait until it is done, or stop it, then choose again.",
                 match busy.as_slice() {
                     [one] if one == CHAT => "A chat is".to_string(),
+                    [one] if one == OTHERS => "Somebody else is".to_string(),
                     [one] => format!("Project {one} is"),
                     _ => format!(
                         "{} are",
                         busy.iter()
                             .map(|b| match b.as_str() {
                                 CHAT => "a chat".to_string(),
+                                OTHERS => "somebody else".to_string(),
                                 name => format!("project {name}"),
                             })
                             .collect::<Vec<_>>()
@@ -1177,22 +1525,27 @@ async fn list_sessions(State(app): State<Arc<App>>, Path(name): Path<String>) ->
 }
 
 /// The conversations of the chat space, as a project's are listed.
-async fn list_chats(State(app): State<Arc<App>>) -> Response {
-    sessions_of(&app, CHAT).await
+async fn list_chats(State(app): State<Arc<App>>, Extension(who): Who) -> Response {
+    sessions_of(&app, &who.chats()).await
 }
 
 /// A conversation of the chat space is named and deleted as a project's is.
 async fn rename_chat(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(file): Path<String>,
     Json(to): Json<NewName>,
 ) -> Response {
-    rename_in(&app, CHAT, &file, &to.name)
+    rename_in(&app, &who.chats(), &file, &to.name)
 }
 
 /// With the chat go its folder and the container its commands ran in.
-async fn delete_chat(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response {
-    let deleted = delete_in(&app, CHAT, &file);
+async fn delete_chat(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(file): Path<String>,
+) -> Response {
+    let deleted = delete_in(&app, &who.chats(), &file);
     if deleted.status() != StatusCode::NO_CONTENT {
         return deleted;
     }
@@ -1214,8 +1567,12 @@ async fn chat_files_status(State(app): State<Arc<App>>) -> Response {
     Json(chatfiles::status(&app).await).into_response()
 }
 
-async fn list_chat_files(State(app): State<Arc<App>>, Path(chat): Path<String>) -> Response {
-    chatfiles::list(app, chat).await
+async fn list_chat_files(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(chat): Path<String>,
+) -> Response {
+    chatfiles::list(app, &who.chats(), chat).await
 }
 
 #[derive(Deserialize)]
@@ -1226,24 +1583,30 @@ struct UploadQuery {
 
 async fn upload_chat_file(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(chat): Path<String>,
     Query(q): Query<UploadQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    chatfiles::upload(app, chat, q.name, headers, body).await
+    chatfiles::upload(app, &who, chat, q.name, headers, body).await
 }
 
 async fn delete_chat_file(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(chat): Path<String>,
     Query(q): Query<FilesQuery>,
 ) -> Response {
-    chatfiles::delete(app, chat, q.path).await
+    chatfiles::delete(app, &who.chats(), chat, q.path).await
 }
 
-async fn chat_files_archive(State(app): State<Arc<App>>, Path(chat): Path<String>) -> Response {
-    chatfiles::archive(app, chat).await
+async fn chat_files_archive(
+    State(app): State<Arc<App>>,
+    Extension(who): Who,
+    Path(chat): Path<String>,
+) -> Response {
+    chatfiles::archive(app, &who.chats(), chat).await
 }
 
 #[derive(Deserialize)]
@@ -1318,7 +1681,7 @@ fn delete_in(app: &App, space: &str, file: &str) -> Response {
                 StatusCode::CONFLICT,
                 format!(
                     "This {} is working: wait until it is done, or stop it, then delete it.",
-                    if space == CHAT {
+                    if is_chat(space) {
                         "chat"
                     } else {
                         "conversation"
@@ -1328,8 +1691,8 @@ fn delete_in(app: &App, space: &str, file: &str) -> Response {
         }
         agent.leave();
     }
-    if space == CHAT {
-        search::forget(&app.store.state_dir(CHAT), file);
+    if is_chat(space) {
+        search::forget(&app.store.state_dir(space), file);
     }
     match sessions::delete(&app.store.agent_dir(space).join("sessions"), file) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1413,11 +1776,21 @@ async fn project_use(State(app): State<Arc<App>>, Path(name): Path<String>) -> R
     Json(live::report(&app, Some(&name)).await).into_response()
 }
 
+/// The token of a project's preview changes when it is shared with others than before.
+fn view_token(app: &App, name: &str) -> String {
+    let s = app.store.settings(name);
+    if s.owner.is_empty() && s.shared.is_empty() {
+        return app.keys.view_token(name);
+    }
+    app.keys
+        .view_token(&format!("{name}\n{}\n{}", s.owner, s.shared.join(" ")))
+}
+
 async fn view_base(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
-    Json(json!({"base": format!("/view/{}/{name}/", app.keys.view_token(&name))})).into_response()
+    Json(json!({"base": format!("/view/{}/{name}/", view_token(&app, &name))})).into_response()
 }
 
 async fn view_root(
@@ -1465,7 +1838,9 @@ pub fn content_type(path: &std::path::Path) -> &'static str {
 /// an artifact cannot use this site's cookie or API; the token in the path lets its relative
 /// links load without the cookie.
 async fn serve_view(app: &App, token: &str, name: &str, path: &str) -> Response {
-    if !projects::valid_name(name) || !app.keys.view_token_matches(name, token) {
+    if !projects::valid_name(name)
+        || !auth::same(token.as_bytes(), view_token(app, name).as_bytes())
+    {
         return text(StatusCode::NOT_FOUND, "not found");
     }
     let mut full = match app.store.resolve(name, path) {
@@ -1516,6 +1891,7 @@ async fn next_event(seat: &mut Seat) -> Result<String, tokio::sync::broadcast::e
 /// (the socket stays where it was).
 async fn agent_socket(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(name): Path<String>,
     Query(q): Query<ChatQuery>,
     ws: WebSocketUpgrade,
@@ -1523,20 +1899,28 @@ async fn agent_socket(
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
-    agent_link(app, name, q, ws)
+    agent_link(app, who, name, q, ws)
 }
 
 /// The same for the chat space: its agents are Pi without tools (`agent::chat_flags`).
 async fn chat_socket(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Query(q): Query<ChatQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    agent_link(app, CHAT.to_string(), q, ws)
+    let space = who.chats();
+    agent_link(app, who, space, q, ws)
 }
 
 /// A page's socket on the agents of a project or of the chat space: the caller has checked which.
-fn agent_link(app: Arc<App>, name: String, q: ChatQuery, ws: WebSocketUpgrade) -> Response {
+fn agent_link(
+    app: Arc<App>,
+    who: Arc<Person>,
+    name: String,
+    q: ChatQuery,
+    ws: WebSocketUpgrade,
+) -> Response {
     ws.on_upgrade(move |socket| async move {
         let (mut tx, mut rx) = socket.split();
         let first = match q.chat.as_deref().filter(|c| !c.is_empty()) {
@@ -1559,8 +1943,11 @@ fn agent_link(app: Arc<App>, name: String, q: ChatQuery, ws: WebSocketUpgrade) -
         for line in hello {
             open = open && tx.send(Message::Text(line.into())).await.is_ok();
         }
+        // Somebody may lose the account, or the project, while the page is open.
+        let mut check = tokio::time::interval(std::time::Duration::from_secs(5));
         while open {
             tokio::select! {
+                _ = check.tick() => if !accounts::still(&app, &who, Some(&name)) { break },
                 ev = next_event(&mut seat) => match ev {
                     Ok(line) => {
                         let exited = agent::is_exit_status(&line);
@@ -1636,16 +2023,17 @@ fn agent_link(app: Arc<App>, name: String, q: ChatQuery, ws: WebSocketUpgrade) -
 
 async fn terminal_socket(
     State(app): State<Arc<App>>,
+    Extension(who): Who,
     Path(name): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Some(no) = refused(&app, Permission::Terminal) {
+    if let Some(no) = refused(&app, &who, Permission::Terminal) {
         return no;
     }
     if let Err(e) = app.store.project_dir(&name) {
         return io_error(e);
     }
-    ws.on_upgrade(move |socket| terminal::serve(app, name, socket))
+    ws.on_upgrade(move |socket| terminal::serve(app, who, name, socket))
 }
 
 #[cfg(test)]

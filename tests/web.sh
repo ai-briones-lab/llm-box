@@ -254,5 +254,23 @@ check 'the server is told of each' '--copy http://127.0.0.1:9941 --copy http://1
   printf '[Service]\nExecStart=/x --router http://127.0.0.1:9931 --copy http://127.0.0.1:9947 --image i\nRestart=no\n' > "$UNIT"; cmd_copies; cmd_copies)
 check 'an installed page is told again, once each' 'ExecStart=/x --router http://127.0.0.1:9931 --image i --copy http://127.0.0.1:9941 --copy http://127.0.0.1:9942' "$(grep ExecStart "$t/page.service")"
 
+# The accounts, with a stand-in for the server's commands.
+user_env() {
+  BIN=/bin/true STATE=$t/user-state
+  as_user() { shift 3; echo "$*" >> "$t/user-calls"; case $1 in accounts) printf 'andres\tadmin\t-\nMaría\tmember\t1f2e\n' ;; remove-account) [ "$2" != andres ] ;; esac; }
+}
+check 'the accounts are listed in plain words' 'Who may sign in to the page:|  andres admin (looks after the box)|  María member' \
+  "$( (user_env; cmd_user) | sed 's/\([^ ]\)  */\1 /g' | head -3 | paste -sd'|')"
+: > "$t/user-calls"; (user_env; cmd_user admin María on; cmd_user admin María off; cmd_user remove María) > "$t/user-out"
+check 'a role and a removal go to the server' 'account-role María admin|account-role María member|remove-account María' "$(paste -sd'|' "$t/user-calls")"
+check 'removing says that nothing is deleted' 1 "$(grep -c 'Nothing of theirs is deleted' "$t/user-out")"
+check 'what the server refuses is a failure' 'web.sh failed: nothing is changed (see above)' "$( (user_env; cmd_user remove andres) 2>&1)"
+for bad in 'add' 'add --admin' 'add a b' 'admin María' 'admin María yes' 'remove' 'password' 'password nobody' 'list all' 'delete María'; do
+  : > "$t/user-calls"
+  # shellcheck disable=SC2086  # the words of the command
+  check "'user $bad' is refused and changes nothing" 'failed 0' \
+    "$(said=$( (user_env; cmd_user $bad) 2>&1 </dev/null); [[ $said = 'web.sh failed: '* ]] && echo -n 'failed '; grep -vc '^accounts' "$t/user-calls")"
+done
+
 echo "web tests: $passed passed, $failed failed"
 [ $failed = 0 ]

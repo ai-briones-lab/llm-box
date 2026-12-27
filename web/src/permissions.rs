@@ -58,6 +58,8 @@ permissions! {
 #[derive(Debug, Default, PartialEq)]
 pub struct Read {
     off: Vec<Permission>,
+    /// Only for those who look after the box (`accounts`).
+    admins: Vec<Permission>,
     /// Something in the file was not understood: nothing a permission guards is allowed.
     all_off: bool,
     /// What is wrong in the file, for the server's log.
@@ -67,6 +69,10 @@ pub struct Read {
 impl Read {
     pub fn allows(&self, p: Permission) -> bool {
         !self.all_off && !self.off.contains(&p)
+    }
+
+    pub fn allows_to(&self, p: Permission, admin: bool) -> bool {
+        self.allows(p) && (admin || !self.admins.contains(&p))
     }
 
     fn unreadable(problem: String) -> Read {
@@ -98,10 +104,14 @@ pub fn parse(text: &str) -> Read {
         match known {
             Some((p, "on")) => on.push(p),
             Some((p, "off")) => read.off.push(p),
+            // What the chats can do is asked for the box, not for a person.
+            Some((p, "admins")) if !matches!(p, Permission::Search | Permission::ChatCode) => {
+                read.admins.push(p);
+            }
             Some((p, value)) => {
                 read.off.push(p);
                 read.problems.push(format!(
-                    "line {}: '{value}' is neither on nor off: {} is off",
+                    "line {}: '{value}' is neither on nor off, nor admins where that is possible: {} is off",
                     n + 1,
                     p.name()
                 ));
@@ -115,7 +125,7 @@ pub fn parse(text: &str) -> Read {
             }
         }
     }
-    for p in on {
+    for p in on.into_iter().chain(read.admins.clone()) {
         if read.off.contains(&p) {
             read.problems
                 .push(format!("{} is given more than once: it is off", p.name()));
@@ -188,6 +198,15 @@ mod tests {
             ["internet", "delete"]
         );
         assert!(parse("internet = off\n").problems.is_empty());
+    }
+
+    #[test]
+    fn some_are_for_admins_only() {
+        let read = parse("model = admins\nsearch = admins\nmodel = on\n");
+        assert!(read.allows(Model) && read.allows_to(Model, true) && !read.allows_to(Model, false));
+        assert!(read.allows_to(Delete, false));
+        assert!(!read.allows_to(Search, true) && read.problems.len() == 1);
+        assert!(!parse("model = admins\nmodel = off\n").allows_to(Model, true));
     }
 
     #[test]

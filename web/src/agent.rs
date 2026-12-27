@@ -22,7 +22,7 @@ use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
 };
 
-use crate::{App, chatfiles, history, llama, projects::CHAT, search, sessions};
+use crate::{App, chatfiles, history, llama, projects::is_chat, search, sessions};
 
 /// What a page may ask Pi. Anything else (bash, extension UI answers, session files) is refused;
 /// the model is the box's, changed through PUT /api/model.
@@ -88,7 +88,7 @@ pub const MAX_CHATS: usize = 4;
 
 /// The conversations of a space that may be open, and those that may be at work.
 pub fn most(app: &App, space: &str) -> (usize, usize) {
-    if space == CHAT {
+    if is_chat(space) {
         (
             app.people.open(),
             app.people.working().max(app.working_chats),
@@ -132,7 +132,7 @@ pub fn chat_flags(tools: Option<Vec<String>>) -> Vec<String> {
 /// "One conversation of this project is", "3 chats are": the start of what is said about
 /// the conversations of a space that are open or at work.
 fn conversations(space: &str, n: usize) -> String {
-    match (space == CHAT, n) {
+    match (is_chat(space), n) {
         (true, 1) => "One chat is".to_string(),
         (true, n) => format!("{n} chats are"),
         (false, 1) => "One conversation of this project is".to_string(),
@@ -356,7 +356,7 @@ impl Agent {
     /// Checks a page's command and queues it for Pi. The error is for that page only.
     pub async fn send(&self, text: &str) -> Result<(), String> {
         let mut v = check(text, &self.sessions_dir)?;
-        if self.project == CHAT {
+        if is_chat(&self.project) {
             self.web.user_wrote(&v);
             // A message that does not say so has no files and no code.
             if v["type"] == "prompt" {
@@ -524,7 +524,7 @@ impl Agent {
     }
 
     /// Nobody looks at it and it does nothing: it can take another conversation, or go.
-    fn spare(&self) -> bool {
+    pub fn spare(&self) -> bool {
         !self.working() && self.events.receiver_count() == 0
     }
 
@@ -754,6 +754,19 @@ pub struct Agents {
     running: Mutex<HashMap<String, Vec<Arc<Agent>>>>,
 }
 
+/// The agents that count for the limits of a space: its own, and for a chat those of all
+/// chats, which share what the box gives them.
+fn counted<'a>(
+    map: &'a HashMap<String, Vec<Arc<Agent>>>,
+    space: &str,
+) -> impl Iterator<Item = &'a Arc<Agent>> {
+    let chat = is_chat(space);
+    let space = space.to_string();
+    map.iter()
+        .filter(move |(name, _)| **name == space || chat && is_chat(name))
+        .flat_map(|(_, seats)| seats)
+}
+
 impl Agents {
     /// The project's agent, started if none is running: its first one, on the most recent
     /// conversation.
@@ -784,7 +797,7 @@ impl Agents {
         let mut map = self.running.lock().unwrap();
         // A chat's Pi started before the online search, or files and code, was turned on (or
         // off) is of no use any more once it rests: the conversation opens in a new one.
-        if project == CHAT {
+        if is_chat(project) {
             let offered = (search::offered(app), chatfiles::offered(app));
             if let Some(seats) = map.get_mut(project) {
                 seats.retain(|a| {
@@ -813,7 +826,21 @@ impl Agents {
             return Ok(a.clone());
         }
         let (open, _) = most(app, project);
-        if seats.len() >= open {
+        if is_chat(project) && counted(&map, project).count() >= open {
+            // The place of another person's chat that nobody looks at and that does nothing.
+            let idle = map
+                .iter()
+                .filter(|(name, _)| is_chat(name) && *name != project)
+                .flat_map(|(name, seats)| seats.iter().map(move |a| (name.clone(), a.clone())))
+                .find(|(_, a)| a.spare());
+            if let Some((name, a)) = idle {
+                if let Some(seats) = map.get_mut(&name) {
+                    seats.retain(|s| !Arc::ptr_eq(s, &a));
+                }
+                a.kill.notify_one();
+            }
+        }
+        if counted(&map, project).count() >= open {
             return Err(format!(
                 "{} open or at work, the most at a time: close one in another window, or wait until one has finished.",
                 conversations(project, open)
@@ -867,13 +894,13 @@ impl Agents {
             claimed: Mutex::new(None),
             web: search::Conversation::new(
                 search::seen_dir(&app.store.state_dir(project)),
-                project == CHAT && search::offered(app),
+                is_chat(project) && search::offered(app),
                 match &start {
                     Start::Session(f) => Some(f.as_str()),
                     _ => None,
                 },
             ),
-            files_loaded: project == CHAT && chatfiles::offered(app),
+            files_loaded: is_chat(project) && chatfiles::offered(app),
             files_on: AtomicBool::new(false),
         });
         map.entry(project.to_string())
@@ -916,10 +943,7 @@ impl Agents {
         if agent.busy() {
             return Ok(());
         }
-        let others = map
-            .get(project)
-            .into_iter()
-            .flatten()
+        let others = counted(&map, project)
             .filter(|a| !Arc::ptr_eq(a, agent) && a.working())
             .count();
         if others >= most(app, project).1 {
@@ -937,7 +961,10 @@ impl Agents {
     /// that is looked at is told why, and starts it again when the person comes back to it.
     pub fn sweep(&self, idle: Duration) {
         let mut map = self.running.lock().unwrap();
-        for seats in map.values_mut() {
+        for (space, seats) in map.iter_mut() {
+            // The last one of a project stays; of a person's chats too, but only when they are
+            // the box's first, or many people would each keep one.
+            let last = usize::from(!is_chat(space) || space == crate::projects::CHAT);
             let mut old: Vec<Arc<Agent>> = seats
                 .iter()
                 .filter(|a| !a.working() && a.last_used.lock().unwrap().elapsed() >= idle)
@@ -945,7 +972,7 @@ impl Agents {
                 .collect();
             old.sort_by_key(|a| a.events.receiver_count());
             for a in old {
-                if seats.len() < 2 {
+                if seats.len() <= last || last == 0 && seats.len() == 1 && !a.spare() {
                     break;
                 }
                 seats.retain(|s| !Arc::ptr_eq(s, &a));
@@ -1096,7 +1123,8 @@ async fn run_pi(
         ("PI_CODING_AGENT_DIR".to_string(), agent_dir.clone()),
         ("PI_OFFLINE".to_string(), "1".to_string()),
     ];
-    if project == CHAT {
+    if is_chat(project) {
+        search::serve(app, project)?;
         let tools = if agent.web.loaded || agent.files_loaded {
             let o = search::pi_options(
                 &app.store.agent_dir(project),

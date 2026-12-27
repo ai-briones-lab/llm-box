@@ -52,6 +52,7 @@ use tokio::{io::AsyncReadExt, process::Command, sync::Notify};
 
 use crate::{
     App,
+    accounts::{self, Person},
     agent::Agent,
     limits::Limits,
     llama,
@@ -748,7 +749,7 @@ pub async fn tidy(app: &Arc<App>, first: bool) {
     } else {
         app.chatfiles.boxes.sweep(&app.runtime, BOX_IDLE).await;
     }
-    let sessions = app.store.agent_dir(CHAT).join("sessions");
+    let spaces = accounts::chat_spaces(&app.store);
     let Ok(list) = std::fs::read_dir(root(&app.store)) else {
         return;
     };
@@ -763,7 +764,11 @@ pub async fn tidy(app: &Arc<App>, first: bool) {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age >= ORPHAN_AGE);
-        if old && !sessions.join(&file).exists() && app.agents.holder(CHAT, &file).is_none() {
+        let somebodys = spaces.iter().any(|space| {
+            let sessions = app.store.agent_dir(space).join("sessions");
+            sessions.join(&file).exists() || app.agents.holder(space, &file).is_some()
+        });
+        if old && !somebodys {
             let _ = app.runtime.remove_tree(&e.path()).await;
         }
     }
@@ -1825,15 +1830,15 @@ fn no_chat() -> Response {
 
 /// The chat a page names, when it is one: a conversation on the disk, or one an agent holds
 /// (a new chat is not written before its first answer).
-fn known_chat<'a>(app: &App, file: &'a str) -> Option<&'a str> {
+fn known_chat<'a>(app: &App, space: &str, file: &'a str) -> Option<&'a str> {
     let id = chat_id(file)?;
     let on_disk = app
         .store
-        .agent_dir(CHAT)
+        .agent_dir(space)
         .join("sessions")
         .join(file)
         .is_file();
-    (on_disk || app.agents.holder(CHAT, file).is_some()).then_some(id)
+    (on_disk || app.agents.holder(space, file).is_some()).then_some(id)
 }
 
 fn view_key(id: &str) -> String {
@@ -1841,8 +1846,8 @@ fn view_key(id: &str) -> String {
 }
 
 /// `GET /api/chat/files/CHAT`: what the chat's folder holds, and where its files are served.
-pub async fn list(app: Arc<App>, file: String) -> Response {
-    let Some(id) = known_chat(&app, &file).map(String::from) else {
+pub async fn list(app: Arc<App>, space: &str, file: String) -> Response {
+    let Some(id) = known_chat(&app, space, &file).map(String::from) else {
         return no_chat();
     };
     let store = app.store.clone();
@@ -1891,15 +1896,17 @@ pub fn upload_name(name: &str) -> Result<&str, String> {
 /// `uploads/NAME` in the chat's folder, under another name when that one is taken.
 pub async fn upload(
     app: Arc<App>,
+    who: &Person,
     file: String,
     name: String,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Some(no) = crate::refused(&app, Permission::ChatCode) {
+    let space = &who.chats();
+    if let Some(no) = crate::refused(&app, who, Permission::ChatCode) {
         return no;
     }
-    let Some(id) = known_chat(&app, &file).map(String::from) else {
+    let Some(id) = known_chat(&app, space, &file).map(String::from) else {
         return no_chat();
     };
     let name = match upload_name(&name) {
@@ -2016,8 +2023,8 @@ pub async fn upload(
 }
 
 /// `DELETE /api/chat/files/CHAT/file?path=PATH`: removes one file of the chat's folder.
-pub async fn delete(app: Arc<App>, file: String, path: String) -> Response {
-    let Some(id) = known_chat(&app, &file) else {
+pub async fn delete(app: Arc<App>, space: &str, file: String, path: String) -> Response {
+    let Some(id) = known_chat(&app, space, &file) else {
         return no_chat();
     };
     let done = Folder::open(&app.store, id, false).and_then(|f| f.remove(&path));
@@ -2039,8 +2046,8 @@ fn now() -> u64 {
 
 /// `GET /api/chat/files/CHAT/archive`: the chat's folder as one `.tar.gz`, written while it
 /// is sent (as a project's backup is). Links are kept as links, never followed.
-pub async fn archive(app: Arc<App>, file: String) -> Response {
-    let Some(id) = known_chat(&app, &file) else {
+pub async fn archive(app: Arc<App>, space: &str, file: String) -> Response {
+    let Some(id) = known_chat(&app, space, &file) else {
         return no_chat();
     };
     let dir = chat_dir(&app.store, id);

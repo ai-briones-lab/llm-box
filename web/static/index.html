@@ -75,6 +75,7 @@
     <nav class="side-scroll chat-only" id="chat-list" aria-label="Chats"></nav>
     <div class="side-foot">
       <span class="pip" id="box-pip" aria-hidden="true"></span><span id="box-state">Connecting to the box…</span>
+      <button type="button" class="ghost me-btn" id="me-btn" hidden aria-haspopup="dialog" title="Your account"><span id="me-name"></span></button>
     </div>
   </aside>
   <button type="button" class="drawer-scrim" id="drawer-scrim" aria-label="Close the menu" tabindex="-1"></button>
@@ -356,7 +357,13 @@
         </div>
       </section>
 
-      <section class="set danger only-existing" data-perm="delete">
+      <section class="set only-existing" id="opt-share-set" hidden>
+        <h3 id="opt-share-label">Who sees it</h3>
+        <p class="hint" id="opt-share-hint"></p>
+        <div id="opt-share-list" class="share-list" role="group" aria-labelledby="opt-share-label"></div>
+      </section>
+
+      <section class="set danger only-existing" id="opt-delete-set" data-perm="delete">
         <div class="line">
           <div class="txt"><h3>Delete the project</h3><p class="hint">Its files, its conversations and its container, for good.</p></div>
           <button type="button" class="btn danger" id="opt-delete" aria-expanded="false" aria-controls="opt-delete-confirm">Delete…</button>
@@ -393,12 +400,43 @@
   </form>
 </div>
 
+<!-- The person who is signed in -->
+<div class="scrim" id="me" hidden>
+  <form class="dialog" id="me-form" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="me-title" novalidate>
+    <div class="dlg-head">
+      <h2 id="me-title"></h2>
+      <button type="button" class="ghost" id="me-close" aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="dlg-body">
+      <section class="set">
+        <h3>Your account</h3>
+        <p class="hint">Your chats are yours alone. A project you make is yours too, until you share it in its options.</p>
+        <p class="hint" id="me-role" hidden></p>
+      </section>
+      <section class="set">
+        <h3>A new password</h3>
+        <div class="me-fields">
+          <label>The one you have now<input id="me-old" class="field" type="password" autocomplete="current-password"></label>
+          <label>The new one<input id="me-new" class="field" type="password" autocomplete="new-password"></label>
+          <label>The new one again<input id="me-again" class="field" type="password" autocomplete="new-password"></label>
+        </div>
+        <p id="me-said" role="status" hidden></p>
+      </section>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn" id="me-out">Sign out</button>
+      <button type="submit" class="btn primary" id="me-save">Change the password</button>
+    </div>
+  </form>
+</div>
+
 <script src="/static/xterm.js"></script>
 <script src="/static/addon-fit.js"></script>
 <script src="/static/markdown-it.min.js"></script>
 <script src="/static/purify.min.js"></script>
 <script src="/static/history.js"></script>
 <script src="/static/notify.js"></script>
+<script src="/static/people.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

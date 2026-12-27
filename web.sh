@@ -9,6 +9,7 @@
 #   sudo ./web.sh --local-only [--listen ADDRESS]...   only 127.0.0.1 (SSH) and the ADDRESSes
 #   sudo ./web.sh app [remove]             the page in a window of its own, on this computer's desktop
 #   sudo ./web.sh password                 set the page's name and password (signs everyone out)
+#   sudo ./web.sh user [add|password|admin|remove NAME]   the accounts, one for each person
 #   sudo ./web.sh key                      the server's own key (for scripts on the box)
 #   sudo ./web.sh firewall                 rewrite the firewall table of an installed page (install.sh does)
 #   sudo ./web.sh search on|off|status     online search in the chats: a search engine in a container (off unless turned on)
@@ -19,8 +20,8 @@
 # cargo (to build the server); a user 'llmbox' without login or sudo who runs the page and the
 # containers (rootless Podman); the service llm-box-web on port 9932 of every address, which
 # the firewall opens to private addresses only (home network, VPN), never to the Internet; port
-# 80 sent to it when nothing else uses port 80; one account (a name and a password) shared by
-# everyone. The connection is not encrypted: fine on your own network, not on one you do not
+# 80 sent to it when nothing else uses port 80; one account (a name and a password), and more when
+# you add them (each has their own chats and projects). The connection is not encrypted: fine on your own network, not on one you do not
 # trust. The same firewall table keeps the user llmbox, and so every container, off the local
 # network: a project with Internet reaches the outside only, and the local addresses it was given
 # on the page (an ADDRESS:PORT each, when the permission 'addresses' is on): a helper of root,
@@ -660,15 +661,9 @@ cmd_search() {
   esac
 }
 
-# Asks for a name and a password (twice), and has the server save them as user llmbox.
-cmd_password() {
-  [ -x $BIN ] || fail 'the page is not installed: sudo ./web.sh'
-  [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
-  local old name pw pw2
-  old=$(cut -f1 $STATE/account 2>/dev/null || true)
-  read -rp "Name${old:+ [$old]}: " name
-  name=${name:-$old}
-  [ -n "$name" ] || fail 'a name is needed'
+# ask_password -> the password typed twice, in pw (of the caller).
+ask_password() {
+  local pw2
   while :; do
     read -rsp 'Password (8 characters or more): ' pw; echo
     [ ${#pw} -ge 8 ] || { echo 'Too short.'; continue; }
@@ -676,9 +671,66 @@ cmd_password() {
     [ "$pw" = "$pw2" ] && break
     echo 'Not the same, again.'
   done
+}
+
+# Asks for a name and a password (twice), and has the server save them as user llmbox.
+cmd_password() {
+  [ -x $BIN ] || fail 'the page is not installed: sudo ./web.sh'
+  [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
+  local old name pw
+  old=$(cut -f1 $STATE/account 2>/dev/null || true)
+  read -rp "Name${old:+ [$old]}: " name
+  name=${name:-$old}
+  [ -n "$name" ] || fail 'a name is needed'
+  ask_password
   printf '%s\n%s\n' "$name" "$pw" | as_user $BIN --state $STATE set-account ||
     fail 'the password was not saved (see above)'
-  echo "Saved. Everyone types: $name and this password. Those signed in before must sign in again."
+  echo "Saved. To open the page, type: $name and this password. Who was signed in with this account must sign in again."
+}
+
+# accounts -> "NAME<tab>admin|member<tab>ID" for each account.
+accounts() { as_user $BIN --state $STATE accounts; }
+
+# The accounts of the page, one for each person. The server's own commands write them.
+cmd_user() {
+  local what=${1:-list} name=${2:-} pw n role
+  [ -x $BIN ] || fail 'the page is not installed: sudo ./web.sh'
+  case $what in
+    list)
+      [ $# -le 1 ] || fail 'user list takes nothing more'
+      n=$(accounts) || fail 'the accounts cannot be read (see above)'
+      [ -n "$n" ] || { echo 'No account yet: sudo llm-box password'; return 0; }
+      echo 'Who may sign in to the page:'
+      while IFS=$'\t' read -r name role _; do
+        printf '  %-20s %s\n' "$name" "$([ "$role" = admin ] && echo 'admin (looks after the box)' || echo member)"
+      done <<<"$n"
+      echo 'One more: sudo llm-box user add NAME' ;;
+    add)
+      case $#:${3:-} in 2:|3:--admin) ;; *) fail 'say: llm-box user add NAME, or llm-box user add NAME --admin' ;; esac
+      [ -n "$name" ] && [ "${name#-}" = "$name" ] || fail "'$name' is not a name"
+      [ -n "$(accounts)" ] || fail 'set the first account before: sudo llm-box password'
+      [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
+      ask_password
+      printf '%s\n%s\n' "$name" "$pw" | as_user $BIN --state $STATE add-account ${3:+--admin} || fail 'the account was not made (see above)'
+      echo "Saved: $name can sign in, and may change this password on the page (the name, at the foot of the list)." ;;
+    password)
+      [ $# = 2 ] || fail 'say whose: llm-box user password NAME'
+      accounts | cut -f1 | grep -qixF -- "$name" || fail "there is no account '$name': llm-box user"
+      [ -t 0 ] || fail 'run it in a terminal: it asks for the password'
+      ask_password
+      printf '%s\n%s\n' "$name" "$pw" | as_user $BIN --state $STATE account-password || fail 'the password was not saved (see above)'
+      echo "Saved. Where $name was signed in, it is signed out." ;;
+    admin)
+      case $#:${3:-} in 3:on) role="admin" ;; 3:off) role=member ;; *) fail 'say: llm-box user admin NAME on, or llm-box user admin NAME off' ;; esac
+      as_user $BIN --state $STATE account-role "$name" $role || fail 'nothing is changed (see above)'
+      echo "$name is $([ $role = admin ] && echo 'an admin: may do what is kept for admins (llm-box permissions)' || echo 'no admin any more')." ;;
+    remove)
+      [ $# = 2 ] || fail 'say who: llm-box user remove NAME'
+      as_user $BIN --state $STATE remove-account "$name" || fail 'nothing is changed (see above)'
+      echo "$name can no longer sign in, and is signed out. Nothing of theirs is deleted: the chats stay in"
+      echo "$PROJECTS, and an admin sees the projects on the page, to share or delete them." ;;
+    *) fail "user takes list, add, password, admin or remove, got '$what'" ;;
+  esac
 }
 
 # app_entry -> the app's line in the applications menu.
@@ -762,6 +814,7 @@ main() {
     key) cmd_key ;;
     app) shift; cmd_app "$@" ;;
     password) cmd_password ;;
+    user) shift; cmd_user "$@" ;;
     firewall) cmd_firewall ;;
     copies) cmd_copies ;;
     search) shift; cmd_search "$@" ;;

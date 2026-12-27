@@ -605,6 +605,8 @@ async fn files_and_the_preview_view() {
     assert_eq!(h["referrer-policy"], "no-referrer");
     let (s, h, _) = call(&e.app, get(&format!("{base}app/style.css?_=123"), None)).await;
     assert_eq!(s, StatusCode::OK);
+    // The page's origin is its own, so its modules, data and textures need this to load.
+    assert_eq!(h["access-control-allow-origin"], "*");
     assert!(h["content-type"].to_str().unwrap().starts_with("text/css"));
 
     assert_eq!(
@@ -617,6 +619,9 @@ async fn files_and_the_preview_view() {
             .0,
         StatusCode::NOT_FOUND
     );
+    // Only the preview's files: the API stays closed to other sites.
+    let (_, h, _) = call(&e.app, get("/api/projects/site/view", Some(&e.key))).await;
+    assert!(h.get("access-control-allow-origin").is_none());
     let wrong = base.replacen("/view/", "/view/0", 1);
     assert_eq!(
         call(&e.app, get(&format!("{wrong}app/"), None)).await.0,

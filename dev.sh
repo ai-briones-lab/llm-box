@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Only in the dev version: what the way back to the normal version needs, and the way in again.
+# "llm-box update" runs it.
+#   dev.sh leave    before llm-box update --stable: says what changes, asks, and prepares it
+#   dev.sh arrive   after an update to, or of, the dev version: takes back what "leave" put aside
+# The normal version knows one account and no encryption. A list of several accounts it cannot
+# read, and a permission it does not know turns every permission off: "leave" takes care of both.
+set -euo pipefail
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/web.sh"
+
+ASIDE=$STATE/accounts-of-dev  # the accounts but the first, while the normal version is installed
+NEW_PERMISSIONS='mail'        # what only the dev version knows
+
+# write_as_page FILE: stdin into a file of the page's user that nobody else can read.
+write_as_page() { as_user bash -c 'umask 077; cat > "$1.new" && mv "$1.new" "$1"' _ "$1"; }
+
+# first_account, other_accounts: lines of the account file. The first has no id, or "-".
+first_account() { awk -F'\t' -v OFS='\t' 'NF == 5 || $6 == "-" { print $1, $2, $3, $4, $5; exit }' "$STATE/account" 2>/dev/null; }
+other_accounts() { awk -F'\t' 'NF == 7 && $6 != "-"' "$STATE/account" 2>/dev/null; }
+
+asks() { [ -t 0 ]; }
+
+leave() {
+  [ -x "$BIN" ] || return 0
+  local others n answer='' line
+  others=$(other_accounts); n=$(grep -c . <<<"$others" || true)
+  echo 'Back to the normal version. Projects, chats, models and settings stay on the box. What changes:'
+  if [ "$n" -gt 0 ]; then
+    echo "  - only the first account ($(first_account | cut -f1)) can sign in, and it sees ALL projects, also those the"
+    echo "    others kept to themselves. The other accounts ($(cut -f1 <<<"$others" | paste -sd, - | sed 's/,/, /g')) and their chats are put"
+    echo '    aside: a later llm-box update --dev brings them back. A project whose options you change'
+    echo '    in between belongs to the first account then.'
+  fi
+  ! https_is_on || echo '  - the encrypted connection goes off: the page is at its http address again'
+  [ ! -d "$STATE/mail" ] || echo '  - mail is gone from the page; the connected mailboxes come back with the dev version'
+  echo '  - the commands of the dev version go (user, https, mail, nextcloud); what they saved stays'
+  asks || { echo 'Run it in a terminal: it asks before it goes on.' >&2; return 1; }
+  read -rp 'Go on? Type yes: ' answer
+  [ "$answer" = yes ] || return 1
+  ! https_is_on || cmd_https off
+  if [ "$n" -gt 0 ] || awk -F'\t' 'NF == 7 { f = 1 } END { exit !f }' "$STATE/account" 2>/dev/null; then
+    line=$(first_account)
+    [ -n "$line" ] || { echo 'The first account was not found: nothing is changed. Set it with: sudo llm-box password' >&2; return 1; }
+    [ "$n" = 0 ] || printf '%s\n' "$others" | write_as_page "$ASIDE"
+    printf '%s\n' "$line" | write_as_page "$STATE/account"
+  fi
+  if [ -e "$PERM_FILE" ]; then
+    # The one account left looks after the box: what was for admins is for it.
+    sed -i -E "/^[[:blank:]]*($NEW_PERMISSIONS)[[:blank:]]*=/d; s/=[[:blank:]]*admins[[:blank:]]*\$/= on/" "$PERM_FILE"
+  fi
+  rm -f "$LIB/mail" "$LIB/nextcloud"
+}
+
+arrive() {
+  [ -x "$BIN" ] && [ -e "$ASIDE" ] || return 0
+  { cat "$STATE/account"
+    awk -F'\t' 'NR == FNR { seen[tolower($1)] = seen[$6] = 1; next } !(tolower($1) in seen) && !($6 in seen)' "$STATE/account" "$ASIDE"
+  } | write_as_page "$STATE/account"
+  rm -f "$ASIDE"
+  echo "The accounts of the dev version are back: llm-box user. Encryption is $(https_is_on && echo on || echo 'off until you turn it on: llm-box https on')."
+}
+
+LIB=${LIB_DIR:-/usr/local/lib/llm-box}
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  [ "$(id -u)" = 0 ] || { echo 'run as root: llm-box update runs this' >&2; exit 1; }
+  case ${1:-} in leave) leave ;; arrive) arrive ;; *) echo 'dev.sh leave or dev.sh arrive' >&2; exit 1 ;; esac
+fi

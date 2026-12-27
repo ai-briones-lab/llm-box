@@ -336,6 +336,7 @@ check 'the helper for the projects'"'"' local addresses refuses what it should' 
 check 'a mail is read and answered in a draft, and nothing can be sent' 1 "$(bash tests/mail.sh 2>&1 | tail -1 | grep -c '^mail tests: ok')"
 check 'uninstall.sh removes what it says and nothing else' '0 failed' "$(bash tests/uninstall.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'the certificate of the encrypted page is made, renewed and held to the box' 'web-certificate tests: 14 passed, 0 failed' "$(bash tests/web-certificate.sh 2>&1 | tail -1)"
+check 'the way from the dev version to the normal one, and back' 'dev tests: 16 passed, 0 failed' "$(bash tests/dev.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'Word, Excel and LibreOffice files are read, made and changed (or there is no image here to try it in)' 1 \
   "$(bash tests/office.sh 2>&1 | tail -1 | grep -cE '^office tests: (ok|not run)')"

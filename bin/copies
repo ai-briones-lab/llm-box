@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# llm-box copies: on a box with several NVIDIA cards, one copy of the model on each of them, and
+# llm-box copies: on a box with several graphics cards, one copy of the model on each of them, and
 # the page shares the conversations among them. Each copy is a service of its own, as
 # llama.service is, on a card and a port of its own (9941 for the second card, 9942 for the third...).
-# Without this, llama.cpp spreads one model over all the cards: room for a larger model, but
-# not faster, and one answer after the other.
+# Without this, llama.cpp spreads one model over all the NVIDIA cards: room for a larger model, but
+# not faster, and one answer after the other. Of several Vulkan cards (Radeon, Arc) it uses the one
+# that install.sh wrote to models.ini.
 set -euo pipefail
 
 CONF_DIR=${CONF_DIR:-/etc/llm-box}
@@ -22,17 +23,62 @@ CHECKOUT=''
 
 fail() { echo "llm-box: $*" >&2; exit 1; }
 
-# cards -> "NAME, MEMORY" of each NVIDIA card, one a line.
-cards() { nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || true; }
-ports() { grep -xE '994[1-9]' "$FILE" 2>/dev/null || true; }
+# How llama.cpp reaches the cards: cuda, vulkan or cpu.
+backend() { cat "$LLAMA_ROOT/current/.backend" 2>/dev/null || true; }
 
-# copy_unit -> the unit of a copy, made from the main one, so that both stay the same but for
-# the card and the port. Instance 1 has the second card (they count from 0).
+# cards -> "DEVICE|NAME, MEMORY" of each card a copy can have, one a line. DEVICE is the number of
+# an NVIDIA card, or the name llama.cpp gives a Vulkan card.
+cards() {
+  if [ "$(backend)" = vulkan ]; then
+    "$LLAMA_ROOT/current/llama-server" -lv 5 --list-devices 2>&1 | vulkan_cards || true
+  else
+    nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | awk '{print NR - 1 "|" $0}' || true
+  fi
+}
+
+# vulkan_cards: reads what 'llama-server -lv 5 --list-devices' says and leaves out the graphics chip
+# of the processor, which has no memory of its own ("uma: 1"): a copy on it would be slow.
+vulkan_cards() {
+  awk '/ggml_vulkan: [0-9]+ = .*\| uma: 1 / { sub(/.*ggml_vulkan: /, ""); chip["Vulkan" $1] = 1 }
+       /^ +Vulkan[0-9]+: / {
+         name = $1; sub(/:$/, "", name)
+         if (/llvmpipe/ || (/Intel/ && !/Arc/)) next
+         mem = ""; if (match($0, / \([0-9]+ MiB, /)) { mem = ", " substr($0, RSTART + 2, RLENGTH - 4); $0 = substr($0, 1, RSTART - 1) }
+         sub(/^ +Vulkan[0-9]+: /, ""); order[++n] = name; line[name] = name "|" $0 mem
+       }
+       END { for (i = 1; i <= n; i++) if (!(order[i] in chip)) print line[order[i]] }'
+}
+
+ports() { grep -xE '994[1-9]' "$FILE" 2>/dev/null || true; }
+# devices -> the Vulkan card of the main service and of each copy, one a line; nothing with NVIDIA.
+devices() { sed -n 's/^# Vulkan cards: //p' "$FILE" 2>/dev/null | tr ' ' '\n'; }
+
+# copy_unit [VULKAN CARD] -> the unit of a copy, made from the main one, so that both stay the same
+# but for the card and the port. With NVIDIA instance 1 has the second card (they count from 0).
 copy_unit() {
+  local card='/^\[Service\]/a Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=%i'
+  # On the command line: there it counts more than a "device" in models.ini.
+  [ -z "${1:-}" ] || card="/^ExecStart=/ s/\$/ --device $1/"
   sed -E -e '1i # Written by llm-box copies from llama.service, removed by llm-box copies off.' \
     -e 's/^Description=.*/Description=llama.cpp router, a copy on card %i (127.0.0.1:994%i only)/' \
-    -e '/^ExecStart=/ s/--port [0-9]+/--port 994%i/' \
-    -e '/^\[Service\]/a Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=%i' "$MAIN"
+    -e '/^ExecStart=/ s/--port [0-9]+/--port 994%i/' -e "$card" "$MAIN"
+}
+
+# write_units: the units of the copies and the card of the main service, from $FILE. NVIDIA cards
+# have one unit for all copies; the name of a Vulkan card cannot be had from the number of the copy
+# (the processor's chip counts too), so each of those has a unit of its own.
+write_units() {
+  local cards i
+  mapfile -t cards < <(devices)
+  rm -f "$UNITS"/llama-copy@*.service
+  mkdir -p "$(dirname "$DROP")"
+  { echo '# Written by llm-box copies: the main model service keeps the first card, the copies have the others.'
+    echo '[Service]'
+    if [ "${#cards[@]}" = 0 ]; then echo 'Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0'
+    else echo 'ExecStart='; sed -n "/^ExecStart=/ s/\$/ --device ${cards[0]}/p" "$MAIN"; fi; } > "$DROP"
+  if [ "${#cards[@]}" = 0 ]; then copy_unit > "$UNIT"
+  else for ((i = 1; i < ${#cards[@]}; i++)); do copy_unit "${cards[i]}" > "$UNITS/llama-copy@$i.service"; done; fi
+  chmod 644 "$DROP" "$UNITS"/llama-copy@*.service
 }
 
 tell_the_page() {
@@ -40,18 +86,20 @@ tell_the_page() {
 }
 
 on() {
-  local n i
-  [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" = cuda ] || fail 'copies need NVIDIA cards with llama.cpp for CUDA (llm-box report says what is used)'
-  n=$(cards | grep -c . || true)
-  [ "$n" -ge 2 ] || fail "this box has $n NVIDIA card: a copy needs a card of its own"
+  local n i p list kind
+  kind=$(backend)
+  [[ $kind =~ ^(cuda|vulkan)$ ]] || fail 'copies need graphics cards, with llama.cpp for CUDA or Vulkan (llm-box report says what is used)'
+  list=$(cards); n=$(grep -c . <<<"$list" || true)
+  [ "$n" -ge 2 ] || fail "this box has $n $(card_word): a copy needs a card of its own"
   [ "$n" -le 9 ] || n=9
   grep -q '^ExecStart=.* --port [0-9]' "$MAIN" || fail "$MAIN is not as install.sh writes it: run install.sh again"
-  copy_unit > "$UNIT"
-  mkdir -p "$(dirname "$DROP")"
-  printf '# Written by llm-box copies: the main model service keeps the first card, the copies have the others.\n[Service]\nEnvironment=CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0\n' > "$DROP"
+  # Turned on again with fewer cards than before.
+  for p in $(ports); do [ "${p#994}" -lt "$n" ] || systemctl disable --now "llama-copy@${p#994}.service" || true; done
   { echo '# The ports of the further copies of the model, one a graphics card. Written by llm-box copies.'
+    [ "$kind" = cuda ] || echo "# Vulkan cards: $(head -n "$n" <<<"$list" | cut -d'|' -f1 | paste -sd' ')"
     for ((i = 1; i < n; i++)); do echo "994$i"; done; } > "$FILE"
-  chmod 644 "$UNIT" "$DROP" "$FILE"
+  chmod 644 "$FILE"
+  write_units
   systemctl daemon-reload
   systemctl restart llama.service
   for ((i = 1; i < n; i++)); do systemctl enable "llama-copy@$i.service"; systemctl restart "llama-copy@$i.service"; done
@@ -64,23 +112,38 @@ off() {
   local p
   [ -e "$FILE" ] || { echo 'There are no copies.'; return 0; }
   for p in $(ports); do systemctl disable --now "llama-copy@${p#994}.service" 2>/dev/null || true; done
-  rm -f "$UNIT" "$DROP" "$FILE"
+  rm -f "$UNITS"/llama-copy@*.service "$DROP" "$FILE"
   rmdir "$(dirname "$DROP")" 2>/dev/null || true
   systemctl daemon-reload
   systemctl restart llama.service
   tell_the_page
-  echo 'Off: one model service, which uses all the cards together.'
+  echo "Off: one model service, which uses $(without)."
 }
 
 # refresh: after an update, the copies follow what install.sh wrote for the main service.
 refresh() {
-  local p new
-  [ -e "$FILE" ] && [ -e "$UNIT" ] || return 0
-  new=$(copy_unit)
-  [ "$new" != "$(cat "$UNIT")" ] || [ "${1:-}" = restart ] || return 0
-  printf '%s\n' "$new" > "$UNIT"
+  local p kind=cuda before main
+  [ -e "$FILE" ] && [ -e "$DROP" ] || return 0
+  [ -z "$(devices)" ] || kind=vulkan
+  if [ "$(backend)" != "$kind" ]; then
+    echo "llama.cpp was for $kind and is for $(backend) now: the copies of the model are turned off (again: llm-box copies on)."
+    off; return 0
+  fi
+  main=$(cat "$DROP"); before=$(cat "$UNITS"/llama-copy@*.service 2>/dev/null || true)
+  write_units
+  if [ "$main" != "$(cat "$DROP")" ]; then systemctl daemon-reload; systemctl restart llama.service; fi
+  [ "$before" != "$(cat "$UNITS"/llama-copy@*.service)" ] || [ "${1:-}" = restart ] || return 0
   systemctl daemon-reload
   for p in $(ports); do systemctl restart "llama-copy@${p#994}.service" || true; done
+}
+
+card_word() { if [ "$(backend)" = vulkan ]; then echo 'graphics card for Vulkan'; else echo 'NVIDIA card'; fi; }
+
+# without -> what one model runs on when there are no copies.
+without() {
+  local one=''
+  [ "$(backend)" != vulkan ] || one=$(awk '/^\[/ {all = ($0 == "[*]")} all && /^device *=/ {sub(/^[^=]*= */, ""); print; exit}' "$CONF_DIR/models.ini" 2>/dev/null || true)
+  if [ -n "$one" ]; then echo "$one only (device in $CONF_DIR/models.ini)"; else echo 'all the cards together'; fi
 }
 
 # state PORT -> the model a service has loaded.
@@ -91,16 +154,21 @@ state() {
 }
 
 status() {
-  local list n p i
+  local list n p i cards
   list=$(cards); n=$(grep -c . <<<"$list" || true)
+  # Vulkan shows its cards to root and the groups video and render only.
+  if [ "$n" = 0 ] && [ "$(backend)" = vulkan ] && [ "$(id -u)" != 0 ]; then echo 'The cards cannot be read as this user: sudo llm-box copies'; fi
   if [ ! -e "$FILE" ]; then
-    if [ "$n" -lt 2 ]; then echo "No copies: this box has $n NVIDIA card. With a second one, each can hold a copy of the model, and two conversations are answered at once."
-    else echo "No copies: one model is spread over the $n cards. A copy on each answers $n conversations at once, when the model fits on one card: llm-box copies on"; fi
+    if [ "$n" -lt 2 ]; then echo "No copies: this box has $n $(card_word). With a second one, each can hold a copy of the model, and two conversations are answered at once."
+    else echo "No copies: of the $n cards one model uses $(without). A copy on each answers $n conversations at once, when the model fits on one card: llm-box copies on"; fi
     return 0
   fi
+  mapfile -t cards < <(devices)
   echo 'A copy of the model on each card:'
-  printf '  card 0  %-34s %s\n' "$(sed -n 1p <<<"$list")" "$(state 9931)"
-  for p in $(ports); do i=${p#994}; printf '  card %s  %-34s %s\n' "$i" "$(sed -n "$((i + 1))p" <<<"$list")" "$(state "$p")"; done
+  for p in 9931 $(ports); do
+    i=0; [ "$p" = 9931 ] || i=${p#994}
+    printf '  card %s  %-34s %s\n' "$i" "$(sed -n "s/^${cards[i]:-$i}|//p" <<<"$list")" "$(state "$p")"
+  done
   echo 'A copy that says failed: the model is too large for that card (journalctl -u llama-copy@1).'
 }
 

@@ -64,7 +64,7 @@ The agent
   llm-box permissions NAME on|off   allow one of them or not; applies at once
   llm-box people [N]          for how many people at the same time the chats are made (2 at
                               first); the page starts again
-  llm-box copies [on|off]     with several NVIDIA cards: a copy of the model on each, so that as
+  llm-box copies [on|off]     with several graphics cards: a copy of the model on each, so that as
                               many conversations are answered at once
   llm-box load-test [N...]    how long people wait when 1, 3, 5 and 10 (or N) ask at once
   llm-box transcribe FILE     a recording becomes a text with times, on this box alone: German,

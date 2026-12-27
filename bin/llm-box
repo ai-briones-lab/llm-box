@@ -74,6 +74,13 @@ The agent
                               searches go from your address to public search engines
   llm-box search status       whether it is on, and whether it runs
 
+Mail (a first version, for one person at the terminal)
+  llm-box mail setup          a mailbox of any provider with IMAP; its password stays on the box
+  llm-box mail brief [N]      the last mails, a line for each: what it wants
+  llm-box mail read ID        what a mail says and asks, and a draft of a reply
+  llm-box mail draft ID ["what to answer"]   the draft, into the mailbox's Drafts folder.
+                              Nothing is ever sent: you do that with your own mail program
+
 VPN (WireGuard): the box from your phone, or from outside your home
   llm-box vpn                 install it, and say how to add a device
   llm-box vpn add NAME        a new device: a QR code to scan in the WireGuard app
@@ -637,6 +644,7 @@ main() {
       need web.sh; as_root "$@"
       [ -e "$WEB_UNIT" ] || { echo 'llm-box: the web page is not installed: llm-box web' >&2; exit 1; }
       exec "$CHECKOUT/web.sh" password ;;
+    mail) shift; h=$(helper mail) || exit 1; exec "$h" "$@" ;;
     permissions) shift; cmd_permissions "$@" ;;
     people) shift; cmd_people "$@" ;;
     copies) shift; [ $# = 0 ] || as_root copies "$@"; h=$(helper copies) || exit 1; exec "$h" "$@" ;;

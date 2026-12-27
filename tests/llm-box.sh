@@ -22,7 +22,7 @@ echo VERSION_ID=13 > "$t/debian13"; echo VERSION_ID=12 > "$t/debian12"
 printf 'version = 1\n[*]\nparallel = 1\n' > "$t/models.ini"
 printf '#!/bin/bash\necho "report $*"\n' > "$t/checkout/report.sh"; chmod +x "$t/checkout/report.sh"
 export PATH="$t/bin:$PATH" EFIVARS="$t/efi" LLAMA_ROOT="$t/llama" LLM_BOX_CONF="$t/conf" \
-  LLM_BOX_INI="$t/models.ini" WEB_UNIT="$t/none" WEB_KEY="$t/key" OS_RELEASE="$t/debian13" SUDO_USER=andres
+  LLM_BOX_INI="$t/models.ini" WEB_UNIT="$t/none" WEB_KEY="$t/key" OS_RELEASE="$t/debian13" SUDO_USER=anna
 B="$here/../bin/llm-box"
 before=$(( $(stat -c %Y "$t/conf") - 60 )); after=$(( $(stat -c %Y "$t/conf") + 60 ))
 pass=0; fail=0
@@ -35,7 +35,7 @@ ok 'with Secure Boot it explains the blue screen' 'grep -q "Enroll MOK, Continue
 ok 'the model waits for the card' 'grep -q "llm-box get qwen4 .*23 to 36 GB" <<<"$out" && grep -q "after step 2" <<<"$out"'
 ok 'the install is done, with its build' 'grep -q "1. Install: done (build 13435, cuda version" <<<"$out"'
 ok 'the next commands are the short ones' 'grep -q "llm-box vpn " <<<"$out" && grep -q "llm-box web " <<<"$out" && ! grep -q "wireguard.sh\|web.sh" <<<"$out"'
-ok 'the SSH lines use the person and the address of the box' 'grep -q "ssh andres@192.168.20.150$" <<<"$out" && grep -q "ssh -L 9931:127.0.0.1:9931 andres@192.168.20.150" <<<"$out"'
+ok 'the SSH lines use the person and the address of the box' 'grep -q "ssh anna@192.168.20.150$" <<<"$out" && grep -q "ssh -L 9931:127.0.0.1:9931 anna@192.168.20.150" <<<"$out"'
 ok 'without the web page there is no agent page line' '! grep -q "agent page:" <<<"$out"'
 ok 'it says how to use another port on the computer' 'grep -q "ssh -L 19932:127.0.0.1:9932" <<<"$out"'
 ok 'it fits on one screen' '[ "$(wc -l <<<"$out")" -le 45 ]'
@@ -76,7 +76,7 @@ unit() { # unit [local-only] LISTEN...: a web page unit serving on those address
 unit 127.0.0.1
 out=$(WEB_UNIT=$t/web.service "$B")
 ok 'a page from before (SSH only) is offered on the local network' 'grep -q "Agent in a web page: done, only through SSH" <<<"$out" && grep -q "llm-box web .*opens it to the local network" <<<"$out"'
-ok 'and the agent page goes through SSH meanwhile' 'grep -q "agent page: ssh -L 9932:127.0.0.1:9932 andres@" <<<"$out"'
+ok 'and the agent page goes through SSH meanwhile' 'grep -q "agent page: ssh -L 9932:127.0.0.1:9932 anna@" <<<"$out"'
 unit local-only 127.0.0.1
 out=$(WEB_UNIT=$t/web.service "$B")
 ok 'a page kept local on purpose, without the VPN, is offered on it' 'grep -q "llm-box web .*also serves it on the VPN" <<<"$out"'
@@ -126,7 +126,7 @@ ok 'a page from before (SSH and VPN) is put on the local network' '[ "$c" = "web
 unit local-only 127.0.0.1
 out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
 ok 'a page kept local on purpose stays so, and goes on the VPN' '[ "$c" = "web.sh --local-only --listen 10.9.0.1" ]'
-ok 'and is opened through SSH' 'grep -q "ssh -L 9932:127.0.0.1:9932 andres@192.168.20.150" <<<"$out" && grep -q "ssh -L 19932:127.0.0.1:9932" <<<"$out"'
+ok 'and is opened through SSH' 'grep -q "ssh -L 9932:127.0.0.1:9932 anna@192.168.20.150" <<<"$out" && grep -q "ssh -L 19932:127.0.0.1:9932" <<<"$out"'
 out=$(WEB_UNIT=$t/web.service "$B" web --local-only --listen 192.168.20.150); c=$(calls)
 ok 'web passes its options to web.sh' '[ "$c" = "web.sh --local-only --listen 192.168.20.150" ]'
 mkdir -p "$t/checkout/web/static"; echo 'v2' > "$t/checkout/web/static/app.js"

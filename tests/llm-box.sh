@@ -348,5 +348,33 @@ touch "$t/helper.fails"; perms addresses on
 ok 'a helper that fails is said, the permission is written all the same' '[ "$(state addresses)" = on ] && grep -q "the firewall lets no local address through" <<<"$out"'
 export LLM_BOX_ADDRESSES_HELPER="$t/none"; perms addresses off
 ok 'without the page installed there is no helper to run' '[ $code = 0 ] && [ "$(state addresses)" = off ]'
+# For how many people the chats are made.
+export LLM_BOX_PEOPLE="$t/etc/llm-box/people"
+out=$("$B" people)
+ok 'without a file the chats are made for 2 people' 'grep -q "made for 2 people" <<<"$out"'
+out=$("$B" people 8); code=$?
+ok 'people N writes the file the server reads' '[ $code = 0 ] && [ "$(cat "$LLM_BOX_PEOPLE")" = 8 ] && [ "$(stat -c %a "$LLM_BOX_PEOPLE")" = 644 ] && "$B" people | grep -q "for 8 people"'
+bad=''; for n in 0 51 08 x -1 ''; do "$B" people "$n" >/dev/null 2>&1 && bad+=" $n"; done; "$B" people 3 4 >/dev/null 2>&1 && bad+=" 3 4"
+ok 'a number that makes no sense changes nothing' '[ -z "$bad" ] && [ "$(cat "$LLM_BOX_PEOPLE")" = 8 ]'
+
+# The load test, with a model service that answers at once.
+mkdir -p "$t/load"
+cat > "$t/load/curl" <<'EOF'
+#!/bin/bash
+case "$*" in
+  *chat/completions*)
+    [ ! -e "$LOAD_FAILS" ] || { echo 'curl: (22) no room' >&2; exit 22; }
+    printf 'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\ndata: {"choices":[{"delta":{}}],"timings":{"predicted_per_second":21.5}}\n\ndata: [DONE]\n' ;;
+  *) echo '{"data":[{"id":"small","status":{"value":"loaded","args":["--parallel","4"]},"meta":{"n_ctx":8192}}]}' ;;
+esac
+EOF
+chmod +x "$t/load/curl"; export LOAD_FAILS="$t/load/fails"
+load() { out=$(PATH="$t/load:$PATH" bash "$here/../loadtest.sh" "$@" 2>&1); code=$?; }
+load 1 3
+ok 'the load test measures each group' '[ $code = 0 ] && grep -q "model: small, context 8192, 4 answered at a time" <<<"$out" && [ "$(grep -c "21.5 tokens/s" <<<"$out")" = 2 ] && grep -q "Up to 3 asking" <<<"$out"'
+touch "$LOAD_FAILS"; load 1
+ok 'requests that fail are said' '[ $code != 0 ] && grep -q "no answer: curl: (22) no room" <<<"$out"'
+load many
+ok 'the load test takes numbers only' '[ $code != 0 ] && grep -q "give numbers of people" <<<"$out"'
 echo "llm-box tests: $pass passed, $fail failed"
 [ $fail = 0 ]

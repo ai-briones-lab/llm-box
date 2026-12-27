@@ -15,6 +15,8 @@ use crate::limits::Limits;
 pub struct Store {
     pub root: PathBuf,
     pub state: PathBuf,
+    /// What the chat space's container may use: a few Pi and nothing else run in it.
+    pub chat_limits: Limits,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -51,13 +53,6 @@ pub struct Entry {
 /// addresses (`/api/chat/...`), a folder of its own under the server's state, and a container
 /// that never has a network (`Store::settings`).
 pub const CHAT: &str = "_chat";
-
-/// What the chat space's container may use: a few Pi and nothing else run in it.
-const CHAT_LIMITS: Limits = Limits {
-    memory_mb: Some(2048),
-    cpus: Some(2),
-    pids: Some(256),
-};
 
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
@@ -170,12 +165,12 @@ impl Store {
         Ok(())
     }
 
-    /// The chat space has no settings to change: never a network, small fixed limits.
+    /// The chat space has no settings to change: never a network, limits of its own.
     pub fn settings(&self, name: &str) -> Settings {
         if name == CHAT {
             return Settings {
                 internet: false,
-                limits: CHAT_LIMITS,
+                limits: self.chat_limits,
                 addresses: Vec::new(),
             };
         }
@@ -244,6 +239,11 @@ mod tests {
         let s = Store {
             root: t.path().join("projects"),
             state: t.path().join("state"),
+            chat_limits: Limits {
+                memory_mb: Some(2048),
+                cpus: Some(2),
+                pids: Some(256),
+            },
         };
         std::fs::create_dir_all(&s.root).unwrap();
         (t, s)
@@ -297,7 +297,7 @@ mod tests {
         .unwrap();
         let fixed = s.settings(CHAT);
         assert!(!fixed.has_network());
-        assert_eq!(fixed.limits, CHAT_LIMITS);
+        assert_eq!(fixed.limits, s.chat_limits);
     }
 
     #[test]

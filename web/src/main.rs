@@ -13,6 +13,7 @@ mod hosts;
 mod limits;
 mod live;
 mod llama;
+mod people;
 mod permissions;
 mod projects;
 mod relay;
@@ -87,6 +88,9 @@ pub struct Args {
     /// What the page's users may do: written by root (`llm-box permissions`), read at each request.
     #[arg(long, default_value = "/etc/llm-box/permissions")]
     permissions: PathBuf,
+    /// For how many people at the same time the chats are made, written by root (see `people`).
+    #[arg(long, default_value = "/etc/llm-box/people")]
+    people: PathBuf,
     /// Further names the page answers to, one a line, written by root (see `hosts`).
     #[arg(long, default_value = "/etc/llm-box/names")]
     names: PathBuf,
@@ -157,6 +161,8 @@ pub struct App {
     pub agents: Agents,
     /// How many conversations of one project may work at the same time.
     pub working_chats: usize,
+    /// For how many people the chats are made.
+    pub people: people::People,
     pub model: Arc<boxmodel::BoxModel>,
     pub permissions: Arc<Permissions>,
     /// The names the page answers to.
@@ -259,9 +265,11 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
     let keys = Keys::load_or_create(&args.state.join("key"))?;
     let model = Arc::new(boxmodel::BoxModel::load(args.state.join("model")));
     let machine = limits::Machine::detect();
+    let people = people::People::load(&args.people);
     let store = Store {
         root: args.projects.clone(),
         state: args.state.clone(),
+        chat_limits: people.limits(&machine),
     };
     let permissions = Arc::new(Permissions::new(args.permissions.clone()));
     let runtime = if args.runtime == "local" {
@@ -316,6 +324,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         default_model: args.default_model.clone(),
         agents: Agents::default(),
         working_chats: args.working_chats as usize,
+        people,
         model,
         permissions,
         addresses_status: args.addresses_status.clone(),

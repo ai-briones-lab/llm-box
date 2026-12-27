@@ -82,8 +82,21 @@ pub fn check(text: &str, sessions_dir: &str) -> Result<Value, String> {
     Ok(v)
 }
 
-/// The Pi processes one project may have at a time: each takes memory in its container.
+/// The Pi processes one project may have at a time: each takes memory in its container. The
+/// chats, which everybody shares, have a number of their own (`people`).
 pub const MAX_CHATS: usize = 4;
+
+/// The conversations of a space that may be open, and those that may be at work.
+pub fn most(app: &App, space: &str) -> (usize, usize) {
+    if space == CHAT {
+        (
+            app.people.open(),
+            app.people.working().max(app.working_chats),
+        )
+    } else {
+        (MAX_CHATS, app.working_chats)
+    }
+}
 
 /// What Pi is told in the chat space, in place of its long instructions for work on code.
 /// No double quote in it: the tests read it back from a command line.
@@ -799,10 +812,11 @@ impl Agents {
             a.used();
             return Ok(a.clone());
         }
-        if seats.len() >= MAX_CHATS {
+        let (open, _) = most(app, project);
+        if seats.len() >= open {
             return Err(format!(
                 "{} open or at work, the most at a time: close one in another window, or wait until one has finished.",
-                conversations(project, MAX_CHATS)
+                conversations(project, open)
             ));
         }
         // A conversation that is not on the disk (never written to, or deleted) is a new one.
@@ -892,7 +906,7 @@ impl Agents {
             .flatten()
             .filter_map(|a| Some(json!({"file": a.file()?, "working": a.busy()})))
             .collect();
-        json!({"type": "llmbox_chats", "chats": chats, "max_working": app.working_chats})
+        json!({"type": "llmbox_chats", "chats": chats, "max_working": most(app, project).1})
     }
 
     /// Lets an idle agent start to work on a message, unless the project already has as many
@@ -908,7 +922,7 @@ impl Agents {
             .flatten()
             .filter(|a| !Arc::ptr_eq(a, agent) && a.working())
             .count();
-        if others >= app.working_chats {
+        if others >= most(app, project).1 {
             return Err(format!(
                 "{} already working, the most at a time: this message was not sent. Wait until one has finished, or stop one, then send it again.",
                 conversations(project, others)

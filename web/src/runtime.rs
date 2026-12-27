@@ -1183,6 +1183,11 @@ pub mod tests {
         let store = Store {
             root: t.path().join("p"),
             state: t.path().join("s"),
+            chat_limits: Limits {
+                memory_mb: Some(2048),
+                cpus: Some(2),
+                pids: Some(256),
+            },
         };
         std::fs::create_dir_all(&store.root).unwrap();
         store.create("demo", Settings::default()).unwrap();

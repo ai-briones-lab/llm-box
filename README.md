@@ -219,7 +219,8 @@ llm-box context qwen4 64k --light on    # the lighter context memory (off again:
   (there is no Internet switch for it, whatever the permissions allow) and may take 2 GB of
   memory and 2 cores, and they are kept with the server's own files
   (`/var/lib/llm-box-web/projects/_chat`), not in a project: no backup holds them. As in a
-  project, two chats may answer at the same time and four may be open. Each project runs in its own Podman
+  project, two chats may answer at the same time and four may be open; for more people,
+  see [below](#several-people-at-the-same-time). Each project runs in its own Podman
   container (rootless, user `llmbox`), with Internet or without (a switch in the project's options);
   even with Internet, a firewall table keeps the containers off your local network (only
   them: other programs and the kernel's own traffic, a WireGuard tunnel for one, are not touched),
@@ -535,6 +536,38 @@ a small model can be misled by what it reads, as a person can: check the sources
 away from the page's users without removing anything; `on` brings them back, at once.
 `llm-box update` keeps your choice and brings the search engine's version that the new llm-box
 names. `llm-box report` says whether it is on.
+
+## Several people at the same time
+
+The model answers one request after the other, so people who ask at the same moment wait for
+each other. How long depends on the model and the card; the box can measure it:
+
+    llm-box load-test          with 1, 3, 5, then 10 people
+    llm-box load-test 2 8      with these numbers
+
+Each simulated person sends about a page and a half of text, waits for the answer, then asks one thing
+more, and all of them start together, which is the worst moment. The table shows how long the
+first word of each answer takes. Run it when nobody works on the box.
+
+The page lets two chats answer at the same time and keeps four open. For more people:
+
+    llm-box people 5           5 chats at work, 10 open
+
+This moves the limits of the chats alone, and the memory their container may take (256 MB for
+each open chat, at least 2 GB, at most half of the machine). A project keeps its own limits. The
+page starts again when the number changes: an answer being written stops, nothing else is lost.
+
+One more setting helps when several people are at work. In `/etc/llm-box/models.ini`,
+under `[*]`, the service is made for one conversation at a time (`parallel = 1`): each time
+another person asks, it reads their whole conversation again. With these two lines it keeps four in mind, which
+share the model's context, and then `llm-box reload`:
+
+    parallel = 4
+    kv-unified = true
+
+In a trial with a small model on a processor, three people's second messages then began after
+3 seconds instead of 10. The four share one context: when long conversations fill it, some are
+read again as before. Compare with `llm-box load-test` before and after on your own machine.
 
 ## Files and code in the chats
 

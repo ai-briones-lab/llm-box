@@ -342,6 +342,11 @@ table inet llm_box_project {
         let store = Store {
             root: t.path().join("p"),
             state: t.path().join("s"),
+            chat_limits: crate::limits::Limits {
+                memory_mb: Some(2048),
+                cpus: Some(2),
+                pids: Some(256),
+            },
         };
         std::fs::create_dir_all(&store.root).unwrap();
         std::fs::create_dir_all(&store.state).unwrap();

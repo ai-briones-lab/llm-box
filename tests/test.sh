@@ -42,8 +42,8 @@ check 'llm-box context goes to it too, without sudo when models.ini can be writt
 printf '#!/bin/sh\necho "sudo $*"\n' > "$mc/sbin/sudo"; chmod +x "$mc/sbin/sudo"
 check 'and asks for sudo when it cannot' "sudo $mc/bin/llm-box context a 64k" \
   "$(PATH=$mc/sbin:$PATH LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none LLM_BOX_INI=$mc/none "$mc/bin/llm-box" context a 64k)"
-check 'llm-box help lists every command' 'agent app ask context get help key list load password permissions reload report rm search status unload update vpn web' \
-  "$(bash bin/llm-box help | sed -n 's/^  llm-box \([a-z][a-z]*\).*/\1/p' | sort -u | paste -sd' ')"
+check 'llm-box help lists every command' 'agent app ask context get help key list load load-test password people permissions reload report rm search status unload update vpn web' \
+  "$(bash bin/llm-box help | sed -n 's/^  llm-box \([a-z][a-z-]*\).*/\1/p' | sort -u | paste -sd' ')"
 check 'llm-box search takes on, off or status and nothing else' 'llm-box: say on, off or status: llm-box search on, llm-box search off, llm-box search status' \
   "$(LLM_BOX_CONF=$mc/none bash bin/llm-box search maybe 2>&1)"
 check 'an unknown command names the help' "llm-box: no command 'frobnicate'. Every command: llm-box help" "$(LLM_BOX_CONF=$mc/none bash bin/llm-box frobnicate 2>&1)"

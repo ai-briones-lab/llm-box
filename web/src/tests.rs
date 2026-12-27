@@ -105,6 +105,8 @@ async fn env_with(more: &[&str]) -> Env {
         "--pi",
         &pi,
         // Not the machine's own files.
+        "--people",
+        dir.path().join("people").to_str().unwrap(),
         "--names",
         dir.path().join("names").to_str().unwrap(),
         "--permissions",
@@ -3445,4 +3447,37 @@ async fn a_chat_that_searches_and_runs_code_keeps_the_rules_of_both() {
     assert_eq!(t["files"], false);
     let got = extension(&e, "/search", json!({"session": file, "query": "x"})).await;
     assert_eq!(got["error"], true, "{got}");
+}
+
+#[tokio::test]
+async fn the_chats_are_made_for_the_people_in_the_file() {
+    let mut e = env().await;
+    assert_eq!(agent::most(&e.app, CHAT), (4, 2));
+    assert_eq!(agent::most(&e.app, "site"), (4, 2));
+    let file = e._dir.path().join("people");
+    std::fs::write(&file, "3\n").unwrap();
+    Arc::get_mut(&mut e.app).unwrap().people = crate::people::People::load(&file);
+    // The projects keep theirs.
+    assert_eq!(agent::most(&e.app, CHAT), (6, 3));
+    assert_eq!(agent::most(&e.app, "site"), (4, 2));
+
+    let addr = serve(e.app.clone()).await;
+    let mut open = Vec::new();
+    for n in 0..4 {
+        let mut a = ws(&addr, "/api/chat/agent?chat=new", &e.key).await;
+        next_text(&mut a, |v| v["type"] == "hello").await;
+        let id = format!("p-{n}");
+        say(
+            &mut a,
+            &json!({"id": id, "type": "prompt", "message": "long work"}).to_string(),
+        )
+        .await;
+        if n < 3 {
+            next_text(&mut a, |v| v["type"] == "agent_start").await;
+        } else {
+            let no = next_text(&mut a, |v| v["id"] == id.as_str()).await;
+            assert!(no["error"].as_str().unwrap().starts_with("3 "), "{no}");
+        }
+        open.push(a);
+    }
 }

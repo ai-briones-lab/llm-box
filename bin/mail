@@ -448,11 +448,7 @@ def setup():
     c["password"] = getpass.getpass("Password (kept in a file only you can read): ")
     with Mailbox(c) as m:
         n, folder = len(m.last(5)), m.drafts()
-    os.makedirs(os.path.dirname(CONF), mode=0o700, exist_ok=True)
-    tmp = CONF + ".new"
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
-        json.dump(c, f, indent=1)
-    os.replace(tmp, CONF)
+    keep(c)
     print(f"It opens ({n} of the last mails seen; drafts go to '{readable(folder)}'). Next: llm-box mail list")
 
 
@@ -468,11 +464,95 @@ def show(msg, said, warn, to=None):
     print("\n--- a reply, to read before you send it ---\n" + said["reply"] if said["reply"] else "\nNo reply drafted.")
 
 
+def keep(c):
+    os.makedirs(os.path.dirname(CONF), mode=0o700, exist_ok=True)
+    tmp = CONF + ".new"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(c, f, indent=1)
+    os.replace(tmp, CONF)
+
+
+def when(msg):
+    """The date for the page to write in the reader's own way, or ""."""
+    try:
+        return email.utils.parsedate_to_datetime(header(msg, "Date")).isoformat()
+    except (TypeError, ValueError):
+        return ""
+
+
+def for_page(ask):
+    """One request of the box's page (web/src/mailbox.rs), as JSON on stdin: what the commands do, for the person whose
+    mailbox LLM_BOX_MAIL_CONF names."""
+    what = ask["do"]
+    if what == "setup":
+        address = str(ask["address"]).strip()
+        if not re.fullmatch(r"[^\s@<>\",;]+@[^\s@<>\",;]+", address):
+            raise Problem("this is not a mail address")
+        plain = bool(os.environ.get("LLM_BOX_MAIL_PLAIN"))  # the tests' mailbox, on this machine
+        port = int(ask.get("port") or 993)
+        if port not in (993, 143) and not plain:
+            raise Problem("the port is 993, or 143 with STARTTLS")
+        c = {"address": address, "host": str(ask.get("host") or "").strip() or f"imap.{domain(address)}", "port": port,
+             "security": "none" if plain else "starttls" if port == 143 else "tls",
+             "user": str(ask.get("user") or "").strip() or address, "password": str(ask["password"])}
+        if not re.fullmatch(r"[\w.:-]{1,253}", c["host"]):
+            raise Problem("this is not the name of a mail server")
+        with Mailbox(c) as m:
+            m.last(1)
+            folder = m.drafts()
+        keep(c)
+        return {"address": address, "drafts": readable(folder)}
+    c = conf()
+    if what == "list":
+        with Mailbox(c) as m:
+            mails = m.last(min(max(int(ask.get("n") or 30), 1), 200))
+        return {"mails": [{"id": uid, "from": header(h, "From"), "subject": header(h, "Subject"), "date": when(h)} for uid, h in reversed(mails)]}
+    with Mailbox(c) as m:
+        msg = m.mail(ask["id"])
+    out = {"from": header(msg, "From"), "to": header(msg, "To"), "subject": header(msg, "Subject"), "date": when(msg)}
+    if what == "open":
+        text, files, warn = text_of(msg)
+        return dict(out, text=text, files=files, warnings=warn)
+    if what == "read":
+        hint = tidy(visible(str(ask.get("hint") or ""))[0])[:2000]
+        said, warn = ask_model(msg, hint)
+        out |= {"summary": said["summary"], "asks": said["asks"], "reply": said["reply"], "to": ""}
+        warn = ([said["warning"]] if said["warning"] else []) + warn
+        if said["reply"]:
+            _, out["to"] = reply_to(msg, said["reply"], c["address"])
+            warn += second_look(msg, said["reply"], out["to"], said["asks"], hint)
+        return dict(out, warnings=warn)
+    if what == "draft":
+        text = str(ask["text"]).replace("\r\n", "\n").strip()
+        if not text or len(text) > 50000:
+            raise Problem("the reply is empty, or far too long")
+        draft, to = reply_to(msg, text, c["address"])
+        with Mailbox(c) as m:
+            folder = m.save_draft(draft)
+        return {"to": to, "folder": readable(folder)}
+    raise Problem("the page asked for something unknown")
+
+
+def page():
+    try:
+        out, code = for_page(json.load(sys.stdin)), 0
+    except Problem as e:
+        out, code = {"error": str(e)}, 1
+    except (OSError, imaplib.IMAP4.error) as e:
+        out, code = {"error": f"the mail server broke off: {str(e)[:200]}"}, 1
+    except (KeyError, TypeError, ValueError):
+        out, code = {"error": "this could not be read"}, 1
+    json.dump(out, sys.stdout)
+    return code
+
+
 def main(args):
     what = args[0] if args else "help"
     if what in ("help", "-h", "--help"):
         print(__doc__.strip())
         return 0
+    if what == "page" and len(args) == 1:
+        return page()
     if what == "setup" and len(args) == 1:
         setup()
         return 0

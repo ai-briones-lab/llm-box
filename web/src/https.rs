@@ -176,7 +176,8 @@ impl axum::serve::Listener for Encrypted {
 
 /// The page on the encrypted port: its cookie is for encrypted connections only.
 pub fn on_encrypted(router: Router) -> Router {
-    router.layer(middleware::from_fn(async |req: Request, next: Next| {
+    router.layer(middleware::from_fn(async |mut req: Request, next: Next| {
+        req.extensions_mut().insert(crate::mailbox::Encrypted);
         let mut answer = next.run(req).await;
         if let Some(cookie) = answer.headers().get(header::SET_COOKIE) {
             if let Ok(v) = HeaderValue::from_bytes(&[cookie.as_bytes(), b"; Secure"].concat()) {
@@ -206,7 +207,7 @@ pub fn on_plain(router: Router, app: Arc<App>, certificate: Arc<Certificate>, po
 }
 
 /// The host a request came for, without its port.
-fn host(headers: &HeaderMap) -> Option<&str> {
+pub fn host(headers: &HeaderMap) -> Option<&str> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     if host.starts_with('[') {
         return host.find(']').map(|i| &host[..=i]);
@@ -214,7 +215,7 @@ fn host(headers: &HeaderMap) -> Option<&str> {
     Some(host.split(':').next().unwrap_or(host))
 }
 
-fn is_this_machine(host: &str) -> bool {
+pub fn is_this_machine(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host == "[::1]"
         || host

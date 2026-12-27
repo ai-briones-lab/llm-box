@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import threading
@@ -158,6 +159,41 @@ class Mail(unittest.TestCase):
     def test_folder_names(self):
         self.assertEqual(m.utf7("Entwürfe & mehr"), "Entw&APw-rfe &- mehr")
         self.assertEqual(m.readable("Entw&APw-rfe &- mehr"), "Entwürfe & mehr")
+
+    @unittest.skipUnless(os.environ.get("MAILBOX"), "no fake mailbox")
+    def test_the_page(self):
+        host, port = os.environ["MAILBOX"].split(":")
+        who = {"address": "anna@verein.example", "password": "anna-test", "host": host, "port": int(port)}
+        with tempfile.TemporaryDirectory() as d:
+            conf = pathlib.Path(d, "mail/first.json")
+
+            def page(ask, **more):
+                env = {"PATH": os.environ["PATH"], "LLM_BOX_MAIL_CONF": str(conf), "LLAMA_BASE_URL": m.MODEL_URL, "LLM_BOX_MAIL_PLAIN": "1", **more}
+                r = subprocess.run([sys.executable, str(HERE.parent / "bin/mail"), "page"], input=json.dumps(ask), env=env, capture_output=True, text=True)
+                return r.returncode, json.loads(r.stdout)
+
+            self.assertEqual(page({"do": "setup", **who, "password": "wrong"})[0], 1)
+            self.assertFalse(conf.exists())
+            # On a box: an encrypted port of a mail server, no other.
+            code, said = page({"do": "setup", **who}, LLM_BOX_MAIL_PLAIN="")
+            self.assertEqual((code, said), (1, {"error": "the port is 993, or 143 with STARTTLS"}))
+            for bad in ({"address": "anna"}, {"host": "a b"}, {"port": "x"}):
+                self.assertEqual(page({"do": "setup", **who, **bad})[0], 1, bad)
+            self.assertEqual(page({"do": "setup", **who}), (0, {"address": "anna@verein.example", "drafts": "Entwürfe"}))
+            self.assertEqual(conf.stat().st_mode & 0o777, 0o600)
+            _, got = page({"do": "list", "n": 50})
+            hall = next(x for x in got["mails"] if "Turnhalle" in x["subject"])
+            self.assertRegex(hall["date"], r"^\d{4}-\d\d-\d\dT")
+            _, got = page({"do": "open", "id": hall["id"]})
+            self.assertIn("180 Franken", got["text"])
+            _, got = page({"do": "read", "id": hall["id"], "hint": "ja, gerne"})
+            self.assertEqual((got["summary"], got["asks"], got["to"]), ("Kurz.", ["Zusagen"], "peter.keller@gemeinde.example"))
+            self.assertIn("ja, gerne", json.dumps(asked[-1], ensure_ascii=False))
+            _, got = page({"do": "draft", "id": hall["id"], "text": "Ja, gerne.\r\nAnna"})
+            self.assertEqual(got, {"to": "peter.keller@gemeinde.example", "folder": "Entwürfe"})
+            for bad in ({"do": "draft", "id": hall["id"], "text": "  "}, {"do": "open", "id": 999999}, {"do": "open", "id": "1 (BODY[])"}, {"do": "send"}, {}):
+                code, got = page(bad)
+                self.assertEqual((code, list(got)), (1, ["error"]), bad)
 
     @unittest.skipUnless(os.environ.get("MAILBOX"), "no fake mailbox")
     def test_with_a_real_mail_server(self):

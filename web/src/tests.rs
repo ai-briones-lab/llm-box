@@ -14,6 +14,7 @@ use tower::ServiceExt;
 use super::*;
 
 mod history;
+mod mail;
 mod people;
 mod tls;
 
@@ -1321,7 +1322,7 @@ async fn the_page_learns_what_is_allowed() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let all = |on: bool| {
         json!({"internet": on, "limits": on, "create": on, "rename": on, "delete": on,
-               "model": on, "terminal": on, "addresses": on, "reset": on, "restore": on, "search": on, "chatcode": on, "rewind": on})
+               "model": on, "terminal": on, "addresses": on, "reset": on, "restore": on, "search": on, "chatcode": on, "rewind": on, "mail": on})
     };
     assert_eq!(allowed_now(&e).await, all(true), "no file: all allowed");
     permit(&e, "# the box of the family\n\ndelete = off\nmodel = on\n");

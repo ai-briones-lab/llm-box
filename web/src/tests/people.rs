@@ -5,7 +5,7 @@
 use super::*;
 
 /// Accounts as the commands on the box make them: Ann (the first), Ben and Cleo.
-fn accounts(e: &Env) {
+pub(super) fn accounts(e: &Env) {
     let run = |c: Command, input: &str| {
         on_accounts(&c, &e.app.store.state, input.as_bytes(), 1000).unwrap();
     };
@@ -17,12 +17,12 @@ fn accounts(e: &Env) {
     );
 }
 
-fn id(e: &Env, name: &str) -> String {
+pub(super) fn id(e: &Env, name: &str) -> String {
     let all = accounts::read(&e.app.account_file);
     all.iter().find(|a| a.is_named(name)).unwrap().id.clone()
 }
 
-async fn sign_in(e: &Env, name: &str, password: &str) -> Option<String> {
+pub(super) async fn sign_in(e: &Env, name: &str, password: &str) -> Option<String> {
     let req = Request::post("/login")
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(format!("name={name}&password={password}")))
@@ -32,7 +32,13 @@ async fn sign_in(e: &Env, name: &str, password: &str) -> Option<String> {
     Some(cookie.split(';').next().unwrap().to_string())
 }
 
-async fn ask(e: &Env, cookie: &str, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn ask(
+    e: &Env,
+    cookie: &str,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let req = Request::builder()
         .method(method)
         .uri(uri)

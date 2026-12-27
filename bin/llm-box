@@ -523,6 +523,7 @@ restore   restore a backup of a project, as a new project
 search    search online in the chats (only when it is installed: llm-box search on)
 chatcode  use files and run code in the chats (each chat in a folder and a container of its own)
 rewind    put a project's files back to an earlier state of its history, or clear its history
+mail      connect a mailbox of one's own and read it with the model (Mail in the page)
 EOF
 }
 permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }

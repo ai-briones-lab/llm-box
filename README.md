@@ -319,6 +319,7 @@ llm-box permissions delete admins # only the accounts that are admins
 | `search` | search online in the chats, where it is installed (`llm-box search on`, see [Online search in the chats](#online-search-in-the-chats)) |
 | `chatcode` | use files and run code in the chats (see [Files and code in the chats](#files-and-code-in-the-chats)) |
 | `rewind` | put a project's files back to an earlier state of its history, or clear its history (see [History of a project](#history-of-a-project)); looking at the history is always allowed |
+| `mail` | connect a mailbox of one's own and read it with the model (see [Mail](#mail-a-summary-and-a-draft)) |
 
 A change applies at once, with nothing to restart: what is off goes from the page (an open page
 follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
@@ -616,7 +617,16 @@ names. `llm-box report` says whether it is on.
 
 ## Mail: a summary and a draft
 
-A first version, at the terminal of the box, for one person and their mailbox:
+The model says what a mail wants and writes a reply, which you change and send yourself.
+
+**In the page.** *Mail*, beside *Chat* and *Code*: connect your mailbox, choose a mail, say in a few words
+what to answer (or nothing), change the reply, and *Put in Drafts*. Each person with an account connects a
+mailbox of their own and sees no other. The page takes the password over an encrypted connection only, so
+turn that on first: `sudo llm-box https on`. `sudo llm-box permissions mail off` takes Mail away from
+everybody, `admins` keeps it for those who look after the box. A mail server inside your own network cannot
+be reached from the page: it is kept away from the local network.
+
+**At the terminal of the box**, for one person and their mailbox:
 
 ```sh
 llm-box mail setup                # asks for the mail address, the IMAP server and the password
@@ -642,7 +652,9 @@ number or another address, and when it answers a question that nobody asked you.
 **Read the draft.** A small model writes "yes, we can" where it should leave a gap: tell it what to answer, in
 a few words, and it does much better. Attached files are named, not read.
 
-The settings, with the password, are in `~/.config/llm-box/mail.json`, which only you (and root) can read.
+The settings, with the password, are in `~/.config/llm-box/mail.json`, which only you (and root) can read. Those
+of the page are on the box too, a file for each person that only the page's server and root can read;
+*Disconnect this mailbox* deletes it, and so does removing the account.
 
 ## Several people at the same time
 

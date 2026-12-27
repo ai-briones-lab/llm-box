@@ -16,6 +16,7 @@ mod https;
 mod limits;
 mod live;
 mod llama;
+mod mailbox;
 mod people;
 mod permissions;
 mod projects;
@@ -141,6 +142,9 @@ pub struct Args {
     /// What a restore leaves free on the disk of the projects, in MiB.
     #[arg(long, default_value_t = 1024)]
     restore_keep_free_mb: u64,
+    /// The program that reads mailboxes (`mailbox`).
+    #[arg(long, default_value = "/usr/local/lib/llm-box/mail")]
+    mail_program: PathBuf,
     /// The Git program that keeps the projects' history (with containers: in the box's image).
     #[arg(long, default_value = "git")]
     git: String,
@@ -172,7 +176,7 @@ enum Command {
         #[arg(value_parser = ["admin", "member"])]
         role: String,
     },
-    /// Takes an account away. Its chats and projects stay on the disk.
+    /// Takes an account away. Its chats and projects stay on the disk, its mailbox is forgotten.
     RemoveAccount { name: String },
 }
 
@@ -216,6 +220,8 @@ pub struct App {
     pub chat_sockets: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The projects' history: a commit after each answer, and the way back.
     pub history: history::History,
+    /// The mailboxes people connected.
+    pub mail: mailbox::Mail,
 }
 
 #[tokio::main]
@@ -369,7 +375,8 @@ fn on_accounts(
         Command::RemoveAccount { name } => accounts::change(&file, |all| {
             let id = accounts::find(all, name)?.id.clone();
             all.retain(|a| a.id != id);
-            accounts::still_looked_after(all)
+            accounts::still_looked_after(all)?;
+            mailbox::forget(state, &id).map_err(|e| e.to_string())
         })?,
     }
     Ok(())
@@ -453,6 +460,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         chatfiles: chatfiles::ChatFiles::new(args.chat_files_max_mb),
         chat_sockets: Default::default(),
         hosts: hosts::Hosts::of_machine(args.names.clone()),
+        mail: mailbox::Mail::new(args.mail_program.clone(), &args.state),
         history: history::History::new(args.git.clone(), args.history_max_file_mb),
     })
 }
@@ -507,6 +515,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/me", get(me))
         .route("/api/me/password", post(own_password))
         .merge(history::routes())
+        .merge(mailbox::routes())
         .layer(middleware::from_fn_with_state(
             app.clone(),
             require_own_project,
@@ -837,6 +846,10 @@ fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
         ),
         "people.js" => (
             include_bytes!("../static/people.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "mail.js" => (
+            include_bytes!("../static/mail.js"),
             "text/javascript; charset=utf-8",
         ),
         "theme.js" => (

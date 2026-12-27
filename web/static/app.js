@@ -288,6 +288,7 @@ function openConversation(name, file) {
 }
 
 function renderTitle() {
+  if (state.mode === 'mail') { mailbox.title(); return; }
   // A chat has no project in front of its name.
   const name = state.current === CHAT ? null : state.current;
   $('current-project').textContent = name || '';
@@ -339,7 +340,7 @@ function renderWelcome() {
   messagesEl.replaceChildren(box);
 }
 
-// ---------- Chat and Code ----------
+// ---------- Chat and Code (and Mail: mail.js) ----------
 // Code is the page of the projects. Chat is a plain conversation with the model: the list of
 // chats where the projects are, and neither project nor side panel. The browser remembers the
 // mode; the address says it too (#_chat/<conversation>), so a reload comes back to the chat.
@@ -357,7 +358,7 @@ const lastProject = {
 function showMode(mode) {
   state.mode = mode;
   document.body.dataset.mode = mode;
-  prefs.set('llmbox-mode', mode === 'chat' ? 'chat' : null);
+  prefs.set('llmbox-mode', mode === 'code' ? null : mode);
   for (const b of document.querySelectorAll('[data-mode-btn]')) b.setAttribute('aria-pressed', String(b.dataset.modeBtn === mode));
   underHint();
   $('stop-btn').setAttribute('aria-label', mode === 'chat' ? 'Stop the answer' : 'Stop the agent');
@@ -3322,9 +3323,11 @@ document.addEventListener('visibilitychange', wakeAsleep);
 
 // Chat is shown as Chat from the first moment, not once the server has answered.
 if (location.hash.slice(1).split('/')[0] === CHAT || (location.hash.length < 2 && prefs.get('llmbox-mode') === 'chat')) document.body.dataset.mode = 'chat';
+else if (location.hash === '#_mail' || (location.hash.length < 2 && prefs.get('llmbox-mode') === 'mail')) document.body.dataset.mode = 'mail';
 
 (async function start() {
   hist.init();
+  mailbox.init();
   done.init();
   theme.show();
   setComposer(false);
@@ -3338,7 +3341,9 @@ if (location.hash.slice(1).split('/')[0] === CHAT || (location.hash.length < 2 &
   try { wanted = decodeURIComponent(hashProject); } catch (_) { /* not a project's name */ }
   if (wanted === CHAT) enterChat(hashFile ? { file: hashFile } : null);
   else if (wanted && projectOf(wanted)) selectProject(wanted, hashFile ? { file: hashFile } : null);
+  else if (can('mail') && (wanted === '_mail' || (!wanted && prefs.get('llmbox-mode') === 'mail'))) mailbox.enter();
   else if (prefs.get('llmbox-mode') === 'chat') enterChat(null);
+  else document.body.dataset.mode = 'code';
   setInterval(() => { loadProjects(); loadPermissions(); }, 15000);
   // From now on the drawer slides; before, it would slide away while the page loads.
   document.body.classList.add('ready');

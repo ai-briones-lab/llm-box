@@ -52,6 +52,7 @@ permissions! {
     Search "search" "search online in its chats",
     ChatCode "chatcode" "use files and run code in its chats",
     Rewind "rewind" "put a project's files back to an earlier state",
+    Mail "mail" "connect a mailbox",
 }
 
 /// What the file says, as read at one moment.

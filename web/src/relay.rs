@@ -8,10 +8,13 @@ use std::{io, path::Path, sync::Arc};
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixListener, UnixStream},
+    net::{UnixListener, UnixStream},
 };
 
-use crate::{boxmodel::BoxModel, llama};
+use crate::{
+    boxmodel::BoxModel,
+    copies::{self, Copies},
+};
 
 const RELAYED: &[(&str, &str)] = &[
     ("POST", "/v1/chat/completions"),
@@ -23,22 +26,21 @@ const MAX_HEAD: usize = 64 * 1024;
 /// A long conversation is a few megabytes of JSON.
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
-pub async fn serve(socket: &Path, router: String, model: Arc<BoxModel>) -> io::Result<()> {
+pub async fn serve(socket: &Path, copies: Arc<Copies>, model: Arc<BoxModel>) -> io::Result<()> {
     let _ = std::fs::remove_file(socket);
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let listener = UnixListener::bind(socket)?;
-    let target = llama::host_port(&router)?;
     tokio::spawn(async move {
         loop {
             let Ok((client, _)) = listener.accept().await else {
                 continue;
             };
-            let target = target.clone();
+            let copies = copies.clone();
             let model = model.clone();
             tokio::spawn(async move {
-                let _ = one(client, &target, &model).await;
+                let _ = one(client, &copies, &model).await;
             });
         }
     });
@@ -47,7 +49,7 @@ pub async fn serve(socket: &Path, router: String, model: Arc<BoxModel>) -> io::R
 
 /// One request per connection: the router is asked to close after its answer, so the answer
 /// (a stream of tokens included) is copied back as it comes, without reading it.
-async fn one(mut client: UnixStream, target: &str, model: &BoxModel) -> io::Result<()> {
+async fn one(mut client: UnixStream, copies: &Arc<Copies>, model: &BoxModel) -> io::Result<()> {
     let mut buf = Vec::new();
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -80,10 +82,14 @@ async fn one(mut client: UnixStream, target: &str, model: &BoxModel) -> io::Resu
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(head.length);
-    if let Err(e) = allowed(&head, &body, model.current().as_deref()) {
-        return refuse(&mut client, 403, &e).await;
-    }
-    let mut up = TcpStream::connect(target).await?;
+    let asked = match allowed(&head, &body, model.current().as_deref()) {
+        Ok(asked) => asked,
+        Err(e) => return refuse(&mut client, 403, &e).await,
+    };
+    let name = asked.as_ref().and_then(|a| a["model"].as_str());
+    let whose = asked.as_ref().map(copies::conversation).zip(name);
+    // The place is given back when the answer is copied to its end, or nobody reads it.
+    let (mut up, _place) = copies.connect(whose).await?;
     up.write_all(head.rewritten.as_bytes()).await?;
     up.write_all(&body).await?;
     tokio::io::copy(&mut up, &mut client).await?;
@@ -147,7 +153,7 @@ fn parse_head(head: &str) -> Result<Head, String> {
     })
 }
 
-fn allowed(head: &Head, body: &[u8], current: Option<&str>) -> Result<(), String> {
+fn allowed(head: &Head, body: &[u8], current: Option<&str>) -> Result<Option<Value>, String> {
     if !RELAYED
         .iter()
         .any(|(m, p)| *m == head.method && *p == head.path)
@@ -158,12 +164,12 @@ fn allowed(head: &Head, body: &[u8], current: Option<&str>) -> Result<(), String
         ));
     }
     if head.method != "POST" {
-        return Ok(());
+        return Ok(None);
     }
-    let asked: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON")?;
-    let asked = asked["model"].as_str().unwrap_or("");
+    let json: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON")?;
+    let asked = json["model"].as_str().unwrap_or("");
     match current {
-        Some(m) if m == asked => Ok(()),
+        Some(m) if m == asked => Ok(Some(json)),
         Some(m) => Err(format!(
             "the box's model is {m}, not '{asked}': change it on the page"
         )),
@@ -246,7 +252,13 @@ mod tests {
         let model = Arc::new(BoxModel::load(t.path().join("model")));
         model.set("qwen4").unwrap();
         let sock = t.path().join("run/router.sock");
-        serve(&sock, format!("http://{addr}"), model).await.unwrap();
+        serve(
+            &sock,
+            Copies::new(&format!("http://{addr}"), &[]).unwrap(),
+            model,
+        )
+        .await
+        .unwrap();
         let ask = |req: &'static str| {
             let sock = sock.clone();
             async move {

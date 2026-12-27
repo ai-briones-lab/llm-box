@@ -64,6 +64,8 @@ The agent
   llm-box permissions NAME on|off   allow one of them or not; applies at once
   llm-box people [N]          for how many people at the same time the chats are made (2 at
                               first); the page starts again
+  llm-box copies [on|off]     with several NVIDIA cards: a copy of the model on each, so that as
+                              many conversations are answered at once
   llm-box load-test [N...]    how long people wait when 1, 3, 5 and 10 (or N) ask at once
   llm-box search on|off       online search in the chats of the page: off unless you turn it
                               on. On, the model may search the web and read pages; the
@@ -595,6 +597,7 @@ main() {
       exec "$CHECKOUT/web.sh" password ;;
     permissions) shift; cmd_permissions "$@" ;;
     people) shift; cmd_people "$@" ;;
+    copies) shift; [ $# = 0 ] || as_root copies "$@"; h=$(helper copies) || exit 1; exec "$h" "$@" ;;
     load-test) need loadtest.sh; shift; exec "$CHECKOUT/loadtest.sh" "$@" ;;
     search) shift; cmd_search "$@" ;;
     key)

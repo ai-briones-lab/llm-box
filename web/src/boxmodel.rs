@@ -58,6 +58,7 @@ mod tests {
 
     fn m(id: &str, loaded: bool) -> Model {
         Model {
+            places: 1,
             id: id.into(),
             loaded,
             status: if loaded { "loaded" } else { "unloaded" }.into(),

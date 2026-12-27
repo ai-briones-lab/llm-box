@@ -8,6 +8,7 @@ mod auth;
 mod backup;
 mod boxmodel;
 mod chatfiles;
+mod copies;
 mod history;
 mod hosts;
 mod limits;
@@ -94,6 +95,10 @@ pub struct Args {
     /// Further names the page answers to, one a line, written by root (see `hosts`).
     #[arg(long, default_value = "/etc/llm-box/names")]
     names: PathBuf,
+    /// Another model service with the same models, on a graphics card of its own, that shares
+    /// the work of --router (`llm-box copies`; see `copies`).
+    #[arg(long, value_name = "URL")]
+    copy: Vec<String>,
     /// With these two the server loads each project's network rules in its container.
     #[arg(long, default_value = "nsenter")]
     nsenter: String,
@@ -278,12 +283,9 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         }
     } else {
         let socket_dir = args.state.join("run");
-        relay::serve(
-            &socket_dir.join("router.sock"),
-            args.router.clone(),
-            model.clone(),
-        )
-        .await?;
+        let copies = copies::Copies::new(&args.router, &args.copy)?;
+        copies.keep(model.clone());
+        relay::serve(&socket_dir.join("router.sock"), copies, model.clone()).await?;
         Runtime::Podman(Podman {
             program: args.podman.clone(),
             image: args.image.clone(),

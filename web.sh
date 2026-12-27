@@ -43,6 +43,8 @@ STATE=/var/lib/llm-box-web
 PROJECTS=/srv/llm-box/projects
 PORT=9932
 LLAMA_PORT=9931
+# The further copies of the model, one a graphics card (bin/copies): a port a line.
+COPIES_FILE=/etc/llm-box/copies
 IMAGE=llm-box-agent
 BIN=/usr/local/bin/llm-box-web
 UNIT=/etc/systemd/system/llm-box-web.service
@@ -90,6 +92,9 @@ next_subid_range() {
   echo "$start-$((start + 65535))"
 }
 
+# copy_ports -> the ports of the copies, one a line.
+copy_ports() { grep -xE '994[1-9]' "$COPIES_FILE" 2>/dev/null || true; }
+
 # nft_rules UID [lan|local] [port80|no-port80] -> the firewall table. Packets of that user (the
 # page and, through pasta, every container) may answer connections, reach the model service and
 # DNS, and go to the Internet; never to private, loopback or link-local addresses, except to
@@ -99,6 +104,9 @@ next_subid_range() {
 # The drops name the user: a packet the kernel makes itself (WireGuard's handshake to an endpoint
 # with a private address) has no owner, and 'meta skuid != UID' does not match it either.
 nft_rules() {
+  local models=$LLAMA_PORT copies
+  copies=$(copy_ports | paste -sd, - | sed 's/,/, /g')
+  [ -z "$copies" ] || models="{ $LLAMA_PORT, $copies }"
   echo 'table inet llm_box_web {'
   if [ "${2:-local}" = lan ]; then
     cat <<EOF
@@ -123,7 +131,7 @@ EOF
     type filter hook output priority filter; policy accept;
     meta skuid != $1 accept
     ct state established,related accept
-    ip daddr 127.0.0.1 tcp dport $LLAMA_PORT accept
+    ip daddr 127.0.0.1 tcp dport $models accept
     meta l4proto { tcp, udp } th dport 53 accept
     meta skuid $1 fib daddr type != local ip daddr . tcp dport @allowed_local accept
     meta skuid $1 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
@@ -143,6 +151,7 @@ exec_start() {
     for a in "$@"; do line+=" --listen $a:$PORT"; done
   fi
   line+=" --projects $PROJECTS --state $STATE --router http://127.0.0.1:$LLAMA_PORT --image localhost/$IMAGE"
+  for a in $(copy_ports); do line+=" --copy http://127.0.0.1:$a"; done
   # The agent's first model, as install.sh chose it for the terminal agent.
   model=$(sed -n 's/.*"defaultModel": *"\([^"]*\)".*/\1/p' /home/agent/.pi/agent/settings.json 2>/dev/null | head -1)
   [ -z "$model" ] || line+=" --default-model $model"
@@ -396,6 +405,17 @@ cmd_firewall() {
   [ -z "$active" ] || run_addresses
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web firewall' >/dev/null || true
   echo "The page's firewall table was brought up to date ($FW_FILE)."
+}
+
+# The copies of the model changed (bin/copies): the server and the firewall learn it.
+cmd_copies() {
+  [ -e $UNIT ] || return 0
+  local more='' a
+  for a in $(copy_ports); do more+=" --copy http://127.0.0.1:$a"; done
+  sed -i -E "/^ExecStart=/ { s# --copy [^ ]+##g; s#\$#$more# }" $UNIT
+  cmd_firewall
+  systemctl daemon-reload
+  systemctl try-restart llm-box-web.service
 }
 
 install_service() {
@@ -743,6 +763,7 @@ main() {
     app) shift; cmd_app "$@" ;;
     password) cmd_password ;;
     firewall) cmd_firewall ;;
+    copies) cmd_copies ;;
     search) shift; cmd_search "$@" ;;
     remove) cmd_remove ;;
     -h|--help) sed -n '4,15p' "$0" ;;

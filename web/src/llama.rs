@@ -20,6 +20,9 @@ pub struct Model {
     /// The router's word: loaded, loading, unloaded, failed…
     pub status: String,
     pub context: u64,
+    /// How many answers it writes at a time (`parallel` in models.ini).
+    #[serde(skip)]
+    pub places: usize,
     /// Context tokens above which Pi summarises the older messages.
     pub compact_at: u64,
     /// Cannot work with files or commands: the page says so.
@@ -147,7 +150,14 @@ pub fn parse_models(v: &Value) -> Vec<Model> {
                 .and_then(|w| w[1].parse::<u64>().ok())
                 .filter(|c| *c > 0)
                 .unwrap_or(DEFAULT_CONTEXT);
+            let places = args
+                .windows(2)
+                .find(|w| w[0] == "--parallel" || w[0] == "-np")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(1);
             Some(Model {
+                places,
                 chat_only: chat_only(&id),
                 id,
                 loaded: state == "loaded",
@@ -344,6 +354,7 @@ mod tests {
             m,
             vec![
                 Model {
+                    places: 1,
                     id: "tiny".into(),
                     loaded: true,
                     status: "loaded".into(),
@@ -352,6 +363,7 @@ mod tests {
                     chat_only: false
                 },
                 Model {
+                    places: 1,
                     id: "big".into(),
                     loaded: false,
                     status: "unloaded".into(),

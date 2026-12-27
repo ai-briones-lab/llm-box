@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# llm-box copies: on a box with several NVIDIA cards, one copy of the model on each of them, and
+# the page shares the conversations among them. Each copy is a service of its own, as
+# llama.service is, on a card and a port of its own (9941 for the second card, 9942 for the third...).
+# Without this, llama.cpp spreads one model over all the cards: room for a larger model, but
+# not faster, and one answer after the other.
+set -euo pipefail
+
+CONF_DIR=${CONF_DIR:-/etc/llm-box}
+UNITS=${UNITS:-/etc/systemd/system}
+LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
+CONF=${LLM_BOX_CONF:-$CONF_DIR/llm-box.conf}
+FILE=$CONF_DIR/copies
+MAIN=$UNITS/llama.service
+UNIT=$UNITS/llama-copy@.service
+DROP=$UNITS/llama.service.d/copies.conf
+CHECKOUT=''
+# shellcheck disable=SC1090
+[ ! -r "$CONF" ] || . "$CONF"
+
+fail() { echo "llm-box: $*" >&2; exit 1; }
+
+# cards -> "NAME, MEMORY" of each NVIDIA card, one a line.
+cards() { nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || true; }
+ports() { grep -xE '994[1-9]' "$FILE" 2>/dev/null || true; }
+
+# copy_unit -> the unit of a copy, made from the main one, so that both stay the same but for
+# the card and the port. Instance 1 has the second card (they count from 0).
+copy_unit() {
+  sed -E -e '1i # Written by llm-box copies from llama.service, removed by llm-box copies off.' \
+    -e 's/^Description=.*/Description=llama.cpp router, a copy on card %i (127.0.0.1:994%i only)/' \
+    -e '/^ExecStart=/ s/--port [0-9]+/--port 994%i/' \
+    -e '/^\[Service\]/a Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=%i' "$MAIN"
+}
+
+tell_the_page() {
+  [ ! -e "$UNITS/llm-box-web.service" ] || [ ! -x "$CHECKOUT/web.sh" ] || "$CHECKOUT/web.sh" copies
+}
+
+on() {
+  local n i
+  [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" = cuda ] || fail 'copies need NVIDIA cards with llama.cpp for CUDA (llm-box report says what is used)'
+  n=$(cards | grep -c . || true)
+  [ "$n" -ge 2 ] || fail "this box has $n NVIDIA card: a copy needs a card of its own"
+  [ "$n" -le 9 ] || n=9
+  grep -q '^ExecStart=.* --port [0-9]' "$MAIN" || fail "$MAIN is not as install.sh writes it: run install.sh again"
+  copy_unit > "$UNIT"
+  mkdir -p "$(dirname "$DROP")"
+  printf '# Written by llm-box copies: the main model service keeps the first card, the copies have the others.\n[Service]\nEnvironment=CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0\n' > "$DROP"
+  { echo '# The ports of the further copies of the model, one a graphics card. Written by llm-box copies.'
+    for ((i = 1; i < n; i++)); do echo "994$i"; done; } > "$FILE"
+  chmod 644 "$UNIT" "$DROP" "$FILE"
+  systemctl daemon-reload
+  systemctl restart llama.service
+  for ((i = 1; i < n; i++)); do systemctl enable "llama-copy@$i.service"; systemctl restart "llama-copy@$i.service"; done
+  tell_the_page
+  echo "On: $n cards, a copy of the model on each. The model must fit on one card now; the page loads it on"
+  echo 'each of them within a minute. How it goes: llm-box copies'
+}
+
+off() {
+  local p
+  [ -e "$FILE" ] || { echo 'There are no copies.'; return 0; }
+  for p in $(ports); do systemctl disable --now "llama-copy@${p#994}.service" 2>/dev/null || true; done
+  rm -f "$UNIT" "$DROP" "$FILE"
+  rmdir "$(dirname "$DROP")" 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl restart llama.service
+  tell_the_page
+  echo 'Off: one model service, which uses all the cards together.'
+}
+
+# refresh: after an update, the copies follow what install.sh wrote for the main service.
+refresh() {
+  local p new
+  [ -e "$FILE" ] && [ -e "$UNIT" ] || return 0
+  new=$(copy_unit)
+  [ "$new" != "$(cat "$UNIT")" ] || [ "${1:-}" = restart ] || return 0
+  printf '%s\n' "$new" > "$UNIT"
+  systemctl daemon-reload
+  for p in $(ports); do systemctl restart "llama-copy@${p#994}.service" || true; done
+}
+
+# state PORT -> the model a service has loaded.
+state() {
+  curl -sf --max-time 5 "http://127.0.0.1:$1/models" 2>/dev/null |
+    jq -r '[.data[] | select(.status.value != "unloaded") | "\(.id) (\(.status.value))"] | if . == [] then "no model loaded yet" else join(", ") end' 2>/dev/null ||
+    echo 'does not answer'
+}
+
+status() {
+  local list n p i
+  list=$(cards); n=$(grep -c . <<<"$list" || true)
+  if [ ! -e "$FILE" ]; then
+    if [ "$n" -lt 2 ]; then echo "No copies: this box has $n NVIDIA card. With a second one, each can hold a copy of the model, and two conversations are answered at once."
+    else echo "No copies: one model is spread over the $n cards. A copy on each answers $n conversations at once, when the model fits on one card: llm-box copies on"; fi
+    return 0
+  fi
+  echo 'A copy of the model on each card:'
+  printf '  card 0  %-34s %s\n' "$(sed -n 1p <<<"$list")" "$(state 9931)"
+  for p in $(ports); do i=${p#994}; printf '  card %s  %-34s %s\n' "$i" "$(sed -n "$((i + 1))p" <<<"$list")" "$(state "$p")"; done
+  echo 'A copy that says failed: the model is too large for that card (journalctl -u llama-copy@1).'
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case ${1:-status} in
+    status) status ;;
+    on) on ;;
+    off) off ;;
+    refresh) refresh "${2:-}" ;;
+    *) fail 'say on or off, or nothing to see how it stands: llm-box copies on' ;;
+  esac
+fi

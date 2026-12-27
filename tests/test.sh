@@ -32,7 +32,7 @@ rm -rf "$ft"
 mc=$(mktemp -d); mkdir "$mc/bin"; cp bin/model "$mc/bin/model"; echo '#!/bin/sh' > "$mc/bin/other"
 mkdir "$mc/sbin"; cp bin/vpn "$mc/sbin/vpn"; cp bin/agent-shell "$mc/bin/agent-shell"
 (BIN_DIR=$mc/bin SBIN_DIR=$mc/sbin LIB_DIR=$mc/lib; install_model_script; remove_old_commands)
-check 'the install puts the scripts beside the commands and removes the old commands' 'lib/agent-shell lib/model lib/vpn: bin/other' \
+check 'the install puts the scripts beside the commands and removes the old commands' 'lib/agent-shell lib/copies lib/model lib/vpn: bin/other' \
   "$(cd "$mc" && echo "$(echo lib/*): $(echo bin/*)$(ls sbin)")"
 cp bin/llm-box "$mc/bin/llm-box"; printf '#!/bin/sh\necho "model $*"\n' > "$mc/lib/model"
 check 'llm-box list finds it there' 'model list' "$(LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none "$mc/bin/llm-box" list)"
@@ -42,7 +42,7 @@ check 'llm-box context goes to it too, without sudo when models.ini can be writt
 printf '#!/bin/sh\necho "sudo $*"\n' > "$mc/sbin/sudo"; chmod +x "$mc/sbin/sudo"
 check 'and asks for sudo when it cannot' "sudo $mc/bin/llm-box context a 64k" \
   "$(PATH=$mc/sbin:$PATH LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none LLM_BOX_INI=$mc/none "$mc/bin/llm-box" context a 64k)"
-check 'llm-box help lists every command' 'agent app ask context get help key list load load-test password people permissions reload report rm search status unload update vpn web' \
+check 'llm-box help lists every command' 'agent app ask context copies get help key list load load-test password people permissions reload report rm search status unload update vpn web' \
   "$(bash bin/llm-box help | sed -n 's/^  llm-box \([a-z][a-z-]*\).*/\1/p' | sort -u | paste -sd' ')"
 check 'llm-box search takes on, off or status and nothing else' 'llm-box: say on, off or status: llm-box search on, llm-box search off, llm-box search status' \
   "$(LLM_BOX_CONF=$mc/none bash bin/llm-box search maybe 2>&1)"
@@ -327,7 +327,8 @@ check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-check 'web.sh builds its firewall and service' 'web tests: 91 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'web.sh builds its firewall and service' 'web tests: 95 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'copies of the model go on further cards, and away again' 'copies tests: 15 passed, 0 failed' "$(bash tests/copies.sh 2>&1 | tail -1)"
 check 'the helper for the projects'"'"' local addresses refuses what it should' 'web-addresses tests: 95 passed, 0 failed' "$(bash tests/web-addresses.sh 2>&1 | tail -1)"
 check 'llm-box shows the steps after the install' '0 failed' "$(bash tests/llm-box.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'Word, Excel and LibreOffice files are read, made and changed (or there is no image here to try it in)' 1 \

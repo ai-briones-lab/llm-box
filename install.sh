@@ -243,6 +243,8 @@ EOF
   systemctl daemon-reload
   systemctl enable llama.service
   if [ -z "$REBOOT_NEEDED" ]; then systemctl restart llama.service; fi
+  # The copies on further cards (llm-box copies), when there are any: the same program and options.
+  CONF_DIR=$CONF_DIR "$HERE/bin/copies" refresh restart
 }
 
 install_node() {
@@ -309,6 +311,7 @@ remove_old_commands() {
   local f
   install -D -m 755 "$HERE/bin/vpn" "$LIB_DIR/vpn"
   install -D -m 755 "$HERE/bin/agent-shell" "$LIB_DIR/agent-shell"
+  install -D -m 755 "$HERE/bin/copies" "$LIB_DIR/copies"
   for f in "$BIN_DIR/model" "$BIN_DIR/agent-shell" "$SBIN_DIR/vpn"; do
     if grep -qs '^# SPDX-License-Identifier: GPL-3.0-or-later' "$f"; then rm -f "$f"; fi
   done

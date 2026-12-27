@@ -245,5 +245,14 @@ check 'an image that cannot be pulled leaves the search off' 'no' "$( (search_en
 check 'another word is refused' "web.sh failed: search takes on, off or status, got 'maybe'" "$( (search_env; cmd_search maybe) 2>&1)"
 check 'no text of the search has a long dash' 0 "$( (search_words; search_file) | grep -c '—')"
 
+# Copies of the model on further cards (bin/copies): the server and the firewall know their ports.
+printf '# ports\n9941\n9942\n22\n9941 x\n' > "$t/copies"
+check 'the user of the page may reach the copies, and no other port' 1 "$(COPIES_FILE=$t/copies; nft_rules 990 | grep -c '^    ip daddr 127.0.0.1 tcp dport { 9931, 9941, 9942 } accept$')"
+check 'without copies the rule is the one it was' 1 "$(COPIES_FILE=$t/none; nft_rules 990 | grep -c '^    ip daddr 127.0.0.1 tcp dport 9931 accept$')"
+check 'the server is told of each' '--copy http://127.0.0.1:9941 --copy http://127.0.0.1:9942' "$(COPIES_FILE=$t/copies; exec_start --lan | grep -oE -- '--copy [^ ]+' | paste -sd' ' -)"
+(COPIES_FILE=$t/copies UNIT=$t/page.service; systemctl() { :; }; cmd_firewall() { :; }
+  printf '[Service]\nExecStart=/x --router http://127.0.0.1:9931 --copy http://127.0.0.1:9947 --image i\nRestart=no\n' > "$UNIT"; cmd_copies; cmd_copies)
+check 'an installed page is told again, once each' 'ExecStart=/x --router http://127.0.0.1:9931 --image i --copy http://127.0.0.1:9941 --copy http://127.0.0.1:9942' "$(grep ExecStart "$t/page.service")"
+
 echo "web tests: $passed passed, $failed failed"
 [ $failed = 0 ]

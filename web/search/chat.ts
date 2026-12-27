@@ -122,23 +122,23 @@ export default function (pi: any) {
   files(
     "run_command",
     "Run a command",
-    "Run a shell command in the chat's folder and return what it prints. Linux with python3 (standard library only) and node; nothing can be installed and there is no Internet. Only files in that folder are kept. Nothing keeps running after the command ends.",
+    "Run a shell command in the chat's folder and return what it prints. Linux with python3 (also docx, openpyxl), node and soffice (soffice --headless --convert-to pdf FILE makes a PDF of a document); nothing can be installed and there is no Internet. Only files in that folder are kept. Nothing keeps running after the command ends.",
     { command: text("The command, as for bash"), timeout: { type: "number", description: "Seconds before it is stopped (60 if left out, at most 300)" } },
     ["command"],
   );
-  files("read_file", "Read a file", "Read a text file of the chat's folder, or the text of a PDF.",
-    { path, page: { type: "number", description: "For a PDF: the page to start at (1 if left out)" } }, ["path"]);
+  files("read_file", "Read a file", "Read a file of the chat's folder: text, PDF, Word (.docx), Excel (.xlsx) or LibreOffice (.odt, .ods).",
+    { path, page: { type: "number", description: "For a long file: the page or part to start at (1 if left out)" } }, ["path"]);
   files(
     "write_file",
     "Write a file",
-    "Write a file in the chat's folder: a new one, or the whole of one that is there. Folders are made as needed.",
+    "Write a file in the chat's folder: a new one, or the whole of one that is there. Folders are made as needed. For .docx, .odt or .pdf give Markdown as content, for .xlsx or .ods a table in CSV (formulas like =SUM(B2:B5); a line # Name starts a sheet): a real document is made of it.",
     { path, content: text("The whole content of the file") },
     ["path", "content"],
   );
   files(
     "edit_file",
     "Change a file",
-    "Replace one piece of a text file. oldText must be in the file exactly once.",
+    "Replace one piece of a text, Word or LibreOffice file; the rest keeps its look. oldText must be in the file exactly once. In a spreadsheet oldText is the cell, like B3 or Sheet!B3 (or A5:C6, then one line a row with | between cells), and newText its new value or formula alone.",
     { path, oldText: text("The exact text to replace"), newText: text("The text to put in its place") },
     ["path", "oldText", "newText"],
   );

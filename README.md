@@ -595,9 +595,9 @@ or turned on by root for this.
 
 - Text of any kind (`.txt`, `.md`, `.csv`, `.json`, code): yes. A long file is shown to the
   model in part, and it can read the rest piece by piece with a command.
-- Spreadsheets and documents (`.xlsx`, `.docx`, `.odt`): not directly. They are zip archives of
-  XML; the model can open them with Python and often gets the numbers out, but there is no
-  spreadsheet library. Saving the sheet as `.csv` first works much better.
+- Word, Excel and LibreOffice files (`.docx`, `.xlsx`, `.odt`, `.ods`): yes, see
+  [below](#word-excel-and-libreoffice-files). The older `.doc`, `.xls` and `.rtf` can be read.
+  A file with a password cannot be opened, and PowerPoint files are not read.
 - PDF: its text, with the tables kept in columns, page by page: of a long one the model gets the
   first pages and reads on from there. The program that takes it apart (poppler) runs in the
   chat's own container, not on the box. A scan is a picture of a page and holds no text: the
@@ -606,8 +606,36 @@ or turned on by root for this.
   cannot be changed here either.
 - Pictures: no. The model cannot see them, and Python has no image library here. You can still
   keep pictures in the folder, and the model can write an SVG drawing or a web page.
-- What runs: Python 3 with its standard library only (no numpy, pandas or matplotlib), Node,
-  and the usual shell tools. Nothing can be installed: there is no network.
+- What runs: Python 3 with its standard library and the libraries for Word and Excel files (no
+  numpy, pandas or matplotlib), Node, LibreOffice without a window, and the usual shell tools. Nothing can be installed: there is no network.
+
+### Word, Excel and LibreOffice files
+
+Attach a file and ask, or ask for one: "make an offer as a Word document", "put this in an Excel
+file with a total", "client C5 worked 9 hours, not 5".
+
+- **Reading.** The model sees the text of a document with its headings, lists, tables, headers,
+  footers and notes; of a spreadsheet every cell with its address, its value and its formula. A
+  long file comes in parts. Pictures and charts are not seen, and tracked changes are shown as if
+  they were accepted.
+- **Making.** The model writes text or a table, and the box makes a real file of it: `.docx`,
+  `.odt` or `.pdf`, `.xlsx` or `.ods`. Formulas are calculated. The look is plain (A4, one font,
+  tables with lines).
+- **Changing.** Only the words or the cells that change are written; the rest of the file stays as
+  it is: letterhead, fonts, colours, charts, column widths. A bold word in a changed sentence
+  stays bold. After a change in a spreadsheet the model is told which results moved with it, and
+  which formulas now give an error. A file that is there is never written over as a whole: a
+  new version gets another name.
+- **Your template.** Attach your own letter or form with places to fill in, such as `NAME` or an
+  empty cell, and ask the model to fill it: that keeps your look better than asking for a new one.
+
+Check what matters before you send it: a small model can still put a number in the wrong place,
+or say that it did something it did not do. What cannot be changed here: tracked changes,
+comments and pictures, rows and columns moved in a spreadsheet, formulas that fill several
+cells at once, and the look itself (ask for it in the program you open the file with).
+
+All of this runs in the container of the chat, without a network, as the commands do. LibreOffice
+makes the image of the agent about 440 MB larger; `llm-box update` builds it.
 
 **How it is kept apart.**
 

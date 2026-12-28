@@ -45,6 +45,7 @@ check 'a newer file is told, with what there is to download' 'A newer version of
 check 'the check downloads nothing' 'no' "$([ -e "$t/download" ] && echo yes || echo no)"
 check 'llm-box status tells it too' 1 "$("$M" status 2>/dev/null | grep -c '^A newer version of big')"
 check 'and llm-box list' 1 "$("$M" list 2>/dev/null | grep -c '^A newer version of big')"
+check 'which also tells what was never downloaded' '1 1' "$("$M" list 2>/dev/null | grep -cE '^  not downloaded +absent$') $("$M" list 2>/dev/null | grep -cE '^  unloaded +file$')"
 touch "$t/offline"; out=$("$M" get --check 2>&1); check 'without the Internet it says so' '1 1' "$? $(grep -c 'does not answer: not known' <<<"$out")"
 check 'and what was known stays' 25000000000 "$(jq .newer.big "$t/newer.json")"; rm "$t/offline"
 printf '[]' > "$t/hub/tree"; "$M" get --check >/dev/null; check 'files that are not published any more are no newer version' '{}' "$(jq -c .newer "$t/newer.json")"

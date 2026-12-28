@@ -984,12 +984,15 @@ ask_model() {
 }
 
 main() {
-  local cmd=${1:-help} name=${2:-} pid reason question=''
+  local cmd=${1:-help} name=${2:-} pid reason question='' absent
   case $cmd in
     list)
       if api "$URL/health" >/dev/null 2>&1; then
         echo 'Known by the model service:'
-        api "$URL/models" | jq -r '.data[] | "  \(.status.value)\t\(.id)"' | sort -k2 | awk -F'\t' '{printf "%-12s %s\n", $1, $2}'
+        absent=$(jq -ce '.absent // []' "$NEWER" 2>/dev/null) || absent='[]'
+        api "$URL/models" | jq -r --argjson a "$absent" '.data[] | .id as $n
+          | "  \(if .status.value == "unloaded" and ($a | index([$n])) then "not downloaded" else .status.value end)\t\($n)"' |
+          sort -t$'\t' -k2 | awk -F'\t' '{printf "%-18s %s\n", $1, $2}'
       else
         echo "The model service does not answer on $URL (systemctl status llama)."
       fi

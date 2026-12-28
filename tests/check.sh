@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.." || exit 1
 scripts='copies dev llm-box mail models ocr office report rust uninstall vpn web-addresses web-certificate web'
 declare -A run=([own]='TEST_OWN_ONLY=1 bash tests/test.sh'
   [transcribe]='python3 tests/transcribe_test.py' [nextcloud]='python3 -W ignore tests/nextcloud_test.py'
-  [shellcheck]='grep -lE "^#!.*(bash|/sh)$" *.sh bin/* web/src/*.sh tests/*.sh tests/page/*.sh | xargs -P 4 -n 4 shellcheck -S error'
+  [shellcheck]='grep -lE "^#!.*(bash|/sh)$" *.sh bin/* web/src/*.sh tests/*.sh tests/*/*.sh | xargs -P 4 -n 4 shellcheck -S error'
   [server]='cd web && cargo clippy -q --locked --all-targets -- -D warnings && cargo test -q --locked'
   [page]='bash tests/page/page.sh')
 for s in $scripts; do run[$s]="bash tests/$s.sh"; done

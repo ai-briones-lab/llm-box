@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# What the real model makes of it, on a machine where llm-box runs and a model is loaded (llm-box load NAME).
+#   sudo tests/model/model.sh [PART...]     parts: agent scan mail speed; about 20 minutes with qwen4
+# A model does not answer the same way twice: each question is asked three times (ROUNDS), and each part has a
+# pass mark, made for qwen4 on a graphics card. Ends with "model tests: ok".
+# The page tested is a copy of its own, with its own port, projects and containers: nothing of the installed one is
+# touched, but both ask the same model, so people wait longer meanwhile. PAGE_BIN: another llm-box-web than the installed one.
+# THINKING=low, medium or high: the agent tasks with that thinking, instead of none.
+# Marks: at least SPEED=18 tokens a second, first word after FIRST=8 seconds alone and FIRST3=30 with three people.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+user=llmbox home=/var/lib/llm-box-web image=localhost/llm-box-agent router=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
+ROUNDS=${ROUNDS:-3} SPEED=${SPEED:-18} FIRST=${FIRST:-8} FIRST3=${FIRST3:-30}
+parts=("$@"); [ $# -gt 0 ] || parts=(agent scan mail speed)
+stop() { echo "model tests: failed ($1)"; exit 1; }
+[ "$(id -u)" = 0 ] || stop 'as root, please'
+uid=$(id -u "$user" 2>/dev/null) || stop 'the page is not installed here: llm-box web'
+LLM_BOX_MAIL_MODEL=$(curl -fs "$router/models" | jq -r '[.data[] | select(.status.value == "loaded") | .id][0] // empty')
+[ -n "$LLM_BOX_MAIL_MODEL" ] || stop 'no model is loaded: llm-box load NAME'
+export LLM_BOX_MAIL_MODEL LLAMA_BASE_URL=$router
+echo "model: $LLM_BOX_MAIL_MODEL"
+
+unit=llm-box-model-tests
+D=$(mktemp -d /srv/lbm.XXXX)
+as() { (cd "$D" && runuser -u "$user" -- env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" "$@"); }
+clean() {
+  systemctl stop "$unit" 2>/dev/null
+  as "$D/podman" rm -f -a -t 0 >/dev/null 2>&1
+  as podman unshare rm -rf "$D/store" "$D/projects" "$D/state" 2>/dev/null
+  rm -rf "${D:?}" "/run/user/$uid/lbm"
+}
+trap clean EXIT
+trap 'exit 1' INT TERM
+
+page() { # the copy of the page, once
+  [ -z "${PAGE:-}" ] || return 0
+  local port
+  printf '#!/bin/sh\nexec podman --root %s/store --runroot /run/user/%s/lbm --storage-driver overlay "$@"\n' "$D" "$uid" > "$D/podman"
+  chmod 755 "$D" "$D/podman"
+  mkdir "$D/projects" "$D/state" "$D/tests"
+  cp "$here/tasks.mjs" "$repo/tests/ocr_scan.py" "$D/tests"
+  cp "${PAGE_BIN:-/usr/local/bin/llm-box-web}" "$D/llm-box-web"
+  cat > "$D/tests/page.txt" <<'TEXT'
+Atelier Dupont Sàrl                      Lausanne, 15 juillet 2026
+
+
+Association Les Tilleuls
+Chemin des Vignes 12
+1095 Lutry
+
+Facture 2026-207
+
+Article                       Quantité       Montant CHF
+--------------------------------------------------------
+Tables pliantes                      6            148.50
+Nappes blanches                     12             96.80
+Tentes de jardin                     2            312.00
+Rallonges électriques                5             57.35
+Chaises de bois                     45            204.75
+Lampes de table                      9             88.20
+Transport aller et retour            1            265.60
+Nettoyage                            1            111.40
+--------------------------------------------------------
+Total CHF                                       1'284.60
+
+Payable jusqu'au 14 août 2026.
+TEXT
+  chown -R "$user:" "$D"
+  as sh -c "podman save $image 2>/dev/null | ./podman load -q" >/dev/null || return 1
+  port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
+  systemd-run -q --collect --unit="$unit" --uid="$user" --gid="$user" -p WorkingDirectory="$D" \
+    --setenv=HOME="$home" --setenv=XDG_RUNTIME_DIR="/run/user/$uid" --setenv=DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    "$D/llm-box-web" --podman "$D/podman" --image "$image" --listen "127.0.0.1:$port" --projects "$D/projects" --state "$D/state" \
+    --router "$router" --default-model "$LLM_BOX_MAIL_MODEL" --permissions "$D/permissions" --search-file "$D/search" --addresses-status "$D/addresses" || return 1
+  PAGE=http://127.0.0.1:$port
+  for _ in $(seq 100); do curl -fs -o /dev/null "$PAGE/login" && return 0; sleep 0.2; done
+  journalctl -u "$unit" -n 20 --no-pager -o cat; return 1
+}
+
+# As root: the firewall lets the page's user reach nothing on this machine but the model.
+agent() { page && PAGE=$PAGE DIR=$D node "$D/tests/tasks.mjs" agent "$ROUNDS"; }
+
+scan() {
+  page || return 1
+  # shellcheck disable=SC2016 # for the shell in the container
+  as "$D/podman" run --rm --network none -v "$D/tests:/t" -e HOME=/tmp "$image" sh -c 'cd /t && soffice --headless --convert-to pdf page.txt >/dev/null 2>&1 &&
+    pdftoppm -r 150 -gray -singlefile page.pdf page && python3 ocr_scan.py scan.pdf page.pgm 1' || { echo 'FAIL the scan could not be made'; return 1; }
+  PAGE=$PAGE DIR=$D SCAN=$D/tests/scan.pdf node "$D/tests/tasks.mjs" scan "$ROUNDS"
+}
+
+mail() { python3 "$here/mails.py" "$ROUNDS"; }
+
+# The table of "llm-box load-test 1 3": the slowest first word of a line, and its writing speed.
+speed() {
+  local n said bad=0
+  for n in $(seq "$ROUNDS"); do
+    said=$("$repo/loadtest.sh" 1 3) || { printf '%s\nFAIL speed: the load test broke off\n' "$said"; return 1; }
+    awk -v n="$n" -v speed="$SPEED" -v first="$FIRST" -v first3="$FIRST3" '
+      /tokens\/s/ { gsub(/[\/s]/, " "); people = $1; slowest = $3; rate = $6
+        good = slowest <= (people == 1 ? first : first3) && (people > 1 || rate >= speed)
+        if (!good) bad = 1
+        printf "%s speed, round %d, %d at once: first word %s s, %s tokens a second each\n", good ? "ok  " : "FAIL", n, people, slowest, rate; seen++ }
+      END { exit bad || seen != 2 }' <<<"$said" || { bad=1; printf '%s\n' "$said"; }
+  done
+  return $bad
+}
+
+bad=0
+for p in "${parts[@]}"; do
+  case $p in agent|scan|mail|speed) ;; *) stop "there is no part $p" ;; esac
+  "$p" || bad=1
+done
+if [ $bad = 0 ]; then echo 'model tests: ok'; else echo 'model tests: failed'; exit 1; fi

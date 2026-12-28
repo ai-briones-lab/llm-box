@@ -932,6 +932,13 @@ pushed. A part this machine cannot run counts as failed, unless `ALLOW_NOT_RUN` 
 Chromium with real containers and a stand-in model (about 3 minutes; needs Podman, Node 22 and the agent's image): signing in,
 projects, history, backups, chats, accounts, mail, and how every view looks on a desk and a phone, light and dark.
 
+Two more need a real machine, as root:
+- `tests/vm/run.sh BUNDLE` (needs KVM, QEMU and about 10 minutes) installs the version people have on a clean Debian 13 that is thrown
+  away afterwards, updates it to the version under test and looks whether everything the person had is still there; then limits,
+  networks, a restart, the VPN, online search, the way back and `uninstall`. The machine cannot reach the local network.
+- `tests/model/model.sh` asks the model that is loaded: six simple tasks as an agent, a scanned invoice, ten made-up mails, and how fast
+  it answers one person and three. Each three times, with a pass mark (about 20 minutes with `qwen4`).
+
 `tests/test.sh` checks the quant choice, `llm-box context`, the VPN device manager, `report.sh`, `llm-box`, `uninstall.sh`, `web.sh`
 and its helper for the local addresses (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
 there (`cd web && cargo test`: the server with a stand-in router and agent, no container). The app has

@@ -4,8 +4,9 @@
 //!
 //! The container's numbers are the kernel's own, read from its cgroup (a few small files, no
 //! Podman): Podman is asked only where that cgroup is, once, and again when it is gone. The
-//! card is asked through `nvidia-smi`, never twice at once, its answer kept a few seconds, and
-//! a machine without one is left alone for a good while.
+//! NVIDIA card is asked through `nvidia-smi`, never twice at once, its answer kept a few
+//! seconds, and a machine without one is left alone for a good while. A Radeon's numbers are
+//! files of the kernel's driver.
 
 use std::{
     collections::HashMap,
@@ -38,6 +39,8 @@ const NVIDIA_QUERY: [&str; 2] = [
     "--format=csv,noheader,nounits",
 ];
 const MIB: u64 = 1024 * 1024;
+/// Less memory of its own than this is the graphics chip of a processor, not a card.
+const SMALLEST_RADEON: u64 = 3 * 1024;
 
 /// The memory of the box, in MiB: used is what programs hold, the kernel's file cache left out
 /// (`MemTotal` less `MemAvailable` of /proc/meminfo).
@@ -99,7 +102,7 @@ pub fn cores_used(before_usec: u64, now_usec: u64, between: Duration) -> Option<
     (now_usec >= before_usec && micros > 0.0).then(|| (now_usec - before_usec) as f64 / micros)
 }
 
-/// One graphics card as `nvidia-smi` tells it; a value it does not know ("[N/A]") is None.
+/// One graphics card as its driver tells it; a value it does not know ("[N/A]") is None.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Card {
     pub memory_used_mb: Option<u64>,
@@ -128,6 +131,35 @@ pub fn cards(csv: &str) -> Vec<Card> {
             known.then_some(card)
         })
         .collect()
+}
+
+/// The Radeon cards, from the files the amdgpu driver keeps for each (bytes, bytes, percent) in
+/// `/sys/class/drm/cardN/device`, in the order of their numbers.
+pub fn radeon_cards(drm: &Path) -> Vec<Card> {
+    let mut found: Vec<(u32, Card)> = std::fs::read_dir(drm)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            // `card1` is a card, `card1-DP-4` one of its sockets.
+            let number = e.file_name().to_str()?.strip_prefix("card")?.parse().ok()?;
+            let value = |name: &str| -> Option<u64> {
+                let text = std::fs::read_to_string(e.path().join("device").join(name)).ok()?;
+                text.trim().parse().ok()
+            };
+            let total = value("mem_info_vram_total")? / MIB;
+            let card = Card {
+                memory_used_mb: value("mem_info_vram_used").map(|b| b / MIB),
+                memory_total_mb: Some(total),
+                load_percent: value("gpu_busy_percent")
+                    .and_then(|p| u32::try_from(p).ok())
+                    .filter(|p| *p <= 100),
+            };
+            (total >= SMALLEST_RADEON).then_some((number, card))
+        })
+        .collect();
+    found.sort_by_key(|(number, _)| *number);
+    found.into_iter().map(|(_, card)| card).collect()
 }
 
 /// A project's container now. Every number is null when it is not known: the container is
@@ -211,6 +243,8 @@ struct CardState {
 #[derive(Debug)]
 pub struct Live {
     pub nvidia_smi: String,
+    /// Where the kernel lists the graphics cards.
+    pub drm: PathBuf,
     containers: tokio::sync::Mutex<HashMap<String, Seen>>,
     card: tokio::sync::Mutex<CardState>,
 }
@@ -219,6 +253,7 @@ impl Default for Live {
     fn default() -> Self {
         Live {
             nvidia_smi: "nvidia-smi".into(),
+            drm: "/sys/class/drm".into(),
             containers: Default::default(),
             card: Default::default(),
         }
@@ -293,8 +328,14 @@ impl Live {
         })
     }
 
-    /// The graphics cards; none when there is no card or no `nvidia-smi`.
+    /// The graphics cards, NVIDIA's first; none when there is none, or none that can be asked.
     pub async fn cards(&self) -> Vec<Card> {
+        let mut all = self.nvidia_cards().await;
+        all.extend(radeon_cards(&self.drm));
+        all
+    }
+
+    async fn nvidia_cards(&self) -> Vec<Card> {
         let mut c = self.card.lock().await;
         let now = Instant::now();
         if c.absent_until.is_some_and(|until| now < until) {
@@ -554,6 +595,7 @@ mod tests {
         let mut app = crate::build_app(&args).await.unwrap();
         app.store.create("demo", Default::default()).unwrap();
         app.live.nvidia_smi = format!("{d}/smi");
+        app.live.drm = format!("{d}/drm").into();
         if podman {
             script(
                 &t.path().join("podman.sh"),
@@ -589,6 +631,32 @@ mod tests {
         let status = r.status();
         let body = r.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn a_radeon_is_read_from_the_kernel_and_the_processor_s_chip_left_out() {
+        let (t, app, key) = server(false).await;
+        let drm = t.path().join("drm");
+        let device = |card: &str, total: &str, used: &str, busy: &str| {
+            let dir = drm.join(card).join("device");
+            write(&dir, "mem_info_vram_total", total);
+            write(&dir, "mem_info_vram_used", used);
+            write(&dir, "gpu_busy_percent", busy);
+        };
+        device("card10", "8573157376\n", "1048576\n", "nonsense\n");
+        device("card1", "17163091968\n", "16158441472\n", "97\n");
+        // The chip of a processor (512 MB set aside), a socket of the card, a card of Intel.
+        device("card0", "536870912\n", "1048576\n", "3\n");
+        device("card1-DP-1", "17163091968\n", "0\n", "0\n");
+        write(&drm.join("card2").join("device"), "vendor", "0x8086\n");
+        let (_, v) = ask(&app, "/api/use", Some(&key)).await;
+        assert_eq!(
+            v["cards"],
+            json!([
+                {"memory_used_mb": 15409, "memory_total_mb": 16368, "load_percent": 97},
+                {"memory_used_mb": 1, "memory_total_mb": 8176, "load_percent": null},
+            ])
+        );
     }
 
     #[tokio::test]

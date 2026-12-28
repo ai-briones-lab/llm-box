@@ -1695,6 +1695,8 @@ async fn in_box(
         Runtime::Local { .. } => {
             let mut c = Command::new("bash");
             c.args(["-c", script])
+                // As in the container: what bash says is read below, in English.
+                .env("LC_ALL", "C.UTF-8")
                 .current_dir(chat_dir(&app.store, id))
                 .process_group(0);
             c

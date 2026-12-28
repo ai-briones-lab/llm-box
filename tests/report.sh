@@ -19,6 +19,7 @@ stub systemctl 'case $1 in is-active) echo active ;; is-enabled) echo enabled ;;
 printf '#!/bin/bash\ncase $1 in --version) echo "version: 1.2.0-dev (build 13435, commit 0c93da0d7)" ;; --list-devices) printf "Available devices:\\n  CUDA0: NVIDIA GeForce RTX 3080 (10240 MiB, 9800 MiB free)\\n" ;; esac\n' \
   > "$t/llama/current/llama-server"; chmod +x "$t/llama/current/llama-server"; echo cuda > "$t/llama/current/.backend"
 export PATH="$t/bin:$PATH" EFIVARS="$t/efi" LLAMA_ROOT="$t/llama" LLM_BOX_INI="$t/none" WEB_UNIT="$t/none"
+export WEB_ADDRESSES="$t/none" WEB_FW="$t/none" WEB_ACCOUNT="$t/none" WEB_SEARCH="$t/none"
 export LLAMA_BASE_URL=${LLAMA_BASE_URL:-http://127.0.0.1:1}
 R="$here/../report.sh"
 pass=0; fail=0

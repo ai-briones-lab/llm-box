@@ -1073,6 +1073,8 @@ async fn unpack(
     let mut tar = app
         .runtime
         .as_owner("tar", &args)
+        // tar_failed reads what it says: in English, whatever the system's language.
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

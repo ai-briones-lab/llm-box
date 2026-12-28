@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Tests of web.sh's pure parts (no root, no Podman). The server has its own: cd web && cargo test.
 set -u
+PATH=$PATH:/usr/sbin:/sbin  # nft, for a user whose PATH has no sbin
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/../web.sh"
 passed=0 failed=0
@@ -94,6 +95,7 @@ fw_env() { # the stand-ins, for the subshells below
   nft() { { echo "nft $*"; [ "${*: -1}" != - ] || cat; } >> "$t/fwcalls"; }
   install() { local a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done; command install "${a[@]}"; }
   run_addresses() { echo "helper $ADDR_BIN" >> "$t/fwcalls"; }
+  port80_user() { echo apache2; }
 }
 (
   fw_env; sed 's/meta skuid 990 ip/ip/' "$t/fw-lan" > "$FW_FILE"
@@ -133,6 +135,15 @@ check 'and is this version again' yes "$(cmp -s "$t/sys/sbin/llm-box-web-address
   cmd_firewall >/dev/null
 )
 check 'with the firewall service stopped nothing is loaded' 0 "$(grep -c '^nft\|^helper' "$t/fwcalls")"
+# What held port 80 at the install is gone; a page kept off the network never takes it.
+(
+  fw_env; port80_user() { :; }
+  cp "$t/fw-lan" "$FW_FILE"; cmd_firewall > "$t/fw-freed"; cmp -s "$FW_FILE" "$t/fw-80" && echo taken > "$t/fw-result80"
+  cmd_firewall > "$t/fw-freed2"
+  nft_rules 990 local no-port80 > "$FW_FILE"; cmd_firewall >/dev/null; { grep -c 'dport 80' "$FW_FILE" || true; } >> "$t/fw-result80"
+)
+check 'port 80 is taken once it is free, never by a page kept local' 'taken 0' "$(paste -sd' ' "$t/fw-result80")"
+check 'and it is said, once' '1 0' "$(grep -c '^Port 80 is free now' "$t/fw-freed") $(wc -l < "$t/fw-freed2")"
 check 'the install brings the helper with the table' 1 "$(declare -f install_firewall | grep -c '^ *install_addresses')"
 check 'and starts watching' 1 "$(declare -f install_service | grep -c 'systemctl restart llm-box-web-addresses.path')"
 check 'remove takes the helper, its units and what it said away' 'yes yes' \

@@ -239,7 +239,8 @@ async fn going_back_restores_the_files_and_is_undone_by_going_back_again() {
     let state = |dir: &FsPath| {
         (
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
-            mode(&dir.join("run.sh")),
+            // Git keeps only whether a file can be run; the rest is the umask's.
+            mode(&dir.join("run.sh")) & 0o100,
             std::fs::read_to_string(dir.join("d/gone.txt")).ok(),
             dir.join("new.txt").exists(),
             std::fs::read_link(dir.join("link")).unwrap(),
@@ -249,7 +250,7 @@ async fn going_back_restores_the_files_and_is_undone_by_going_back_again() {
         state(&dir),
         (
             "one\n".into(),
-            0o755,
+            0o100,
             Some("here\n".into()),
             false,
             "a.txt".into()
@@ -273,7 +274,7 @@ async fn going_back_restores_the_files_and_is_undone_by_going_back_again() {
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(
         state(&dir),
-        ("two\n".into(), 0o644, None, true, "new.txt".into())
+        ("two\n".into(), 0, None, true, "new.txt".into())
     );
     assert!(!dir.join("d").exists());
     let h = history(&e, "site").await;

@@ -9,6 +9,8 @@
 # and think in between make far fewer requests than this. Run it when nobody works on the box:
 # they would wait too. It asks the model service directly; nothing is kept.
 set -uo pipefail
+# Bash writes the time with the comma of the system's language, which awk does not read.
+unset LC_ALL; export LC_NUMERIC=C
 
 URL=${LLAMA_BASE_URL:-http://127.0.0.1:9931}
 WORDS=${LOADTEST_WORDS:-900}      # of text in the first message, about 1200 tokens

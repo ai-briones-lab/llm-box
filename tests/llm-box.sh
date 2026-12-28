@@ -106,6 +106,10 @@ ok 'web installs the page when it is missing, on the local network' '[ "$c" = "w
 unit 0.0.0.0
 out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
 ok 'a page on the network and running is left alone' '[ -z "$c" ]'
+echo 'table without port 80' > "$t/fw-9932"
+out=$(WEB_UNIT=$t/web.service WEB_FW=$t/fw-9932 "$B" web); c=$(calls)
+ok 'without port 80 web asks web.sh to take it, if it is free now' '[ "$c" = "web.sh firewall" ] && grep -q "http://192.168.20.150:9932$" <<<"$out"'
+out=$(WEB_UNIT=$t/web.service "$B" web); c=$(calls)
 ok 'web gives the address on this network' 'grep -q "from any computer or phone on this network: http://192.168.20.150$" <<<"$out"'
 ok 'and where the name and password come from, without SSH' 'grep -q "llm-box password" <<<"$out" && ! grep -q "ssh -L" <<<"$out" && ! grep -q "llm-box key" <<<"$out"'
 ok 'and that it is not encrypted' 'grep -q "not encrypted" <<<"$out"'
@@ -212,7 +216,9 @@ ok 'an install without options is updated without' '[ "$c" = "install.sh " ] && 
 update $'INSTALL_ARGS=()\nLLAMA_TAG=b13171'
 ok 'a pinned llama.cpp stays pinned' '[ "$c" = "install.sh  tag=b13171" ]'
 echo cpu > "$t/llama/current/.backend"; rm -f "$t/bin/pi"
-update ''
+# Also on a machine that has Pi: bash reads this file first, and "command" does not find it.
+echo 'command() { [ "$*" != "-v pi" ] || return 1; builtin command "$@"; }' > "$t/no-pi"
+export BASH_ENV="$t/no-pi"; update ''; unset BASH_ENV
 ok 'options not kept by an older install are read from the machine' '[ "$c" = "install.sh --backend cpu --no-agent" ]'
 echo cuda > "$t/llama/current/.backend"; stub pi true
 update ''

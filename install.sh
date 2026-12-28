@@ -68,8 +68,11 @@ enrol_dkms_key() {
 }
 interactive() { [ -t 0 ]; }
 
+# apt_has PACKAGE: the APT sources offer it. In English: apt-cache speaks the system's language.
+apt_has() { LC_ALL=C apt-cache policy "$1" | grep 'Candidate: [0-9]' >/dev/null; }
+
 install_nvidia_debian() {
-  if ! apt-cache policy nvidia-kernel-dkms | grep -q 'Candidate: [0-9]'; then
+  if ! apt_has nvidia-kernel-dkms; then
     cat > /etc/apt/sources.list.d/99local_llm-box-nonfree.sources <<EOF
 Types: deb
 URIs: http://deb.debian.org/debian
@@ -104,7 +107,7 @@ install_gpu_driver() {
       apt_install mesa-vulkan-drivers libvulkan1
       if lspci | grep -Ei 'vga|3d controller|display' | grep -Eqi 'amd|ati|radeon'; then
         # Without its firmware a Radeon stays in a basic mode that Vulkan cannot use.
-        if apt-cache policy firmware-amd-graphics | grep -q 'Candidate: [0-9]'; then
+        if apt_has firmware-amd-graphics; then
           apt_install firmware-amd-graphics
         else
           warn "firmware-amd-graphics is not available: add 'non-free-firmware' to the APT sources"

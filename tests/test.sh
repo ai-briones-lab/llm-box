@@ -119,6 +119,13 @@ rm "$kt/mok.pub" "$kt/enrolled"
 check 'a missing key is reported' 'missing' "$(enrol yes)"
 rm -rf "$kt"
 
+# apt-cache speaks the system's language unless it is asked for English.
+apt_offers() { (
+  eval "apt-cache() { if [ \"\${LC_ALL:-}\" = C ]; then echo '  Candidate: $1'; else echo '  Candidat : $1'; fi; }"
+  LC_ALL='' LANG=fr_CH.UTF-8; if apt_has firmware-amd-graphics; then echo yes; else echo no; fi); }
+check 'a package is found on a system in French' yes "$(apt_offers 20250410-2)"
+check 'and one without a candidate is not' no "$(apt_offers '(none)')"
+
 # Which build of llama.cpp a machine gets, from what lspci shows.
 backend_for() { (lines=$1; lspci() { printf "%b\n" "$lines"; }; detect_backend); }
 check 'an NVIDIA card gets CUDA, even next to an Intel chip' cuda "$(backend_for '00:02.0 VGA compatible controller: Intel Corporation CometLake-S GT2 [UHD Graphics 630]\n01:00.0 VGA compatible controller: NVIDIA Corporation GA102 [GeForce RTX 3080]')"
@@ -366,7 +373,7 @@ check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
-check 'web.sh builds its firewall and service' 'web tests: 117 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
+check 'web.sh builds its firewall and service' 'web tests: 119 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
 check 'copies of the model go on further cards, and away again' 'copies tests: 25 passed, 0 failed' "$(bash tests/copies.sh 2>&1 | tail -1)"
 check 'a recording becomes a text' OK "$(python3 tests/transcribe_test.py 2>&1 | tail -1)"
 check 'answers from a Nextcloud, each person from their own files only' OK "$(python3 -W ignore tests/nextcloud_test.py 2>&1 | tail -1)"

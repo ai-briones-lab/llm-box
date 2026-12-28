@@ -307,6 +307,17 @@ pub fn write_agent_config(
     if s.get("defaultThinkingLevel").is_none() {
         s["defaultThinkingLevel"] = json!("off");
     }
+    // Qwen 4 is the exception: as an agent it got 46 of 54 simple tasks right without thinking
+    // and 52 with a little (tests/model). A level set by hand in the file stays.
+    if models.iter().any(|m| m.id == "qwen4") {
+        if !s["modelThinkingLevels"].is_object() {
+            s["modelThinkingLevels"] = json!({});
+        }
+        let level = &mut s["modelThinkingLevels"][format!("{PROVIDER}/qwen4")];
+        if level.is_null() {
+            *level = json!("low");
+        }
+    }
     if !s["compaction"].is_object() {
         s["compaction"] = json!({});
     }
@@ -442,6 +453,29 @@ mod tests {
             serde_json::from_slice(&std::fs::read(t.path().join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(s["defaultThinkingLevel"], "medium");
+    }
+
+    #[test]
+    fn qwen4_thinks_a_little_unless_told_otherwise() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("settings.json");
+        let levels = |ids: &str| {
+            let models = parse_models(&serde_json::from_str(ids).unwrap());
+            write_agent_config(t.path(), "http://x:1", &models, None).unwrap();
+            let s: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(s["defaultThinkingLevel"], "off", "the other models");
+            s["modelThinkingLevels"].clone()
+        };
+        assert_eq!(levels(r#"{"data": [{"id": "qwen3.5-4b"}]}"#), Value::Null);
+        // Also in a project made before.
+        let both = r#"{"data": [{"id": "qwen3.5-4b"}, {"id": "qwen4"}]}"#;
+        assert_eq!(levels(both), json!({"llm-box/qwen4": "low"}));
+        std::fs::write(
+            &file,
+            r#"{"defaultThinkingLevel":"off","modelThinkingLevels":{"llm-box/qwen4":"off"}}"#,
+        )
+        .unwrap();
+        assert_eq!(levels(both), json!({"llm-box/qwen4": "off"}));
     }
 
     #[test]

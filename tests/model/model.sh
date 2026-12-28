@@ -7,7 +7,7 @@
 # pass mark, made for qwen4 on a graphics card. Ends with "model tests: ok".
 # The page tested is a copy of its own, with its own port, projects and containers: nothing of the installed one is
 # touched, but both ask the same model, so people wait longer meanwhile. PAGE_BIN: another llm-box-web than the installed one.
-# THINKING=low, medium or high: the agent tasks with that thinking, instead of none.
+# THINKING=off, low, medium or high: the agent tasks with that thinking, instead of what the model starts with.
 # Marks: at least SPEED=18 tokens a second, first word after FIRST=8 seconds alone and FIRST3=30 with three people.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

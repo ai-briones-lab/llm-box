@@ -1332,7 +1332,15 @@ function setThinking(level) {
   const s = $('think-select');
   s.value = thinkingChoice(level);
 }
+// A new conversation starts at its model's default: keep the menu's level instead, if it thinks or the
+// person set it here. "Off" from an older conversation is only the default of its time.
+let thinkingSet = false;
+function keptThinking() {
+  const level = $('think-select').value;
+  return thinkingSet || level !== 'off' ? level : null;
+}
 $('think-select').addEventListener('change', () => {
+  thinkingSet = true;
   chat.send({ type: 'set_thinking_level', level: $('think-select').value });
 });
 
@@ -1632,8 +1640,7 @@ const chat = {
     showUsage(null);
     setComposer(true);
     messagesEl.replaceChildren();
-    // A new conversation starts at the project's default (off): keep the menu's level.
-    if (rec.chat === 'new' && $('think-select').value !== 'off') this.send({ type: 'set_thinking_level', level: $('think-select').value });
+    if (rec.chat === 'new' && keptThinking()) this.send({ type: 'set_thinking_level', level: keptThinking() });
     this.send({ type: 'get_state' });
     this.send({ type: 'get_messages' });
     renderProjects();
@@ -1665,10 +1672,9 @@ const chat = {
       setConn('');
       setComposer(true);
       this.prompts = {};
-      // A new conversation starts at the project's default (off): keep the menu's level.
       if (this.fresh) {
         this.fresh = false;
-        if ($('think-select').value !== 'off') this.send({ type: 'set_thinking_level', level: $('think-select').value });
+        if (keptThinking()) this.send({ type: 'set_thinking_level', level: keptThinking() });
       }
       this.send({ type: 'get_state' });
       this.send({ type: 'get_messages' });
@@ -1845,10 +1851,8 @@ const chat = {
       this.send({ type: 'get_state' });
     } else if (kind === 'new_session' || kind === 'switch_session') {
       if (data.cancelled) return;
-      // Pi starts a new conversation at the project's default (off): keep the menu's level.
-      const think = $('think-select').value;
-      if (kind === 'new_session' && think !== 'off') {
-        this.send({ type: 'set_thinking_level', level: think });
+      if (kind === 'new_session' && keptThinking()) {
+        this.send({ type: 'set_thinking_level', level: keptThinking() });
       }
       this.send({ type: 'get_messages' });
       this.send({ type: 'get_state' });

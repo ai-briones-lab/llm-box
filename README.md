@@ -262,7 +262,8 @@ llm-box context qwen4 64k --light on    # the lighter context memory (off again:
   model menu chooses one model for every project (the box holds one at a time); it waits
   until no agent is working, then loads it and switches every project to it. The
   "Thinking" menu next to the model turns the model's reasoning on or off for the
-  conversation (off by default: faster answers; it works over `reasoning = off` in
+  conversation (off by default: faster answers; `qwen4` starts at Low, which makes it a more
+  reliable agent; it works over `reasoning = off` in
   `models.ini`, and does nothing on models whose chat template has no thinking switch). Page: from
   any computer or phone on your local network, open <http://ADDRESS_OF_THE_BOX> (`llm-box web`
   prints it; `:9932` is added when another program already holds port 80) and type the

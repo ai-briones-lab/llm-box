@@ -65,6 +65,8 @@ async function agent() {
   await api('/api/projects', JSON.stringify({ name: 'tasks' }));
   const a = await connect('/api/projects/tasks/agent');
   await a.send({ type: 'get_state' });
+  await a.send({ type: 'new_session' });
+  console.log(`thinking: ${process.env.THINKING || (await a.send({ type: 'get_state' })).data.thinkingLevel}`);
   let right = 0, all = 0;
   for (let r = 1; r <= rounds; r++) for (const [name, [words, good]] of Object.entries(TASKS)) {
     for (const f of fs.readdirSync(folder)) fs.rmSync(`${folder}/${f}`, { recursive: true });

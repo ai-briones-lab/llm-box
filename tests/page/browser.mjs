@@ -47,7 +47,7 @@ export async function launch(dir) {
     // Patient: Podman does one thing at a time, and where it has no native overlay ("podman info": Native Overlay
     // Diff false) saving a project's options holds up all the others for half a minute.
     // Until EXPR is true in the page; says what it waited for, and what the page showed instead.
-    async wait(expr, ms = 150000) {
+    async wait(expr, ms = +process.env.WAIT_MS || 150000) {
       const end = Date.now() + ms;
       let last;
       for (;;) {
@@ -69,7 +69,7 @@ export async function launch(dir) {
     // A real click, at the middle of what a person sees. FIND: a selector, or JavaScript that gives the element.
     async click(find) {
       const js = /^[#.[a-z][^(]*$/.test(find) ? `document.querySelector(${JSON.stringify(find)})` : find;
-      await b.wait(`(() => { const e = ${js}; return !!e && e.getClientRects().length > 0 && !e.disabled; })()`, 15000);
+      await b.wait(`(() => { const e = ${js}; return !!e && e.getClientRects().length > 0 && !e.disabled; })()`);
       const at = await b.eval(`(() => { const e = ${js}; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect();
         const x = r.x + r.width / 2, y = r.y + r.height / 2, top = document.elementFromPoint(x, y);
         return { x, y, covered: !!top && !e.contains(top) && !top.contains(e) ? top.outerHTML.slice(0, 120) : '' }; })()`);

@@ -1576,6 +1576,7 @@ const chat = {
   want: null,         // the conversation the page asked for and the agent has not named yet: a file, 'new', or null (the project's first agent)
   fresh: false,       // that conversation is a new one, not yet given the menu's thinking level
   replayFor: null,    // id of the get_messages whose answer was drawn: what the agent is in the middle of follows it
+  moving: null,       // on the way to another conversation, until the agent names it: { to: its file or 'new', from: the one before }
   noAgent: false,     // the socket is on no agent: the conversation asked for at the start was refused
   asleep: false,      // the agent was stopped because nobody used it: it starts again when the person is back
   prompts: {},        // id of a message sent -> its text, until the agent took it
@@ -1600,6 +1601,7 @@ const chat = {
   },
   close() {
     clearTimeout(this.timer);
+    this.moving = null;
     if (this.ws) { this.ws.onclose = null; this.ws.close(); this.ws = null; }
     this.project = null;
     setBusy(false);
@@ -1610,6 +1612,7 @@ const chat = {
   // Puts the page on another conversation of the project, or a new one: the server finds the
   // agent that holds it, or gives it to one. What the agent here is doing goes on without the page.
   move(want) {
+    this.moving = { to: want.file || 'new', from: state.sessionFile };
     this.send({ type: 'llmbox_open', chat: want.file || 'new' });
   },
   // The server's answer: the socket is on that conversation's agent now.
@@ -1638,6 +1641,7 @@ const chat = {
   // No agent for the conversation asked for (as many as a project may have are taken). After
   // llmbox_open the page stays where it was; at the start it is on none, until one is chosen.
   onRefused(rec) {
+    this.moving = null;
     delete this.pending[rec.id];
     sysLine(rec.detail);
     if (rec.id) return;
@@ -1676,6 +1680,7 @@ const chat = {
     };
     ws.onclose = async () => {
       if (this.ws !== ws) return;
+      this.moving = null;
       setComposer(false);
       setBusy(false);
       // The internet switch is restarting the agent: wake() reconnects once it is done.
@@ -1828,6 +1833,9 @@ const chat = {
         try { history.replaceState(null, '', `#${encodeURIComponent(this.project)}/${state.sessionFile}`); } catch (_) { /* ignore */ }
       }
       if (this.project === CHAT) cfiles.chat(state.sessionFile);
+      // An agent that starts a new conversation may first name the one before once more.
+      const go = this.moving;
+      if (go && state.sessionFile && (go.to === 'new' ? state.sessionFile !== go.from : state.sessionFile === go.to)) this.moving = null;
       setBusy(!!data.isStreaming);
       // A page opened in the middle of an answer.
       if (data.isStreaming && !this.live) waiting.start(true);
@@ -3016,6 +3024,10 @@ const attach = {
     const chosen = [...list];
     if (!chosen.length || state.current !== CHAT) return;
     this.say('');
+    // Another chat was asked for and has not opened yet: the files are for that one.
+    for (let i = 0; chat.moving && i < 1200; i++) await new Promise((ok) => setTimeout(ok, 50));
+    if (state.current !== CHAT) return;
+    if (chat.moving) { this.say('The chat is not open yet: try again in a moment.'); return; }
     if (!files.info || !files.info.permitted) { this.say('This box does not let its chats use files.'); return; }
     if (files.info.model_refusal) { this.say(`No files here: ${files.info.model_refusal}.`); return; }
     const file = cfiles.file;

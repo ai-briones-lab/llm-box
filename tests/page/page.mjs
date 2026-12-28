@@ -224,10 +224,19 @@ const groups = {
       await b.key('Enter');
       await b.wait(byText('.chat-row .conv', 'Morning'));
     });
+    await step('a file attached before the new chat has opened goes to the new chat', async () => {
+      // Eight times: whether the old chat was still named when the file came depended on a few milliseconds.
+      for (let i = 0; i < 8; i++) {
+        await ask(b, 'say round ' + i);
+        await b.wait(`[...document.querySelectorAll('#messages .agent .text')].at(-1)?.innerText.trim() === 'round ${i}'`);
+        await idle(b);
+        await b.eval(`{ ${id('new-chat')}.click(); attach.add([new File(['early'], 'early.txt')]); }`);
+        await b.wait(`${id('attached')}.innerText.includes('early.txt') && !${id('attached')}.innerText.includes('sending')`);
+        same('files of the new chat', 'uploads/early.txt', await b.eval(`fetch('/api/chat/files/' + state.sessionFile).then((r) => r.json()).then((d) => d.files.map((f) => f.path).join())`));
+      }
+    });
     await step('an attached file is read, and one the model makes is shown', async () => {
-      const before = await b.eval('state.sessionFile');
       await b.click('#new-chat');
-      await b.wait(`state.sessionFile && state.sessionFile !== '${before}'`); // until then a file goes to the chat before
       fs.writeFileSync(`${DIR}/list.txt`, 'apples and pears\n');
       await b.files('#attach-input', [`${DIR}/list.txt`]);
       await b.wait(`${id('attached')}.innerText.includes('list.txt') && !${id('attached')}.innerText.includes('sending')`);

@@ -29,7 +29,7 @@ fi
 S=${XDG_CACHE_HOME:-$HOME/.cache}/llm-box-page
 mkdir -p "$S"
 exec 9> "$S/lock"
-flock -w 300 9 || { echo 'page tests: failed (another run holds the store for 5 minutes)'; exit 1; }
+flock -n 9 || { echo 'waiting for another run of these tests on this machine'; flock -w 600 9; } || { echo 'page tests: failed (another run holds the store for 10 minutes)'; exit 1; }
 # Short: the path of a Unix socket in it may have 107 characters.
 D=$(mktemp -d /tmp/lbp.XXXX) pids=()
 driver='--storage-driver overlay'  # whatever the machine's own store uses: with vfs each container is a copy of the image

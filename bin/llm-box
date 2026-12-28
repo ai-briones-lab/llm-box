@@ -441,7 +441,7 @@ cmd_update() {
   elif ! git_checkout pull --ff-only --quiet; then not_taken; fi
   new=$(git_checkout rev-parse --short HEAD)
   if [ "$old" = "$new" ]; then echo "llm-box is the newest already ($new)."
-  else echo "llm-box $old -> $new:"; git_checkout log --format='  %s' "$old..$new"; fi
+  else echo "llm-box $old -> $new:"; git_checkout --no-pager log --format='  %s' "$old..$new"; fi
   echo "Installing with the same options: ${INSTALL_ARGS[*]:-none}${LLAMA_TAG:+, llama.cpp kept at $LLAMA_TAG}"
   env LLAMA_KEEP_DAYS=$keep ${LLAMA_TAG:+LLAMA_TAG="$LLAMA_TAG"} "$CHECKOUT/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} || exit 1
   if [ -e "$WEB_UNIT" ] && web_outdated; then

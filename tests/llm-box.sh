@@ -207,6 +207,9 @@ update "INSTALL_ARGS=('--backend' 'cpu' '--no-agent')"
 ok 'update takes the new version and installs it with the same options' '[ $code = 0 ] && [ "$c" = "install.sh --backend cpu --no-agent" ] && [ -e "$t/clone/new" ] && grep -q "^  Second version$" <<<"$out"'
 ok 'the folder is changed as its owner, not as root' 'grep -qx "runuser $(stat -c %U "$t/clone")" "$t/owner"'
 ok 'and leaves a recent llama.cpp' '[ "$keep" = keep=14 ]'
+echo b > "$t/github/new"; publish 'Paged version'
+LLM_BOX_CONF=$t/conf2 WEB_BUILT=$t/built APP_BUILT=$t/app-built WEB_UNIT=$t/none GIT_PAGER="touch $t/paged" script -qec "$B update" /dev/null > "$t/typed" < /dev/null; calls > /dev/null
+ok 'in a terminal the list of changes does not wait in a pager' 'grep -q "Paged version" "$t/typed" && [ ! -e "$t/paged" ]'
 update 'INSTALL_ARGS=()' "$t/none" --llama
 ok 'update --llama takes the newest llama.cpp' '[ "$c" = "install.sh " ] && [ "$keep" = keep= ]'
 update $'INSTALL_ARGS=(--no-agent)\nLLAMA_TAG=b13171' "$t/none" --llama

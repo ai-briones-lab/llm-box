@@ -4,6 +4,7 @@
 # the projects may reach: with stand-ins for nft and ip (no root), then with the kernel's own
 # filter where a network namespace can be made.
 set -u
+PATH=$PATH:/usr/sbin:/sbin  # nft, for a user whose PATH has no sbin
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/../web-addresses.sh"
 passed=0 failed=0

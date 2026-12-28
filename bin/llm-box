@@ -305,6 +305,8 @@ cmd_web() {
     else echo 'The folder has a newer version of the page: updating it.'; fi
     "$CHECKOUT/web.sh" || exit 1
   else
+    # Port 80 was taken by another program when the page was installed: it may be free by now.
+    [ -z "$(page_port)" ] || "$CHECKOUT/web.sh" firewall || exit 1
     start_page
   fi
   printf '\nThe agent'\''s page:\n'

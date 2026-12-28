@@ -374,16 +374,19 @@ fw_mode() {
 }
 
 # Rewrites the firewall file of an installed page with the rules of this version, same choices
-# (local network, port 80), and loads it in one step: the page and its containers keep running,
+# (local network, port 80; port 80 is taken when it has become free), and loads it in one step: the page and its containers keep running,
 # and are at no moment without the rules. install.sh runs it, so llm-box update brings a
 # corrected table without rebuilding the page. The helper for the projects' local addresses and
 # its units come with it; a table loaded anew has an empty set, which the helper fills again.
 cmd_firewall() {
   [ -e $FW_FILE ] && id $USER_NAME >/dev/null 2>&1 || { echo 'The page is not installed: no firewall table to refresh.'; return 0; }
-  local new table='' helper='' active=''
+  local new mode table='' helper='' active='' freed=''
   new=$(mktemp)
-  # shellcheck disable=SC2046  # two words: the mode and the port 80 choice
-  nft_rules "$(id -u $USER_NAME)" $(fw_mode $FW_FILE) > "$new"
+  mode=$(fw_mode $FW_FILE)
+  # What had port 80 at the install is gone: the page takes it, as a new install would.
+  if [ "$mode" = 'lan no-port80' ] && [ -z "$(port80_user)" ]; then mode='lan port80' freed=1; fi
+  # shellcheck disable=SC2086  # two words: the mode and the port 80 choice
+  nft_rules "$(id -u $USER_NAME)" $mode > "$new"
   if cmp -s "$new" $FW_FILE; then rm -f "$new"
   else
     nft -c -f "$new" || { rm -f "$new"; fail "the new firewall rules do not load (see above); $FW_FILE is unchanged"; }
@@ -405,6 +408,7 @@ cmd_firewall() {
   [ -z "$active" ] || run_addresses
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: web firewall' >/dev/null || true
   echo "The page's firewall table was brought up to date ($FW_FILE)."
+  [ -z "$freed" ] || echo "Port 80 is free now: the page opens without :$PORT in its address."
 }
 
 # The copies of the model changed (bin/copies): the server and the firewall learn it.

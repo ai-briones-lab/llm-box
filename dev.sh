@@ -25,8 +25,17 @@ asks() { [ -t 0 ]; }
 # The normal version makes copies of the model with NVIDIA cards only.
 other_copies() { grep -q '^# Vulkan cards: ' "$COPIES_FILE" 2>/dev/null; }
 
+# The normal version downloads a model when it loads it, which "offline" would prevent; it does not
+# look for newer versions either.
+model_check_off() {
+  [ ! -e "$MODELS_INI" ] || sed -i '/^; A model changes only when you ask for its newest version: /d; /^offline = true$/d' "$MODELS_INI"
+  [ -e "$UNITS/llm-box-models.timer" ] || return 0
+  systemctl disable --now llm-box-models.timer || true
+  rm -f "$UNITS/llm-box-models.timer" "$UNITS/llm-box-models.service"
+}
+
 leave() {
-  [ -x "$BIN" ] || other_copies || return 0
+  [ -x "$BIN" ] || other_copies || { model_check_off; return 0; }
   local others n answer='' line
   others=$(other_accounts); n=$(grep -c . <<<"$others" || true)
   echo 'Back to the normal version. Projects, chats, models and settings stay on the box. What changes:'
@@ -45,6 +54,7 @@ leave() {
   [ "$answer" = yes ] || return 1
   ! https_is_on || cmd_https off
   ! other_copies || "$LIB/copies" off
+  model_check_off
   if [ "$n" -gt 0 ] || awk -F'\t' 'NF == 7 { f = 1 } END { exit !f }' "$STATE/account" 2>/dev/null; then
     line=$(first_account)
     [ -n "$line" ] || { echo 'The first account was not found: nothing is changed. Set it with: sudo llm-box password' >&2; return 1; }
@@ -69,6 +79,8 @@ arrive() {
 
 LIB=${LIB_DIR:-/usr/local/lib/llm-box}
 COPIES_FILE=${CONF_DIR:-/etc/llm-box}/copies
+MODELS_INI=${CONF_DIR:-/etc/llm-box}/models.ini
+UNITS=/etc/systemd/system
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   [ "$(id -u)" = 0 ] || { echo 'run as root: llm-box update runs this' >&2; exit 1; }
   case ${1:-} in leave) leave ;; arrive) arrive ;; *) echo 'dev.sh leave or dev.sh arrive' >&2; exit 1 ;; esac

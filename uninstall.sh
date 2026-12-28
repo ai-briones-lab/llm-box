@@ -20,6 +20,7 @@ CONF_DIR=/etc/llm-box
 NPM_PREFIX=/usr/local
 PI_PACKAGE=@earendil-works/pi-coding-agent
 MODELS=/srv/llm
+MODELS_STATE=/var/lib/llm-box-models
 PROJECTS=/srv/llm-box/projects
 WEB_STATE=/var/lib/llm-box-web
 WEB_UNIT=/etc/systemd/system/llm-box-web.service
@@ -96,6 +97,11 @@ remove_service() {
   for p in $(grep -xE '994[1-9]' "$CONF_DIR/copies" 2>/dev/null); do systemctl disable --now "llama-copy@${p#994}.service" 2>/dev/null || true; done
   rm -f "$units"/llama-copy@*.service "$LLAMA_UNIT.d/copies.conf" "$CONF_DIR/copies"
   rmdir "$LLAMA_UNIT.d" 2>/dev/null || true
+  if [ -e "$units/llm-box-models.timer" ]; then
+    systemctl disable --now llm-box-models.timer 2>/dev/null || true
+    rm -f "$units/llm-box-models.timer" "$units/llm-box-models.service"
+    delete_folder "$MODELS_STATE"
+  fi
   systemctl disable --now llama.service 2>/dev/null || true
   rm -f "$LLAMA_UNIT"
   systemctl daemon-reload || true

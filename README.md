@@ -152,6 +152,14 @@ llm-box status
 These commands were first called `model list`, `model get`...: the commands `model`, `vpn` and `agent-shell`
 are gone (an update removes them): everything is `llm-box ...`, and `llm-box help` lists it.
 
+A model stays at the version you downloaded. Once a day the box asks Hugging Face whether the publisher
+has a newer one (it tells which models you have, and downloads nothing); `llm-box list`, `llm-box status` and the page of
+who looks after the box then say so. `llm-box get NAME` downloads it and loads it, and `llm-box get --check` looks at once.
+The files of the version before stay on the disk. To stop the daily question:
+`sudo systemctl disable --now llm-box-models.timer`. A model of `models.ini` that was never downloaded is shown as "not
+downloaded" on the page. (`offline = false` instead of `true` under `[*]` in `models.ini` gives back what llama.cpp does by
+itself: it takes the newest version each time it loads a model.)
+
 Settings per model (sampling, thinking) go in `/etc/llm-box/models.ini`, then `llm-box reload`.
 
 ### Context: how much a model keeps in mind

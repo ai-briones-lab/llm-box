@@ -120,6 +120,9 @@ pub struct Args {
     /// Where root's helper says what it did with the projects' local addresses.
     #[arg(long, default_value = "/run/llm-box-web-addresses")]
     addresses_status: PathBuf,
+    /// The models that have a newer version, written by the daily check (`llm-box get --check`).
+    #[arg(long, default_value = "/var/lib/llm-box-models/newer.json")]
+    newer_models: PathBuf,
     /// Root's word that the chats may search online, and with which image (`llm-box search`).
     #[arg(long, default_value = "/etc/llm-box/search")]
     search_file: PathBuf,
@@ -207,6 +210,8 @@ pub struct App {
     /// The names the page answers to.
     pub hosts: hosts::Hosts,
     pub addresses_status: PathBuf,
+    /// The models that have a newer version (see `list_models`).
+    pub newer_models: PathBuf,
     /// The last readings of what is in use, for the page's side panel.
     pub live: live::Live,
     /// What a restore of a backup takes, and one restore at a time.
@@ -448,6 +453,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         model,
         permissions,
         addresses_status: args.addresses_status.clone(),
+        newer_models: args.newer_models.clone(),
         live: live::Live::default(),
         restore: backup::Caps {
             upload_mb: args.restore_max_mb,
@@ -1410,9 +1416,32 @@ async fn restore_project(
     backup::restore(app, who, q.name, headers, body).await
 }
 
-async fn list_models(State(app): State<Arc<App>>) -> Response {
+/// The router's models. For who looks after the box, `newer` is the size in bytes of a newer
+/// version of a model, when the daily check (`llm-box get --check`) found one. `absent`: a model
+/// of models.ini that was never downloaded, which the service does not do by itself.
+async fn list_models(State(app): State<Arc<App>>, Extension(who): Who) -> Response {
     match llama::models(&app.router).await {
-        Ok(m) => Json(m).into_response(),
+        Ok(models) => {
+            let found: serde_json::Value = std::fs::read_to_string(&app.newer_models)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            let mut list = json!(models);
+            for m in list.as_array_mut().into_iter().flatten() {
+                let newer = m["id"].as_str().and_then(|id| found["newer"][id].as_u64());
+                if let (Some(bytes), true) = (newer, who.admin) {
+                    m["newer"] = json!(bytes);
+                }
+                if m["loaded"] == false
+                    && found["absent"]
+                        .as_array()
+                        .is_some_and(|a| a.contains(&m["id"]))
+                {
+                    m["absent"] = json!(true);
+                }
+            }
+            Json(list).into_response()
+        }
         Err(e) => text(StatusCode::BAD_GATEWAY, format!("model service: {e}")),
     }
 }

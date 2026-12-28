@@ -29,6 +29,8 @@ QWEN4_TABLE_GB=11.5
 MODELS_DIR=${MODELS_DIR:-/srv/llm/models}
 HF_CACHE=${HF_CACHE:-/srv/llm/huggingface}
 HF=${HF_URL:-https://huggingface.co}
+# The models of which a newer version is published, as the daily check found them ("get --check").
+NEWER=${LLM_BOX_NEWER:-/var/lib/llm-box-models/newer.json}
 
 usage() {
   cat <<'EOF'
@@ -42,6 +44,8 @@ llm-box get NAME                 download a model, then load it
                                  smollm3-3b, apertus-4b, olmo3-7b, apertus-8b, olmo31-32b: fully open;
                                  another section of models.ini, or a Hugging Face
                                  repository: owner/repo[:quant], e.g. unsloth/gemma-4-E4B-it-GGUF:Q4_K_M
+llm-box get NAME                 again: the newest version of it, when its publisher has a newer one
+llm-box get --check              look now whether there are newer versions (the box does once a day)
 llm-box load NAME                load a model (the one loaded before is unloaded)
 llm-box unload [NAME]            free the memory
 llm-box rm owner/repo[:quant]    delete a downloaded model
@@ -307,9 +311,10 @@ choose_qwen4() {
   api "$URL/models?reload=1" >/dev/null
 }
 
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
 # Files of the model service are the user llm's.
 as_llm() {
-  if [ "$(id -un)" = llm ]; then "$@"
+  if [ "$(id -un)" = llm ] || { [ "$(id -u)" != 0 ] && [ -w "$HF_CACHE" ]; }; then "$@"
   elif [ "$(id -u)" = 0 ]; then runuser -u llm -- "$@"
   else sudo -u llm "$@"; fi
 }
@@ -488,21 +493,112 @@ light_state() {
   else echo "by hand (${k:-f16}/${v:-f16})"; fi
 }
 
+# repo_of NAME -> owner/repo[:quant] of a model that comes from Hugging Face; nothing for a file.
+repo_of() {
+  local r; r=$(ini_get "$1" 'hf|hfr|hf-repo')
+  if [ -n "$r" ]; then echo "$r"
+  elif [[ $1 == */* ]] && ! sections | grep -qxF -- "$1"; then echo "$1"; fi
+}
+
 # model_file NAME -> the first GGUF file of a model of models.ini, nothing when it is not here
 # (not downloaded yet) or cannot be read (the service's files: root reads them).
 model_file() {
-  local f repo quant
+  local f repo quant dir
   f=$(ini_get "$1" 'm|model')
   if [ -z "$f" ]; then
-    repo=$(ini_get "$1" 'hf|hfr|hf-repo'); [ -n "$repo" ] || return 0
+    repo=$(repo_of "$1"); [ -n "$repo" ] || return 0
     quant=''; [[ $repo != *:* ]] || { quant=${repo##*:}; repo=${repo%:*}; }
     f=$(ini_get "$1" 'hff|hf-file')
     # The first file of a model in several parts sorts first; the image projector is not the model.
-    f=$(find -L "$HF_CACHE" -ipath "*models--${repo//\//--}/snapshots/*" -iname "*${f:-${quant:-Q4_K_M}}*" \
+    # Of several versions, the one the service uses.
+    dir=$(find "$HF_CACHE" -ipath "*/models--${repo//\//--}/refs/main" 2>/dev/null | head -1)
+    dir=${dir:+${dir%/refs/main}/snapshots/$(cat "$dir" 2>/dev/null)}
+    [ -d "$dir" ] || dir=$HF_CACHE
+    f=$(find -L "$dir" -ipath "*models--${repo//\//--}/snapshots/*" -iname "*${f:-${quant:-Q4_K_M}}*" \
           -iname '*.gguf' ! -iname '*mmproj*' 2>/dev/null | sort | head -1)
   fi
   [ -r "$f" ] && echo "$f"
   return 0
+}
+
+# model_parts NAME -> the files of the model that are here, one a line: "PATH_IN_THE_REPOSITORY SHA256".
+# The cache names a file after its checksum, and the version's folder links to it.
+model_parts() {
+  local f name
+  f=$(model_file "$1"); [ -n "$f" ] && [ -L "$f" ] || return 0
+  # All the parts of a model in several files.
+  for name in "$f" "${f%-00001-of-*}"-[0-9]*-of-"${f##*-of-}"; do
+    if [ -L "$name" ]; then echo "${name#*/snapshots/*/} $(basename "$(readlink "$name")")"; fi
+  done | sort -u
+}
+
+# newer_bytes NAME -> how much there is to download for the newer version; nothing when the model
+# here is the newest, or its files are not published any more under these names. 1: not known.
+newer_bytes() {
+  local repo parts dir listing
+  repo=$(repo_of "$1"); repo=${repo%:*}
+  parts=$(model_parts "$1"); [ -n "$parts" ] || return 0
+  dir=$(head -1 <<<"$parts"); dir=${dir% *}
+  case $dir in */*) dir=/${dir%/*} ;; *) dir='' ;; esac
+  listing=$(curl -fsS --max-time 60 "$HF/api/models/$repo/tree/main$dir" 2>/dev/null) || return 1
+  jq -r --arg here "$parts" '
+    ($here | split("\n") | map(split(" ") | {key: .[0], value: .[1]}) | from_entries) as $sha
+    | [.[] | select(.lfs.oid and $sha[.path])]
+    | if length < ($sha | length) then empty else map(select(.lfs.oid != $sha[.path]) | .size) | add // empty end' <<<"$listing"
+}
+
+# check_newer: looks at every model, and writes which have a newer version, and which of models.ini
+# were never downloaded, where the commands and the page read it. As the user llm: the files of the models are its own.
+check_newer() {
+  local name bytes found='{}' absent='[]' unknown='' ids
+  ids=$(api "$URL/models" 2>/dev/null | jq -r '.data[].id' || true)
+  while read -r name; do
+    [ -n "$name" ] || continue
+    if [ -n "$(repo_of "$name")" ] && [ -z "$(model_parts "$name")" ]; then absent=$(jq -c --arg n "$name" '. + [$n]' <<<"$absent")
+    elif bytes=$(newer_bytes "$name"); then
+      [ -z "$bytes" ] || found=$(jq -c --arg n "$name" --argjson b "$bytes" '.[$n] = $b' <<<"$found")
+    else unknown=1; fi
+  done < <({ sections; grep / <<<"$ids" || true; } | sort -u)
+  # Hugging Face did not answer: what was known of newer versions stays.
+  [ -z "$unknown" ] || found=$(jq -ce .newer "$NEWER" 2>/dev/null) || found='{}'
+  jq -cn --argjson m "$found" --argjson a "$absent" '{checked: (now | floor), newer: $m, absent: $a}' > "$NEWER.new" && mv "$NEWER.new" "$NEWER"
+  [ -z "$unknown" ] || { echo 'Hugging Face does not answer: not known whether there are newer versions.' >&2; return 1; }
+}
+
+# newer_list -> "NAME GB" of each model with a newer version, as last found.
+newer_list() { jq -r '.newer | to_entries[] | "\(.key) \(.value / 1e8 | round / 10)"' "$NEWER" 2>/dev/null || true; }
+say_newer() {
+  local name size
+  while read -r name size; do
+    [ -z "$name" ] || echo "A newer version of $name is available ($size GB): llm-box get $name"
+  done < <(newer_list)
+}
+
+# self_as_llm check|parts...: this script as the user llm, with the same files.
+self_as_llm() { (cd / && as_llm env LLM_BOX_INI="$INI" HF_CACHE="$HF_CACHE" HF_URL="$HF" LLM_BOX_NEWER="$NEWER" LLAMA_BASE_URL="$URL" "$SELF" "$@"); }
+
+# download NAME: the files of a model of models.ini, or of one that is here, in their newest version.
+# The service itself never downloads (offline in models.ini): a model changes when somebody asks.
+download() {
+  local name=$1 repo file before after args
+  repo=$(repo_of "$name"); [ -n "$repo" ] || return 0
+  before=$(self_as_llm parts "$name") || fail "the files of the models cannot be read: they are the user llm's (sudo)"
+  args=(-hf "$repo"); file=$(ini_get "$name" 'hff|hf-file'); [ -z "$file" ] || args+=(-hff "$file")
+  case $(setting "$name" 'no-mmproj') in true|1|on) args+=(--no-mmproj) ;; esac
+  if ! (cd / && as_llm env HF_HOME="$HF_CACHE" "$LLAMA_ROOT/current/llama" download "${args[@]}"); then
+    [ -n "$before" ] || fail "$name was not downloaded (see above). The same command goes on from there."
+    echo "The newest version of $name could not be downloaded: the one that is here stays." >&2
+    return 0
+  fi
+  after=$(self_as_llm parts "$name") || after=''
+  [ -n "$before" ] || return 0
+  if [ "$before" = "$after" ]; then echo "$name is the newest version."; return 0; fi
+  echo "$name has a newer version now. The files of the one before stay on disk."
+  # The model in memory is still the one from before.
+  if [ "$(state "$name")" = loaded ]; then
+    post '/models/unload' "$(body "$name")" >/dev/null || true
+    for _ in $(seq 120); do [ "$(state "$name")" = unloaded ] && break; sleep 0.5; done
+  fi
 }
 
 # gguf_context FILE -> the context the model was made for (the number "ARCH.context_length" of
@@ -794,8 +890,8 @@ follow() {
         case $value in
           loaded) printf '\n'; return 0 ;;
           loading) loading=1 ;;
-          failed) printf '\n'; fail "$name did not load (journalctl -u llama -n 50)" ;;
-          unloaded) [ -z "$loading" ] || { printf '\n'; fail "$name did not load (journalctl -u llama -n 50)"; } ;;
+          failed) printf '\n'; fail "$name did not load (journalctl -u llama -n 50). Never downloaded? llm-box get $name" ;;
+          unloaded) [ -z "$loading" ] || { printf '\n'; fail "$name did not load (journalctl -u llama -n 50). Never downloaded? llm-box get $name"; } ;;
         esac ;;
     esac
   done < <(sed -un 's/^data: //p' <&"$events" | jq --unbuffered -r --arg m "$name" '
@@ -812,7 +908,7 @@ follow() {
 load() {
   local name=$1 pid ordered='' reason others waited=0
   [ "$(state "$1")" = loaded ] && { echo "$1 is loaded."; return; }
-  # A model of models.ini is downloaded by its first load.
+  # The router does not download a model of models.ini: "get" does, before it loads.
   follow "$1" loaded &
   pid=$!
   # The router goes on loading, and downloading, without us: after Ctrl+C it would keep the only
@@ -897,9 +993,14 @@ main() {
       else
         echo "The model service does not answer on $URL (systemctl status llama)."
       fi
-      echo; catalogue_table ;;
+      echo; catalogue_table; say_newer ;;
     get)
       [ -n "$name" ] || fail 'which model? (llm-box list)'
+      if [ "$name" = --check ]; then
+        self_as_llm check || fail 'the check did not end well'
+        [ -n "$(newer_list)" ] || echo 'Every model here is the newest version.'
+        say_newer; return
+      fi
       up
       if [[ $name == qwen4 || $name == qwen4:* ]]; then choose_qwen4 "$name"; name=qwen4
       elif [[ $name == qwen4-abliterated || $name == qwen4-abliterated:* ]]; then get_abliterated "$name"; name=qwen4-abliterated
@@ -914,8 +1015,13 @@ main() {
         # The router names a download owner/repo:QUANT.
         name=$(api "$URL/models?reload=1" | jq -r --arg m "$name" '[.data[].id | select(. == $m or startswith($m + ":"))][0] // empty')
         [ -n "$name" ] || fail 'the download is not in the list (llm-box list)'
-      fi
-      load "$name" ;;
+      else download "$name"; fi
+      load "$name"
+      # What was said of it (a newer version, not downloaded) is done.
+      if jq -e --arg n "$name" '.newer[$n] or (.absent | index([$n]))' "$NEWER" >/dev/null 2>&1; then self_as_llm check || true; fi ;;
+    # For this script itself, as the user llm: the daily check, and the files of a model.
+    check) check_newer ;;
+    parts) model_parts "$name" ;;
     load) [ -n "$name" ] || fail 'which model?'; up; load "$name" ;;
     unload)
       up
@@ -936,7 +1042,8 @@ main() {
       api "$URL/models" 2>/dev/null | jq -r '.data[] | select(.status.value != "unloaded") | "\(.status.value): \(.id)"' || echo "the router does not answer on $URL"
       nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/card: /' || true
       free -g | awk '/^Mem/ {print "RAM: " $3 " GB used of " $2 " GB"}'
-      df -h --output=avail,target /srv 2>/dev/null | awk 'NR == 2 {print "disk: " $1 " free on " $2}' ;;
+      df -h --output=avail,target /srv 2>/dev/null | awk 'NR == 2 {print "disk: " $1 " free on " $2}'
+      say_newer ;;
     ask)
       ask_model "$@"
       # No /models/load first: asked directly, the router lets a model that is answering finish,

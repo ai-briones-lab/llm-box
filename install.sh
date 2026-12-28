@@ -188,9 +188,18 @@ install_llama() {
   find "$LLAMA_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'b*' ! -name "$tag" | sort -V | head -n -1 | xargs -r rm -rf
 }
 
+# A models.ini from before: loading a model asked Hugging Face each time, and downloaded a new
+# version of it (25 GB, once) while people waited. One that says "offline" already is left alone.
+keep_versions() {
+  local INI=$CONF_DIR/models.ini
+  [ -z "$(ini_get '*' offline)" ] && grep -q '^\[\*\]' "$INI" || return 0
+  write_edit '*' offline 'offline = true'
+  echo 'Models stay at the version that is here until you ask for the newest: llm-box get NAME'
+}
+
 write_presets() {
   install -d "$CONF_DIR"
-  if [ -e "$CONF_DIR/models.ini" ]; then echo "Keeping $CONF_DIR/models.ini."; return; fi
+  if [ -e "$CONF_DIR/models.ini" ]; then echo "Keeping $CONF_DIR/models.ini."; keep_versions; return; fi
   local device=''
   if [ "$BACKEND" = vulkan ]; then
     device=$("$LLAMA_ROOT/current/llama-server" --list-devices 2>/dev/null | pick_vulkan_device) || true
@@ -203,10 +212,52 @@ version = 1
 ; (see: llama serve --help). After editing: llm-box reload
 ; Qwen 4 is added by "llm-box get qwen4", which chooses its size for this machine (llm-box list).
 [*]
+; A model changes only when you ask for its newest version: llm-box get NAME
+offline = true
 dedup-cache-models = true
 parallel = 1
 ${device:+device = $device}
 EOF
+}
+
+# Once a day: is there a newer version of the models that are here? It downloads nothing.
+install_model_check() {
+  local first=''; [ -e /etc/systemd/system/llm-box-models.timer ] || first=1
+  cat > /etc/systemd/system/llm-box-models.service <<EOF
+[Unit]
+Description=llm-box: whether the models here have a newer version on Hugging Face
+After=network-online.target llama.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=llm
+Group=llm
+StateDirectory=llm-box-models
+ExecStart=$LIB_DIR/model check
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+EOF
+  cat > /etc/systemd/system/llm-box-models.timer <<EOF
+[Unit]
+Description=llm-box: look once a day for newer versions of the models
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  # Made here too: "llm-box get --check" may come before the first run.
+  install -d -m 755 -o llm -g llm /var/lib/llm-box-models
+  systemctl daemon-reload
+  # Switched off by the person: an update leaves it so.
+  [ -z "$first" ] || systemctl enable llm-box-models.timer
+  ! systemctl is-enabled --quiet llm-box-models.timer || systemctl restart llm-box-models.timer
 }
 
 install_service() {
@@ -243,9 +294,11 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 EOF
   install_model_script
+  install_model_check
   systemctl daemon-reload
   systemctl enable llama.service
   if [ -z "$REBOOT_NEEDED" ]; then systemctl restart llama.service; fi
+  ! systemctl is-enabled --quiet llm-box-models.timer || systemctl start --no-block llm-box-models.service
   # The copies on further cards (llm-box copies), when there are any: the same program and options.
   CONF_DIR=$CONF_DIR "$HERE/bin/copies" refresh restart
 }

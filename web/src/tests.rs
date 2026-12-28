@@ -124,6 +124,8 @@ async fn env_with(more: &[&str]) -> Env {
         dir.path().join("permissions").to_str().unwrap(),
         "--addresses-status",
         dir.path().join("addresses-status").to_str().unwrap(),
+        "--newer-models",
+        dir.path().join("newer.json").to_str().unwrap(),
         // Not the machine's own file either: absent, so the online search is not installed
         // until a test writes it. The search side is a socket of the test.
         "--search-file",
@@ -569,6 +571,27 @@ async fn models_come_from_the_router() {
         serde_json::from_str::<Value>(&body).unwrap(),
         json!([{"id": "tiny", "loaded": true, "status": "loaded", "context": 4096, "compact_at": 3072, "chat_only": false}])
     );
+}
+
+#[tokio::test]
+async fn a_newer_version_of_a_model_is_told() {
+    let e = env().await;
+    let newer = async || {
+        let (s, _, body) = call(&e.app, get("/api/models", Some(&e.key))).await;
+        assert_eq!(s, StatusCode::OK);
+        serde_json::from_str::<Value>(&body).unwrap()[0]["newer"].clone()
+    };
+    let file = e._dir.path().join("newer.json");
+    std::fs::write(&file, r#"{"checked":1,"newer":{"other":5}}"#).unwrap();
+    assert_eq!(newer().await, Value::Null);
+    std::fs::write(&file, r#"{"checked":1,"newer":{"tiny":25096552544}}"#).unwrap();
+    assert_eq!(newer().await, json!(25096552544u64));
+    std::fs::write(&file, "half a fi").unwrap();
+    assert_eq!(newer().await, Value::Null);
+    // "tiny" is loaded: what the check said of it before is over.
+    std::fs::write(&file, r#"{"checked":1,"newer":{},"absent":["tiny"]}"#).unwrap();
+    let (_, _, body) = call(&e.app, get("/api/models", Some(&e.key))).await;
+    assert!(!body.contains("absent"), "{body}");
 }
 
 #[tokio::test]

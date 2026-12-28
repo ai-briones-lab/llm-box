@@ -42,6 +42,8 @@ Type the commands as they are: llm-box asks for sudo itself when one needs it.
 Models
   llm-box list                the models here, and those that fit this machine
   llm-box get NAME            download a model and load it
+                              (again: its newest version, when llm-box list says there is one)
+  llm-box get --check         look now for newer versions; the box does it once a day
   llm-box load NAME           switch to a model that is here (one is loaded at a time)
   llm-box unload              free the memory
   llm-box rm NAME             delete a downloaded model

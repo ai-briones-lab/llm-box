@@ -1261,8 +1261,11 @@ function drawModels() {
   sel.replaceChildren();
   for (const m of Object.values(state.models)) {
     const note = (m.chat_only && state.mode !== 'chat' ? ' · chat only' : '')
-      + (m.loaded ? ' (loaded)' : m.status === 'loading' ? ' (loading…)' : '');
+      + (m.loaded ? ' (loaded)' : m.status === 'loading' ? ' (loading…)' : '')
+      + (m.absent ? ' · not downloaded' : m.newer && m.id !== state.boxModel ? ' · newer version available' : '');
     const o = el('option', null, m.id + note);
+    // The service downloads nothing by itself: llm-box get NAME, on the box.
+    o.disabled = !!m.absent && m.id !== state.boxModel;
     o.value = m.id;
     sel.append(o);
   }
@@ -1276,8 +1279,13 @@ function setModelSelect(id) {
   sel.value = id;
   $('model-name').textContent = id;
   const only = state.mode !== 'chat' && !!(state.models[id] && state.models[id].chat_only);
-  $('model-note').hidden = !only;
-  if (only) $('model-note').textContent = `${id} can only chat: it cannot read files, run commands or look online.`;
+  // Told to who looks after the box: nothing is downloaded until they ask for it there.
+  const newer = state.models[id] && state.models[id].newer;
+  $('model-note').hidden = !only && !newer;
+  $('model-note').textContent = [
+    only ? `${id} can only chat: it cannot read files, run commands or look online.` : '',
+    newer ? `A newer version of ${id} is available (${Math.round(newer / 1e8) / 10} GB). To get it, on the box: llm-box get ${id}` : '',
+  ].filter(Boolean).join(' ');
 }
 // Follows a model the router is loading until it is there (a big one takes a while).
 let loadingTimer = null;

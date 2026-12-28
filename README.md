@@ -919,6 +919,11 @@ The limits, said plainly:
 
 ## Tests
 
+`tests/check.sh` runs everything below side by side, with `shellcheck` and `cargo clippy`: what a change passes before it is
+pushed. A part this machine cannot run counts as failed, unless `ALLOW_NOT_RUN` names it. `tests/check.sh page` tests the page in
+Chromium with real containers and a stand-in model (about 3 minutes; needs Podman, Node 22 and the agent's image): signing in,
+projects, history, backups, chats, accounts, mail, and how every view looks on a desk and a phone, light and dark.
+
 `tests/test.sh` checks the quant choice, `llm-box context`, the VPN device manager, `report.sh`, `llm-box`, `uninstall.sh`, `web.sh`
 and its helper for the local addresses (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is
 there (`cd web && cargo test`: the server with a stand-in router and agent, no container). The app has

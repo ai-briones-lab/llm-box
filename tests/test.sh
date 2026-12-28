@@ -371,6 +371,8 @@ check 'a single device needs no choice' '' "$(pick_vulkan_device <<<"$(sed 2d <<
 check 'the model service is started closed to websites' 1 "$(grep -c '^ExecStart=.* --cors-origins \$CORS_ORIGINS$' install.sh)"
 
 check 'the WireGuard server file holds no private key' '' "$( (. ./wireguard.sh; server_conf) | grep '^PrivateKey' || true)"
+# tests/check.sh runs these beside this one, and says so with TEST_OWN_ONLY=1.
+if [ -z "${TEST_OWN_ONLY:-}" ]; then
 check 'the device manager works on the server file' 'vpn tests: 16 passed, 0 failed' "$(bash tests/vpn.sh 2>&1 | tail -1)"
 check 'the report reads the machine without leaking keys' '0 failed' "$(bash tests/report.sh 2>&1 | tail -1 | grep -o '[0-9]* failed')"
 check 'web.sh builds its firewall and service' 'web tests: 119 passed, 0 failed' "$(bash tests/web.sh 2>&1 | tail -1)"
@@ -388,6 +390,7 @@ check 'Word, Excel and LibreOffice files are read, made and changed (or there is
   "$(bash tests/office.sh 2>&1 | tail -1 | grep -cE '^office tests: (ok|not run)')"
 check 'the words on scanned pages are read (or there is no image here to try it in)' 1 \
   "$(bash tests/ocr.sh 2>&1 | tail -1 | grep -cE '^scan tests: (ok|not run)')"
+fi
 gt=$(mktemp -d)
 check 'install.sh tells llm-box its folder and first model' "$PWD qwen4" "$( (CONF_DIR=$gt; BACKEND=cuda; install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "$CHECKOUT $FIRST_MODEL") )"
 check 'and keeps the options of the install for llm-box update' '3 --backend|cpu|--no-agent| b13171' \
@@ -402,7 +405,7 @@ touch -d '15 days ago' "$gt/b1/.backend"
 check 'an older one is replaced' newest "$(keeps cpu 14 '')"
 check 'none is kept as none' 0 "$( (CONF_DIR=$gt; BACKEND=cpu; ARGS=(); install() { :; }; install_guide; . "$gt/llm-box.conf"; echo "${#INSTALL_ARGS[@]}") )"
 rm -rf "$gt"
-if command -v cargo >/dev/null; then
+if [ -z "${TEST_OWN_ONLY:-}" ] && command -v cargo >/dev/null; then
   if (cd web && cargo test -q >/dev/null 2>&1); then check 'the web server passes its tests' ok ok; else check 'the web server passes its tests (cd web && cargo test)' ok fail; fi
 fi
 

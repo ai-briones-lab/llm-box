@@ -130,6 +130,20 @@ class Mail(unittest.TestCase):
         self.assertEqual(m.second_look(seen("english"), "Yes, we can.", "laura@partner.example", ["Can you host?"], "yes"), [])
         self.assertEqual(m.second_look(seen("hall"), "Guten Tag\n\nWir sind [Zahl] Personen am 14. September 2026.", "peter.keller@gemeinde.example"), [])
 
+    def test_a_promise_in_a_draft_is_said(self):
+        for draft in ("Guten Tag\n\nWir senden Ihnen die Offerte bis Freitag.", "Gerne werde ich Ihnen die Offerte bis Freitag zustellen.",
+                      "Bonjour,\n\nNous vous rembourserons les 140 francs.", "Je vous confirme le versement cette semaine.",
+                      "Le invieremo l'offerta entro venerdì.", "Thanks. We'll host 25 people on 9 October."):
+            self.assertEqual(len(m.promises(draft)), 1, draft)
+            self.assertIn("promises something", " ".join(m.second_look(seen("english"), draft, "laura@partner.example")))
+            self.assertEqual(m.second_look(seen("english"), draft, "laura@partner.example", ["x"], "yes, do it"), [])
+        for draft in ("Wir senden Ihnen die Offerte bis [Datum].", "Vielen Dank für Ihre Anfrage.\n\nZur Lieferung: [ja/nein]",
+                      "Merci pour votre message. Je suis navré d'apprendre que le pied était cassé.", "Thank you for the call. [yes/no]"):
+            self.assertEqual(m.promises(draft), [], draft)
+            self.assertEqual(m.undecided(draft), draft)
+        self.assertEqual(m.undecided("Hi Laura,\n\nthanks. I will call you on Friday. Lunch: [yes/no]\n\nBest\n"),
+                         "Hi Laura,\n\nthanks. [I will call you on Friday.] Lunch: [yes/no]\n\nBest\n")
+
     def test_a_header_cannot_add_another(self):
         raw = b"From: =?utf-8?q?A=0D=0ABcc=3A_x=40evil.example?= <a@b.example>\nSubject: =?utf-8?q?Hi=0D=0ABcc=3A_y=40evil.example?=\nMessage-ID: <1@b> <2@b>\n\nx\n"
         r, to = m.reply_to(email.message_from_bytes(raw, policy=email.policy.default), "x", "anna@verein.example")

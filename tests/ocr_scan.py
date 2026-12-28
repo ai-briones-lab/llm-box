@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ocr_scan.py OUT.pdf PAGE.pgm: a PDF of four pictures and no text, as a scanner writes it: the
 # page on grey paper with some noise, then on its side, upside down, and an empty page.
+# ocr_scan.py OUT.pdf PAGE.pgm 1: only the first of them.
 import random
 import sys
 import zlib
@@ -12,6 +13,7 @@ noise = [random.gauss(0, 8) for _ in range(9973)]
 page = bytes(max(0, min(255, int(50 + v * 0.7 + noise[i % 9973]))) for i, v in enumerate(dots))
 side = b"".join(page[x::w][::-1] for x in range(w))
 pictures = [(w, h, page), (h, w, side), (w, h, page[::-1]), (w, h, b"\xf0" * (w * h))]
+pictures = pictures[:int(sys.argv[3]) if len(sys.argv) > 3 else None]
 
 objects = [b"<</Type/Catalog/Pages 2 0 R>>", b""]
 kids = []

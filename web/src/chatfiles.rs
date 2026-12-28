@@ -1149,7 +1149,7 @@ fn pdf_text(
     }
     if !read.is_empty() {
         out += &format!(
-            "\n[Page {}: the words were read from a picture by a program, which can take letters and digits for others and mix up columns. Tell the user so when names, numbers or dates matter.]",
+            "\n[Page {}: the words were read from a picture by a program, which can take letters and digits for others, mix up columns and miss words. Tell the user so when names, numbers or dates matter. What is not in the text above could not be read: say that it is missing, never fill in or work out an amount, a name or a date.]",
             list(&read)
         );
     }
@@ -2561,7 +2561,7 @@ mod tests {
         let long = format!("8 95\n{}\u{c}", "word word\n".repeat(100));
         let got = text(&p, &long, 200).unwrap();
         assert!(
-            got.contains("tesseract - - -l Latin") && got.ends_with("dates matter.]"),
+            got.contains("tesseract - - -l Latin") && got.ends_with("or a date.]"),
             "{got}"
         );
     }

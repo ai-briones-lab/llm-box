@@ -36,6 +36,11 @@ const optionsOf = (b, name) => b.click(byLabel('.proj-row button', `Options of $
 const fileOf = (project, file) => fs.readFileSync(`${DIR}/projects/${project}/${file}`, 'utf8');
 function same(what, want, got) { if (want !== got) throw new Error(`${what}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`); }
 
+// What the browser of a group is started with besides.
+const options = {
+  voice: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${DIR}/tone.wav`, '--host-resolver-rules=MAP box.test 127.0.0.1'],
+};
+
 const groups = {
   async signin({ b, step, expected }) {
     await step('without signing in, the page is not shown', async () => {
@@ -324,6 +329,69 @@ const groups = {
     });
   },
 
+  async voice({ b, step }) {
+    const text = () => b.eval(`${id('input')}.value`);
+    const pressed = `${id('mic-btn')}.getAttribute('aria-pressed')`;
+    await signIn(b);
+    // Not in a chat: the list of chats is the chat group's, and a new one would move what it clicks on.
+    await newProject(b, 'spoken');
+    await b.wait(`!${id('input')}.disabled`);
+    await step('what is said appears in the message while it is spoken, at the cursor', async () => {
+      await b.fill('#input', 'Hello  world');
+      await b.eval(`${id('input')}.setSelectionRange(6, 6)`);
+      await b.click('#mic-btn');
+      await b.wait(`${id('voice-state')}.textContent === 'Listening'`);
+      await b.wait(`/^Hello auto s1 s2( s\\d+)* tone \\d+ world$/.test(${id('input')}.value)`);
+      same('the button', 'true', await b.eval(pressed));
+    });
+    await step('the sound arrives at the right speed', async () => {
+      const seconds = async () => +/s(\d+) tone/.exec(await text())[1];
+      const [at, from] = [await seconds(), Date.now()];
+      await sleep(5000);
+      const heard = await seconds() - at, real = (Date.now() - from) / 1000;
+      if (Math.abs(heard - real) > 1.3) throw new Error(`${heard} s of sound in ${real} s`);
+      // The tone is on for two thirds of the time.
+      const tones = [];
+      for (let i = 0; i < 20; i++) { tones.push(+/tone (\d+)/.exec(await text())[1]); await sleep(150); }
+      const most = Math.max(...tones);
+      if (most < 900 || most > 1100) throw new Error(`the highest of ${tones} is not 1000 Hz`);
+    });
+    await step('typing meanwhile stays, and the words go on after it', async () => {
+      await b.eval(`(() => { const t = ${id('input')}; t.value = 'typed '; t.setSelectionRange(6, 6); t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+      await b.wait(`/^typed .*s\\d+ s\\d+ tone/.test(${id('input')}.value)`);
+    });
+    await step('stopping writes the last words, and the microphone is let go', async () => {
+      await b.click('#mic-btn');
+      await b.wait(`${pressed} === 'false'`);
+      if (!(await text()).endsWith('the last word')) throw new Error(`the message is "${await text()}"`);
+      same('bar', false, await b.eval(shown('voice-bar')));
+      same('microphone', null, await b.eval('voice.now'));
+      same('note', false, await b.eval(shown('voice-note')));
+    });
+    await step('Enter while listening sends the message with the last words', async () => {
+      await b.fill('#input', '');
+      await b.eval(`(() => { const s = ${id('voice-lang')}; s.value = 'de'; s.dispatchEvent(new Event('change')); })()`);
+      await b.eval(`${id('input')}.value = ''`);
+      await b.click('#mic-btn');
+      await b.wait(`${id('input')}.value.startsWith('de s1')`);
+      await b.key('Enter');
+      await b.wait(`${id('input')}.value === '' && /de s1.*, the last word/.test(${id('messages')}.innerText)`);
+      await idle(b);
+    });
+    await step('over an unencrypted connection it says what is missing', async () => {
+      await b.goto(PAGE.replace('127.0.0.1', 'box.test') + '/login');
+      await b.fill('#name', 'demo'); await b.fill('#password', 'demopass1');
+      await b.key('Enter');
+      await b.wait(`location.pathname === '/' && ${id('box-state')}?.textContent === 'Connected to the box'`);
+      await b.click(byText('.proj .name', 'spoken'));
+      await b.click(byText('.proj .conv', 'the last word'));
+      await b.wait(`!${id('input')}.disabled`);
+      await b.click('#mic-btn');
+      await b.wait(`${shown('voice-note')} && ${id('voice-note')}.textContent.includes('llm-box https on')`);
+      same('the button', 'false', await b.eval(pressed));
+    });
+  },
+
   // Every view at the width of a desk and of a phone, light and dark: nothing wider than the screen,
   // nothing shown that the page hides, no text the colour of what is behind it.
   async looks({ b, step }) {
@@ -388,7 +456,7 @@ const groups = {
 async function group(name) {
   const lines = [], browsers = [], from = Date.now();
   let steps = 0, bad = 0;
-  const another = async () => { const b = await launch(`${DIR}/browser-${name}-${browsers.length}`); browsers.push(b); return b; };
+  const another = async () => { const b = await launch(`${DIR}/browser-${name}-${browsers.length}`, options[name]); browsers.push(b); return b; };
   let allowed = [];
   const step = async (what, does) => {
     steps++;

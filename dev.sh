@@ -11,7 +11,9 @@ set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/web.sh"
 
 ASIDE=$STATE/accounts-of-dev  # the accounts but the first, while the normal version is installed
-NEW_PERMISSIONS='mail'        # what only the dev version knows
+NEW_PERMISSIONS='mail|voice'  # what only the dev version knows
+
+VOICE_DIR=${LLM_BOX_VOICE_DIR:-/opt/llm-box-voice}
 
 # write_as_page FILE: stdin into a file of the page's user that nobody else can read.
 write_as_page() { as_user bash -c 'umask 077; cat > "$1.new" && mv "$1.new" "$1"' _ "$1"; }
@@ -48,7 +50,8 @@ leave() {
   ! https_is_on || echo '  - the encrypted connection goes off: the page is at its http address again'
   [ ! -d "$STATE/mail" ] || echo '  - mail is gone from the page; the connected mailboxes come back with the dev version'
   ! other_copies || echo '  - the copies of the model go off: one card answers. In the dev version again: llm-box copies on'
-  echo '  - the commands of the dev version go (user, https, mail, nextcloud); what they saved stays'
+  [ ! -e "$VOICE_DIR" ] || echo '  - voice input goes, with its model; in the dev version again: llm-box voice on'
+  echo '  - the commands of the dev version go (user, https, mail, nextcloud, voice); what they saved stays'
   asks || { echo 'Run it in a terminal: it asks before it goes on.' >&2; return 1; }
   read -rp 'Go on? Type yes: ' answer
   [ "$answer" = yes ] || return 1
@@ -65,7 +68,8 @@ leave() {
     # The one account left looks after the box: what was for admins is for it.
     sed -i -E "/^[[:blank:]]*($NEW_PERMISSIONS)[[:blank:]]*=/d; s/=[[:blank:]]*admins[[:blank:]]*\$/= on/" "$PERM_FILE"
   fi
-  rm -f "$LIB/mail" "$LIB/nextcloud"
+  [ ! -x "$LIB/voice" ] || "$LIB/voice" off >/dev/null || true
+  rm -f "$LIB/mail" "$LIB/nextcloud" "$LIB/voice"
 }
 
 arrive() {

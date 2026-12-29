@@ -82,6 +82,8 @@ The agent
   llm-box load-test [N...]    how long people wait when 1, 3, 5 and 10 (or N) ask at once
   llm-box transcribe FILE     a recording becomes a text with times, on this box alone: German,
                               French, Italian, English... (--help)
+  llm-box voice on|off        speaking instead of typing in the page: the words appear while you
+                              speak, written by a model on this box (0.8 GB; off at first)
   llm-box nextcloud ask "..." answers from your own files in a Nextcloud, with the sources; before:
                               llm-box nextcloud setup https://cloud.example.org
   llm-box search on|off       online search in the chats of the page: off unless you turn it
@@ -528,6 +530,7 @@ search    search online in the chats (only when it is installed: llm-box search 
 chatcode  use files and run code in the chats (each chat in a folder and a container of its own)
 rewind    put a project's files back to an earlier state of its history, or clear its history
 mail      connect a mailbox of one's own and read it with the model (Mail in the page)
+voice     speak instead of typing (only when it is installed: llm-box voice on)
 EOF
 }
 permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }
@@ -662,7 +665,7 @@ main() {
     help|-h|--help)
       case ${2:-} in
         models|get|list) h=$(helper model) || exit 1; exec "$h" help ;;
-        transcribe|nextcloud) h=$(helper "$2") || exit 1; exec "$h" --help ;;
+        transcribe|nextcloud|voice) h=$(helper "$2") || exit 1; exec "$h" --help ;;
         *) usage ;;
       esac ;;
     # bin/model, bin/vpn and bin/agent-shell do the work; they are not commands of their own.
@@ -701,6 +704,9 @@ main() {
     copies) shift; [ $# = 0 ] || as_root copies "$@"; h=$(helper copies) || exit 1; exec "$h" "$@" ;;
     load-test) need loadtest.sh; shift; exec "$CHECKOUT/loadtest.sh" "$@" ;;
     transcribe) shift; h=$(helper transcribe) || exit 1; exec "$h" "$@" ;;
+    voice)
+      shift; case ${1:-} in on|off) as_root voice "$@" ;; esac
+      h=$(helper voice) || exit 1; exec "$h" "$@" ;;
     nextcloud) shift; h=$(helper nextcloud) || exit 1; exec "$h" "$@" ;;
     search) shift; cmd_search "$@" ;;
     key)

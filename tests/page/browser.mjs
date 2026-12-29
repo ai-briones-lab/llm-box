@@ -5,10 +5,11 @@ import fs from 'node:fs';
 
 export const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
-export async function launch(dir) {
+// MORE: further options for Chromium.
+export async function launch(dir, more = []) {
   fs.mkdirSync(dir, { recursive: true });
   const proc = spawn(process.env.CHROMIUM || 'chromium', ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
-    '--hide-scrollbars', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--window-size=1440,900', 'about:blank'], { stdio: 'ignore' });
+    '--hide-scrollbars', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${dir}`, ...more, '--window-size=1440,900', 'about:blank'], { stdio: 'ignore' });
   let port;
   for (let i = 0; i < 150 && !port; i++) {
     await sleep(100);

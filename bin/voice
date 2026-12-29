@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""llm-box voice: speaking to the model in the page instead of typing. The words appear in the
+message while you speak, and nothing leaves the box.
+
+  llm-box voice on        download what it needs (about 0.8 GB) and turn it on
+  llm-box voice off       turn it off and delete that
+  llm-box voice status    whether it is on
+
+The model is Nemotron 3.5 ASR (NVIDIA, OpenMDW-1.1), run by transcribe.cpp (MIT) on the processor:
+the graphics card goes on working for the others. Browsers give a page the microphone only over an
+encrypted connection, or on the box itself: llm-box https on.
+"""
+import array
+import hashlib
+import json
+import os
+import platform
+import shutil
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+
+DIR = os.environ.get("LLM_BOX_VOICE_DIR", "/opt/llm-box-voice")
+# Fixed versions with their checksums: what is downloaded is what was tried.
+ENGINE = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/"
+ENGINES = {
+    "x86_64": ("transcribe-native-0.6.0-linux-x86_64-cpu-vulkan.tar.gz", "6c5825c73f98f7413c66450fabb31e9c3213434f9491356aa78e09ea8964da6d"),
+    "aarch64": ("transcribe-native-0.6.0-linux-aarch64-cpu-vulkan.tar.gz", "22f68478b923c78cb3a9bd2e7a014dc3f978397db81cffc379d47c53299184f4"),
+}
+BINDING = ("transcribe_cpp-0.6.0-py3-none-any.whl", "ff3d52a1ae704163a5340ff19c92842b8a9906ca44e1d87e4c5c2178b596d85f")
+MODEL = ("https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/53ce288f69326b415aeef030cfcb02a08a8096dd/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c")
+NEEDS = 1_200_000_000  # bytes free on the disk while it is installed
+# What the page offers; "auto": the model recognises it.
+LANGUAGES = {"auto": "auto", "de": "de-DE", "fr": "fr-FR", "it": "it-IT", "en": "en-US", "es": "es-ES", "pt": "pt-PT", "nl": "nl-NL"}
+RATE = 16000
+AHEAD = 6  # frames of 80 ms the model hears before it writes: 0.56 s
+
+
+class Problem(Exception):
+    """Something to tell the person in one line."""
+
+
+def fetch(url, checksum, to):
+    """A file from the net into TO; anything but the very file that is expected is refused."""
+    name, have, said = url.rsplit("/", 1)[1], hashlib.sha256(), -1
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r, open(to, "wb") as f:
+            size, got = int(r.headers.get("Content-Length") or 0), 0
+            while block := r.read(1 << 20):
+                f.write(block)
+                have.update(block)
+                got += len(block)
+                if size and sys.stderr.isatty() and got * 100 // size > said:
+                    said = got * 100 // size
+                    print(f"\r{name}: {said}%", end="", file=sys.stderr, flush=True)
+    except OSError as e:
+        raise Problem(f"{name} could not be downloaded: {e}") from None
+    finally:
+        if said >= 0:
+            print(file=sys.stderr)
+    if have.hexdigest() != checksum:
+        raise Problem(f"{name} is not the file that was expected (its checksum is another): nothing is installed")
+
+
+def on():
+    if os.path.exists(os.path.join(DIR, "ready")):
+        print("Voice input is on already.")
+        return
+    engine = ENGINES.get(platform.machine())
+    if not engine:
+        raise Problem(f"there is no speech program for this processor ({platform.machine()})")
+    parent = os.path.dirname(DIR)
+    if shutil.disk_usage(parent).free < NEEDS:
+        raise Problem(f"{parent} needs 1.2 GB free")
+    new = tempfile.mkdtemp(prefix=os.path.basename(DIR) + ".new.", dir=parent)
+    try:
+        os.chmod(new, 0o755)
+        archive = os.path.join(new, "download")
+        os.mkdir(os.path.join(new, "engine"))
+        fetch(ENGINE + engine[0], engine[1], archive)
+        with tarfile.open(archive) as t:
+            # By their bare names: nothing in it says where a file goes.
+            for m in t:
+                name = os.path.basename(m.name)
+                if m.isfile() and (name.endswith(".so") or name == "LICENSE"):
+                    if name == "LICENSE":
+                        of = os.path.basename(os.path.dirname(m.name))
+                        name = "LICENSE-" + ("transcribe.cpp" if of == "licenses" else of)
+                    # The part for graphics cards stays out: this works on the processor only.
+                    if name != "libggml-vulkan.so":
+                        with t.extractfile(m) as src, open(os.path.join(new, "engine", name), "wb") as f:
+                            shutil.copyfileobj(src, f)
+        fetch(ENGINE + BINDING[0], BINDING[1], archive)
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(os.path.join(new, "python"))
+        fetch(*MODEL, os.path.join(new, "model.gguf"))
+        os.unlink(archive)
+        for folder, _, files in os.walk(new):
+            os.chmod(folder, 0o755)
+            for f in files:
+                os.chmod(os.path.join(folder, f), 0o644)
+        open(os.path.join(new, "ready"), "w").close()
+        shutil.rmtree(DIR, ignore_errors=True)
+        os.rename(new, DIR)
+    except BaseException:
+        shutil.rmtree(new, ignore_errors=True)
+        raise
+    print("Voice input is on: after a reload, the page has a microphone beside its message box.\n"
+          "Browsers give a page the microphone only over an encrypted connection: llm-box https")
+
+
+def off():
+    shutil.rmtree(DIR, ignore_errors=True)
+    if os.path.exists(DIR):
+        raise Problem(f"{DIR} could not be deleted")
+    print("Voice input is off, and its model is deleted.")
+
+
+def status():
+    print("Voice input is on." if os.path.exists(os.path.join(DIR, "ready")) else "Voice input is off. To turn it on: llm-box voice on")
+
+
+def say(**what):
+    print(json.dumps(what), flush=True)
+
+
+def listen(language):
+    """For the page's server: sound on stdin (16-bit samples, one channel, 16 kHz), a line of JSON on
+    stdout each time the text changes: `text` stays as it is, `more` may still change."""
+    if language not in LANGUAGES:
+        raise Problem(f"no language '{language}'")
+    os.environ["TRANSCRIBE_LIBRARY"] = os.path.join(DIR, "engine", "libtranscribe.so")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, os.path.join(DIR, "python"))
+    # What the library itself writes to stdout must not get between the lines.
+    lines = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    sys.stdout = lines
+    os.nice(5)
+    import transcribe_cpp
+    # Four keep up with speech with room to spare, two barely do on an older processor.
+    threads = min(4, os.cpu_count() or 1)
+    with transcribe_cpp.Model(os.path.join(DIR, "model.gguf"), backend="cpu") as model, model.session(n_threads=threads) as session, \
+            session.stream(language=LANGUAGES[language], family=transcribe_cpp.ParakeetStreamOptions(att_context_right=AHEAD)) as stream:
+        say(ready=True)
+        rest, before = b"", None
+        while block := os.read(0, RATE * 2):
+            block = rest + block
+            whole = len(block) // 2 * 2
+            rest = block[whole:]
+            samples = array.array("h", block[:whole])
+            if not samples:
+                continue
+            stream.feed(array.array("f", [s / 32768 for s in samples]))
+            text = stream.text()
+            if (text.committed, text.tentative) != before:
+                before = (text.committed, text.tentative)
+                say(text=text.committed, more=text.tentative)
+        stream.finalize()
+        say(text=stream.text().full, more="", end=True)
+
+
+def main(argv):
+    if argv[:1] == ["listen"] and len(argv) == 2:
+        listen(argv[1])
+    elif argv in (["on"], ["off"], ["status"], []):
+        {"on": on, "off": off, "status": status}[argv[0] if argv else "status"]()
+    elif argv in (["--help"], ["-h"]):
+        print(__doc__.strip())
+    else:
+        raise Problem("say on, off or status: llm-box voice on")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Problem as e:
+        print(f"llm-box voice: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

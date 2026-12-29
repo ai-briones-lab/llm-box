@@ -14,6 +14,7 @@ LLAMA_ROOT=/opt/llama.cpp
 LLAMA_UNIT=/etc/systemd/system/llama.service
 LLAMA_LINK=/usr/local/bin/llama
 LIB_DIR=/usr/local/lib/llm-box
+VOICE_DIR=/opt/llm-box-voice
 COMMAND=/usr/local/bin/llm-box
 PROFILE=/etc/profile.d/llm-box.sh
 CONF_DIR=/etc/llm-box
@@ -120,6 +121,7 @@ remove_agent() {
 remove_commands() {
   if grep -qs '^# SPDX-License-Identifier: GPL-3.0-or-later' "$COMMAND"; then rm -f "$COMMAND"; fi
   delete_folder "$LIB_DIR"
+  delete_folder "$VOICE_DIR"
   rm -f "$CONF_DIR/llm-box.conf"
 }
 

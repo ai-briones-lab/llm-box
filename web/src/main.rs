@@ -27,6 +27,7 @@ mod searchbox;
 mod sessions;
 mod tar;
 mod terminal;
+mod voice;
 mod weburl;
 
 use std::{io, path::PathBuf, sync::Arc};
@@ -148,6 +149,12 @@ pub struct Args {
     /// The program that reads mailboxes (`mailbox`).
     #[arg(long, default_value = "/usr/local/lib/llm-box/mail")]
     mail_program: PathBuf,
+    /// The program that writes down what a person says (`voice`), and the folder of its model:
+    /// there once root turned it on (`llm-box voice on`).
+    #[arg(long, default_value = "/usr/local/lib/llm-box/voice")]
+    voice_program: PathBuf,
+    #[arg(long, default_value = "/opt/llm-box-voice")]
+    voice_dir: PathBuf,
     /// The Git program that keeps the projects' history (with containers: in the box's image).
     #[arg(long, default_value = "git")]
     git: String,
@@ -227,6 +234,8 @@ pub struct App {
     pub history: history::History,
     /// The mailboxes people connected.
     pub mail: mailbox::Mail,
+    /// Speaking instead of typing.
+    pub voice: voice::Voice,
 }
 
 #[tokio::main]
@@ -467,6 +476,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         chat_sockets: Default::default(),
         hosts: hosts::Hosts::of_machine(args.names.clone()),
         mail: mailbox::Mail::new(args.mail_program.clone(), &args.state),
+        voice: voice::Voice::new(args.voice_program.clone(), args.voice_dir.clone()),
         history: history::History::new(args.git.clone(), args.history_max_file_mb),
     })
 }
@@ -522,6 +532,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/api/me/password", post(own_password))
         .merge(history::routes())
         .merge(mailbox::routes())
+        .merge(voice::routes())
         .layer(middleware::from_fn_with_state(
             app.clone(),
             require_own_project,
@@ -856,6 +867,14 @@ fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
         ),
         "mail.js" => (
             include_bytes!("../static/mail.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "voice.js" => (
+            include_bytes!("../static/voice.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "voice-worklet.js" => (
+            include_bytes!("../static/voice-worklet.js"),
             "text/javascript; charset=utf-8",
         ),
         "theme.js" => (

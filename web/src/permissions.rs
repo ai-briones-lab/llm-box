@@ -53,6 +53,7 @@ permissions! {
     ChatCode "chatcode" "use files and run code in its chats",
     Rewind "rewind" "put a project's files back to an earlier state",
     Mail "mail" "connect a mailbox",
+    Voice "voice" "write down what people say into the microphone",
 }
 
 /// What the file says, as read at one moment.

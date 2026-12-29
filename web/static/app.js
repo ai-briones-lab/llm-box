@@ -129,6 +129,7 @@ async function loadPermissions() {
   if (!$('options').hidden) options.fill();
   search.load();
   files.load();
+  voice.load();
 }
 
 // ---------- Projects and their conversations (the sidebar) ----------
@@ -2582,6 +2583,7 @@ function setComposer(on) {
   $('input').disabled = !on;
   $('send-btn').disabled = !on;
   $('think-select').disabled = !on;
+  voice.draw();
   placeholder();
 }
 // What the empty box says: why nothing can be written, when it cannot.
@@ -2598,6 +2600,7 @@ function fitInput() {
   t.style.height = t.scrollHeight + 'px';
 }
 $('input').addEventListener('input', fitInput);
+voice.init();
 
 $('composer').addEventListener('submit', (ev) => {
   ev.preventDefault();

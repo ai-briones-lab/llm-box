@@ -3,7 +3,7 @@
 #
 # The page in a real browser (Chromium), with the real server, containers and Pi, and a stand-in model that
 # does what the message says (tests/page/model.mjs). What it does and looks at: tests/page/page.mjs.
-#   tests/page/page.sh [GROUP...]    groups: signin project history backup chat people mail looks
+#   tests/page/page.sh [GROUP...]    groups: signin project history backup chat people voice mail looks
 # Ends with "page tests: ok", or "page tests: not run (...)" where something it needs is missing: Chromium,
 # Node 22, Podman and the agent's image (LLM_BOX_TEST_IMAGE, or localhost/llm-box-agent, made from web/Containerfile).
 # KEEP=1 leaves its folder, with the pictures and logs. The containers live in a store of their own: nothing of an
@@ -56,13 +56,19 @@ port() { node -e 'const s = require("net").createServer().listen(0, "127.0.0.1",
 
 model=$(port) web=$(port)
 node "$here/model.mjs" "$model" 9>&- > "$D/model.log" 2>&1 & pids+=($!)
-mkdir "$D/projects" "$D/state" "$D/shots"
+mkdir "$D/projects" "$D/state" "$D/shots" "$D/voice"
+touch "$D/voice/ready"
+echo box.test > "$D/names"
+# What the browser's microphone hears: a tone of 1000 Hz, half a second on and a quarter off.
+python3 -c 'import array, math, sys, wave
+w = wave.open(sys.argv[1], "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+w.writeframes(array.array("h", (int(12000 * math.sin(i * math.tau / 48)) if i % 36000 < 24000 else 0 for i in range(144000))).tobytes())' "$D/tone.wav"
 printf 'demo\ndemopass1\n' | "$bin" --state "$D/state" set-account >/dev/null || exit 1
 printf 'berta\nbertapass1\n' | "$bin" --state "$D/state" add-account >/dev/null || exit 1
 # Every file of the machine's own is replaced by one of the test, or by one that is not there.
 LLM_BOX_MAIL_PLAIN=1 "$bin" --runtime podman --podman "$D/podman" --image "$image" --listen "127.0.0.1:$web" --projects "$D/projects" --state "$D/state" \
   --router "http://127.0.0.1:$model" --default-model stand-in --permissions "$D/permissions" --people "$D/people" --names "$D/names" \
-  --search-file "$D/search" --addresses-status "$D/addresses" --https-dir "$D/https" --mail-program "$repo/bin/mail" > "$D/web.log" 2>&1 9>&- & pids+=($!)
+  --search-file "$D/search" --addresses-status "$D/addresses" --https-dir "$D/https" --mail-program "$repo/bin/mail" --voice-program "$here/voice.py" --voice-dir "$D/voice" > "$D/web.log" 2>&1 9>&- & pids+=($!)
 
 mail=''
 if podman image exists $mailbox; then

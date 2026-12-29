@@ -848,6 +848,26 @@ sentences full of village names, a third of the words were wrong, most of them t
 it, or some of it is taken for Dutch. Read the text before you use it, and tell the people in the room that you
 record.
 
+## Speaking instead of typing
+
+`sudo llm-box voice on` puts a microphone beside the message box of the page, in chats and in projects: click it and
+speak, and the words appear at the cursor while you speak. Click again (or Escape) to stop, correct what is wrong, and
+send; Enter sends at once, with the last words. Nothing leaves the box, and the sound is kept nowhere.
+
+- **It needs an encrypted connection** ([how](#an-encrypted-connection)), or the browser on the box itself: browsers
+  give no page the microphone otherwise. The page's own window (`llm-box app`) has no microphone.
+- **The model** is NVIDIA's [Nemotron 3.5 ASR](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
+  (OpenMDW-1.1), run by [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT): 0.8 GB to download, and
+  about 1.2 GB of memory while somebody speaks. It works on the processor, so the graphics card goes on answering.
+- **Languages**: German, French, Italian, English, Spanish, Portuguese and Dutch to choose from, or "any language", where
+  the model recognises it. It does not know Swiss German.
+- `sudo llm-box voice off` deletes it again; `sudo llm-box permissions voice off` only takes the microphone away.
+
+With 7 to 10 read-out sentences per language (FLEURS), on four threads of a processor without AVX2, about 6 % of the
+words were wrong in German and Italian, 11 % in French and 10 % in English; names above all. The model waits for
+0.56 s of sound at a time, and a second of speech took about half a second of work. Up to three people can
+speak at the same time, fewer on a processor with less than 12 threads. For a recording, `llm-box transcribe` is more exact.
+
 ## Answers from your files in a Nextcloud
 
     llm-box nextcloud setup https://cloud.example.org     you sign in and allow it, in your browser

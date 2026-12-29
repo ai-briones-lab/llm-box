@@ -592,6 +592,12 @@ a.ghost { color: var(--muted); text-decoration: none; }
 .attached .m { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .attached .ghost { min-width: 26px; min-height: 26px; padding: 4px; }
 .attach-note { margin: 0 0 8px; font-size: 13px; color: var(--danger); overflow-wrap: anywhere; }
+/* Speaking instead of typing */
+.voice-bar { display: flex; align-items: center; gap: 9px; margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.voice-bar[hidden] { display: none; }
+.voice-meter { width: 44px; height: 6px; border-radius: 3px; background: var(--sunken); border: 1px solid var(--border); overflow: hidden; flex: none; }
+#voice-level { display: block; height: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform .1s linear; }
+#mic-btn[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
 /* A chat's composer with its switches and the button to attach: a second row where one is too short. */
 body[data-mode=chat] .composer > .tools { flex-wrap: wrap; row-gap: 2px; }
 body[data-mode=chat] #stop-btn, body[data-mode=chat] #stop-btn[hidden] + #send-btn { margin-left: auto; }

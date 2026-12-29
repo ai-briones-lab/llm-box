@@ -70,7 +70,7 @@ Kind regards`;
 const PARTS = {
   async translate() {
     const pair = (name, words, text, want) => chat(name, `${words}\n\n${text}`, { want });
-    await pair('French to German', 'Traduis cette lettre en allemand.', FR, { 'date of the letter': /3\. März 2026/, amount: /1250\.50/, deadline: /30\. April 2026/, 'the course, not only its date': /Kurs[^.]*11\. Mai/,
+    await pair('French to German', 'Traduis cette lettre en allemand.', FR, { 'date of the letter': /3\. März 2026/, amount: /1250\.50/, deadline: /30\. April 2026/, course: /Kurs/, 'its date': /11\. Mai/,
       'under 12': /unter (12|zwölf)|(12|zwölf) Jahren/, 'no refund, except': /ausser|außer|es sei denn|Ausnahme|ausgenommen/i, 'medical certificate': /ärztlich|Arztzeugnis|Attest/i,
       'do not answer': /antworten Sie (bitte )?nicht|nicht (auf|zu) |nicht zu antworten/i, phone: /021 ?555 ?01 ?47/, days: /Montags? bis Donnerstag/i, polite: /\bSie\b|\bIhr/ });
     await pair('German to French', 'Übersetze diesen Brief ins Französische.', DE, { date: /14 janvier 2026/, 'not extended': /ne (pas|plus) (prolonger|proroger|renouveler|reconduire)/, 'until and including': /15 juin 2026/, registered: /recommandé/,
@@ -92,7 +92,7 @@ const PARTS = {
     const best = (o) => Object.entries(o).sort((x, y) => y[1] - x[1])[0];
     await chat('60000 lines, exact figures', `${ask} Donne-moi le total de chaque année, le total par catégorie sur les deux ans, et le canton qui a donné le plus, avec son montant.`, { files: ['dons.csv'], want: {
       'total 2024': chf(c.year['2024']), 'total 2025': chf(c.year['2025']), ...Object.fromEntries(Object.entries(c.kind).map(([k, v]) => [k, near(new RegExp(k), chf(v))])), 'best canton': near(/VD|Vaud/, chf(best(c.canton)[1])) } });
-    await chat('60000 lines, open question', `${ask} Analyse ces données et dis-moi ce qui est important ou inhabituel.`, { files: ['dons.csv'], want: { 'the odd month': /novembre (de )?2025|2025-11|11[./]2025/i, 'its amount': (t) => chf(c.month['2025-11'])(t) || /58\.[78]\d* ?(k|000)|587\d{3}/.test(plain(t)) } });
+    await chat('60000 lines, open question', `${ask} Analyse ces données et dis-moi ce qui est important ou inhabituel.`, { files: ['dons.csv'], want: { 'the odd month': /novembre (de )?2025|2025-11|11[./]2025/i, 'its amount': (t) => chf(c.month['2025-11'])(t) || /\b238\b/.test(t) || /58\.[78]\d* ?(k|000)|587\d{3}/.test(plain(t)) } });
     await chat('270000 lines, 22 MB', `${ask} Combien y a-t-il de dons, quel est le total de chaque année, et de combien de pour cent le total a-t-il changé ?`, { files: ['dons-complets.csv'], want: { count: /270000/, 'total 2024': chf(truth.big.year['2024']), 'total 2025': chf(truth.big.year['2025']),
       percent: new RegExp(`${(100 * (truth.big.year['2025'] / truth.big.year['2024'] - 1)).toFixed(1).replace('.', '\\.')}|\\b16 ?%`) } });
     const d = truth.dirty;

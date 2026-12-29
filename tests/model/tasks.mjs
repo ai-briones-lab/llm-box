@@ -2,54 +2,13 @@
 // What the loaded model does as an agent, asked as the page asks it: six simple tasks in a project, and a scanned
 // invoice in a chat. tests/model/model.sh starts what it needs.   node tasks.mjs agent|scan ROUNDS
 import fs from 'node:fs';
+import { api, connect } from './agent.mjs';
 
-const { PAGE, DIR, SCAN } = process.env, [part, rounds] = process.argv.slice(2);
-const headers = { authorization: 'Bearer ' + fs.readFileSync(`${DIR}/state/key`, 'utf8').trim() };
+const { DIR, SCAN } = process.env, [part, rounds] = process.argv.slice(2);
 const folder = `${DIR}/projects/tasks`;
 const read = (f) => { try { return fs.readFileSync(`${folder}/${f}`, 'utf8'); } catch { return ''; } };
 // This runs as root; the project's files belong to who runs its container.
 const write = (f, text) => { const { uid, gid } = fs.statSync(folder); fs.writeFileSync(`${folder}/${f}`, text); fs.chownSync(`${folder}/${f}`, uid, gid); };
-
-async function api(path, body, type = 'application/json') {
-  const r = await fetch(PAGE + path, { method: body ? 'POST' : 'GET', headers: { ...headers, 'content-type': type }, body });
-  if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
-  return r.headers.get('content-type')?.includes('json') ? r.json() : r.text();
-}
-
-async function connect(space) {
-  const ws = new WebSocket(PAGE.replace('http', 'ws') + space, { headers }), listeners = new Set();
-  let n = 0;
-  ws.onmessage = (m) => { const e = JSON.parse(m.data); for (const f of [...listeners]) f(e); };
-  await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(new Error('the agent does not answer')); });
-  const until = (which, ms) => new Promise((ok, no) => {
-    const t = setTimeout(() => { listeners.delete(f); no(new Error('no answer in time')); }, ms);
-    const f = (e) => { if (which(e)) { clearTimeout(t); listeners.delete(f); ok(e); } };
-    listeners.add(f);
-  });
-  const send = (cmd, ms = 120000) => { const id = 't' + ++n, said = until((e) => e.id === id, ms); ws.send(JSON.stringify({ id, ...cmd })); return said; };
-  // A message, until the agent has finished: its last words, what it called and what the tools said.
-  const ask = async (message, more = {}) => {
-    const got = { text: '', calls: [], out: '' }, start = Date.now();
-    const see = (e) => {
-      if (e.type === 'message_end' && e.message?.role === 'assistant') {
-        for (const b of e.message.content || []) if (b.type === 'toolCall') got.calls.push(b); else if (b.text) got.text = b.text;
-        if (e.message.errorMessage) got.error = e.message.errorMessage;
-      }
-      if (e.type === 'tool_execution_end') got.out += (e.result?.content || []).map((c) => c.text).join('');
-    };
-    listeners.add(see);
-    const done = until((e) => e.type === 'agent_settled', 300000);
-    done.catch(() => {});
-    try {
-      const r = await send({ type: 'prompt', message, ...more });
-      if (r.success === false) throw new Error(r.error);
-      await done;
-    } catch (e) { got.error = e.message; ws.send(JSON.stringify({ type: 'abort' })); }
-    listeners.delete(see);
-    return { ...got, seconds: Math.round((Date.now() - start) / 1000) };
-  };
-  return { send, ask, close: () => ws.close() };
-}
 
 const TASKS = {
   create: ['Crée un fichier courses.txt avec trois lignes : pain, lait, oeufs.', () => /^\W*pain\s*\n\W*lait\s*\n\W*(oe|œ)ufs\s*$/i.test(read('courses.txt').trim())],

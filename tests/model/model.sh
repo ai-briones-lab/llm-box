@@ -3,6 +3,8 @@
 #
 # What the real model makes of it, on a machine where llm-box runs and a model is loaded (llm-box load NAME).
 #   sudo tests/model/model.sh [PART...]     parts: agent scan mail speed; about 20 minutes with qwen4
+# What people use the chats for, only when named (about two hours together): translate data search pdf office.
+#   search asks the public search engines, with questions that are written in uses.mjs. ANSWERS=FOLDER keeps every answer.
 # A model does not answer the same way twice: each question is asked three times (ROUNDS), and each part has a
 # pass mark, made for qwen4 on a graphics card. Ends with "model tests: ok".
 # The page tested is a copy of its own, with its own port, projects and containers: nothing of the installed one is
@@ -41,7 +43,7 @@ page() { # the copy of the page, once
   printf '#!/bin/sh\nexec podman --root %s/store --runroot /run/user/%s/lbm --storage-driver overlay "$@"\n' "$D" "$uid" > "$D/podman"
   chmod 755 "$D" "$D/podman"
   mkdir "$D/projects" "$D/state" "$D/tests"
-  cp "$here/tasks.mjs" "$repo/tests/ocr_scan.py" "$D/tests"
+  cp "$here"/{agent,tasks,uses}.mjs "$here/papers.py" "$repo/tests/ocr_scan.py" "$D/tests"
   cp "${PAGE_BIN:-/usr/local/bin/llm-box-web}" "$D/llm-box-web"
   cat > "$D/tests/page.txt" <<'TEXT'
 Atelier Dupont Sàrl                      Lausanne, 15 juillet 2026
@@ -70,6 +72,11 @@ Payable jusqu'au 14 août 2026.
 TEXT
   chown -R "$user:" "$D"
   as sh -c "podman save $image 2>/dev/null | ./podman load -q" >/dev/null || return 1
+  case " ${parts[*]} " in *' search '*)
+    local engine; engine=$(bash -c 'eval "$(grep -E "^SEARCH_(REPOSITORY|IMAGE)=" "$1")"; echo "$SEARCH_IMAGE"' _ "$repo/web.sh")
+    as "$D/podman" pull -q "$engine" >/dev/null || return 1
+    echo "image = $engine" > "$D/search"; chmod 644 "$D/search" ;;
+  esac
   port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
   systemd-run -q --collect --unit="$unit" --uid="$user" --gid="$user" -p WorkingDirectory="$D" \
     --setenv=HOME="$home" --setenv=XDG_RUNTIME_DIR="/run/user/$uid" --setenv=DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
@@ -91,6 +98,26 @@ scan() {
   PAGE=$PAGE DIR=$D SCAN=$D/tests/scan.pdf node "$D/tests/tasks.mjs" scan "$ROUNDS"
 }
 
+# Made-up papers, and a program that says what stands in a document the model made.
+use() {
+  page || return 1
+  if [ ! -d "$D/tests/papers" ]; then
+    install -d -o "$user" -g "$user" "$D/tests/papers" "$D/look.d"
+    as "$D/podman" run --rm --network none -v "$D/tests:/t" -e HOME=/tmp "$image" python3 /t/papers.py make /t/papers || { echo 'FAIL the papers could not be made'; return 1; }
+    cat > "$D/look" <<LOOK
+#!/bin/sh
+f=\$(basename "\$1"); cat "\$1" > "$D/look.d/\$f"; chmod 644 "$D/look.d/\$f"
+cd "$D" && exec runuser -u $user -- env HOME=$home XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \\
+  "$D/podman" run --rm --network none -v "$D/tests:/t:ro" -v "$D/look.d:/look:ro" -e HOME=/tmp "$image" python3 /t/papers.py look "/look/\$f"
+LOOK
+    chmod 700 "$D/look"
+  fi
+  local good=0
+  PAGE=$PAGE DIR=$D node "$D/tests/uses.mjs" "$1" "$ROUNDS" || good=1
+  [ -z "${ANSWERS:-}" ] || { mkdir -p "$ANSWERS"; cp "$D"/answers/"$1"-* "$ANSWERS/"; }
+  return $good
+}
+
 mail() { python3 "$here/mails.py" "$ROUNDS"; }
 
 # The table of "llm-box load-test 1 3": the slowest first word of a line, and its writing speed.
@@ -110,7 +137,7 @@ speed() {
 
 bad=0
 for p in "${parts[@]}"; do
-  case $p in agent|scan|mail|speed) ;; *) stop "there is no part $p" ;; esac
-  "$p" || bad=1
+  case $p in agent|scan|mail|speed|translate|data|search|pdf|office) ;; *) stop "there is no part $p" ;; esac
+  case $p in agent|scan|mail|speed) "$p" ;; *) use "$p" ;; esac || bad=1
 done
 if [ $bad = 0 ]; then echo 'model tests: ok'; else echo 'model tests: failed'; exit 1; fi

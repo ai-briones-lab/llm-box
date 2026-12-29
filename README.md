@@ -580,8 +580,9 @@ tools: with such a model the switch is off and says why.
 
 **What leaves the box**, from your home address:
 
-- the words of each search, to public search engines (Brave, DuckDuckGo, Google, Mojeek,
-  Startpage). The model writes the searches itself, so they hold what it thinks it needs;
+- the words of each search, to two public search engines, DuckDuckGo and Mojeek. The
+  model writes the searches itself, so they hold what it thinks it needs. After many searches in
+  a short time they refuse this box for a while: the chat then says that the search did not work;
 - a request for each page the model reads, to the site of that page.
 
 Nothing else of the conversation is sent, and nothing at all when the switch is off.
@@ -959,6 +960,8 @@ Two more need a real machine, as root:
   networks, a restart, the VPN, online search, the way back and `uninstall`. The machine cannot reach the local network.
 - `tests/model/model.sh` asks the model that is loaded: six simple tasks as an agent, a scanned invoice, ten made-up mails, and how fast
   it answers one person and three. Each three times, with a pass mark (about 20 minutes with `qwen4`).
+  Named one by one (about an hour each round, all together): `translate`, `data` (tables of up to 270,000 lines), `search` (asks the
+  public search engines), `pdf` (32 pages) and `office`, with made-up papers and answers that are checked against them.
 
 `tests/test.sh` checks the quant choice, `llm-box context`, the VPN device manager, `report.sh`, `llm-box`, `uninstall.sh`, `web.sh`
 and its helper for the local addresses (with stand-ins for the machine's tools), and runs the web server's tests when `cargo` is

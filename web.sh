@@ -740,8 +740,8 @@ What it does: in a chat, with "Search online" switched on, the model may search 
 read web pages to answer. Without it, nothing of a chat ever leaves this box.
 
 What leaves this box, from your home address:
-  - the words of each search, to public search engines (Brave, DuckDuckGo, Google, Mojeek,
-    Startpage), through SearXNG, a search engine that runs here in a container of its own;
+  - the words of each search, to two public search engines (DuckDuckGo and Mojeek),
+    through SearXNG, a search engine that runs here in a container of its own;
   - a request for each page the model reads, to the site of that page.
 Nothing else of the conversation is sent. The model writes the searches itself, so they hold
 what it thinks is needed to answer.

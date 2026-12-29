@@ -407,6 +407,29 @@ pub async fn request(
 mod tests {
     use super::*;
 
+    // An engine that is only kept (`keep_only`) stays as SearXNG has it: often turned off.
+    #[test]
+    fn every_engine_kept_is_turned_on_and_told_to_people() {
+        let kept: Vec<&str> = SETTINGS
+            .split_once("keep_only:\n")
+            .unwrap()
+            .1
+            .lines()
+            .map_while(|l| l.strip_prefix("      - "))
+            .collect();
+        assert!(kept.len() > 1, "one engine alone: {kept:?}");
+        for name in kept {
+            let on = format!("  - name: {name}\n    disabled: false\n    inactive: false\n");
+            assert!(SETTINGS.contains(&on), "{name} is not turned on");
+            for told in [
+                include_str!("../../README.md"),
+                include_str!("../../web.sh"),
+            ] {
+                assert!(told.to_lowercase().contains(name), "{name} is not told");
+            }
+        }
+    }
+
     #[test]
     fn only_a_well_formed_file_turns_the_search_on() {
         let image = "docker.io/searxng/searxng:2026.12.23-83df62b08@sha256:12a3ae4f";

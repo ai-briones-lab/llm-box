@@ -9,11 +9,18 @@
 use_default_settings:
   engines:
     keep_only:
-      - brave
       - duckduckgo
-      - google
       - mojeek
-      - startpage
+# Said for each, as SearXNG has some engines turned off by itself (disabled, or inactive: not even loaded). With
+# DuckDuckGo alone no search works while it asks this box for a captcha. Tried on 2026-12-29 and left out: Google
+# refuses, Startpage's answers are not understood, most of Brave's have no address.
+engines:
+  - name: duckduckgo
+    disabled: false
+    inactive: false
+  - name: mojeek
+    disabled: false
+    inactive: false
 
 general:
   instance_name: "llm-box search"

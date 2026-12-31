@@ -301,6 +301,31 @@ const groups = {
       await two.eval(`${id('me-said')}.hidden = true`);
       same('with the right one', 'hint', await change('bertapass1'));
     });
+    const asks = (key) => two.eval(`fetch('/complete/infill', { method: 'POST', headers: { Authorization: 'Bearer ${key}' }, body: '{"input_prefix": "def "}' }).then((r) => r.status)`);
+    const made = () => two.wait(shown('ed-made'));
+    let key;
+    await step('a key for the editor brings suggestions', async () => {
+      await two.wait(shown('ed-new'));
+      same('nothing to withdraw yet', false, await two.eval(shown('ed-end')));
+      await two.click('#ed-new'); await made();
+      key = await two.eval(`${id('ed-key')}.value`);
+      const lines = await two.eval(`${id('ed-lines')}.value`);
+      same('the lines have the address and the key', true, lines.includes(`"${PAGE}/complete/v1/completions"`) && lines.includes(`"${key}"`) && !lines.includes('{'));
+      same('a request with it', 200, await asks(key));
+      await two.click('#ed-copy'); await two.wait(shown('ed-said'));
+    });
+    await step('the key is not shown again', async () => {
+      await two.click('#me-close'); await two.click('#me-btn');
+      await two.wait(shown('ed-end'));
+      same('its field', '', await two.eval(`${id('ed-key')}.value`));
+      same('the lines', false, await two.eval(shown('ed-made')));
+    });
+    await step('withdrawn, it brings nothing', async () => {
+      await two.click('#ed-end');
+      await two.wait(`!${shown('ed-end')}`);
+      same('a request with it', 401, await asks(key));
+      two.problems.length = 0;
+    });
   },
 
   async mail({ b, step }) {
@@ -444,7 +469,7 @@ const groups = {
       });
     }
     await step('the options of a project', async () => { await optionsOf(b, 'looks'); await all('options'); await b.click('#opt-cancel'); });
-    await step('the account', async () => { await b.click('#me-btn'); await all('account'); await b.click('#me-close'); });
+    await step('the account', async () => { await b.click('#me-btn'); await b.click('#ed-new'); await b.wait(shown('ed-made')); await all('account'); await b.click('#me-close'); });
     await step('a chat', async () => {
       await b.click('#mode-chat');
       await b.wait(`!${id('input')}.disabled`);

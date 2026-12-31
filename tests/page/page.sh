@@ -56,8 +56,8 @@ port() { node -e 'const s = require("net").createServer().listen(0, "127.0.0.1",
 
 model=$(port) web=$(port)
 node "$here/model.mjs" "$model" 9>&- > "$D/model.log" 2>&1 & pids+=($!)
-mkdir "$D/projects" "$D/state" "$D/shots" "$D/voice"
-touch "$D/voice/ready"
+mkdir "$D/projects" "$D/state" "$D/shots" "$D/voice" "$D/complete"
+touch "$D/voice/ready" "$D/complete/model.gguf"
 echo box.test > "$D/names"
 # What the browser's microphone hears: a tone of 1000 Hz, half a second on and a quarter off.
 python3 -c 'import array, math, sys, wave
@@ -68,7 +68,8 @@ printf 'berta\nbertapass1\n' | "$bin" --state "$D/state" add-account >/dev/null 
 # Every file of the machine's own is replaced by one of the test, or by one that is not there.
 LLM_BOX_MAIL_PLAIN=1 "$bin" --runtime podman --podman "$D/podman" --image "$image" --listen "127.0.0.1:$web" --projects "$D/projects" --state "$D/state" \
   --router "http://127.0.0.1:$model" --default-model stand-in --permissions "$D/permissions" --people "$D/people" --names "$D/names" \
-  --search-file "$D/search" --addresses-status "$D/addresses" --https-dir "$D/https" --mail-program "$repo/bin/mail" --voice-program "$here/voice.py" --voice-dir "$D/voice" > "$D/web.log" 2>&1 9>&- & pids+=($!)
+  --search-file "$D/search" --addresses-status "$D/addresses" --https-dir "$D/https" --mail-program "$repo/bin/mail" --voice-program "$here/voice.py" --voice-dir "$D/voice" \
+  --complete-dir "$D/complete" --complete-url "http://127.0.0.1:$model" > "$D/web.log" 2>&1 9>&- & pids+=($!)
 
 mail=''
 if podman image exists $mailbox; then

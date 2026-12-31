@@ -134,6 +134,13 @@ fn derive(password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
     out.to_vec()
 }
 
+/// 32 random bytes in hex.
+pub fn random_key() -> std::io::Result<String> {
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
 #[derive(Clone)]
 pub struct Keys {
     key: String,
@@ -152,9 +159,7 @@ impl Keys {
                 return Ok(Keys { key });
             }
         }
-        let mut bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        let key = hex::encode(bytes);
+        let key = random_key()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -171,6 +176,11 @@ impl Keys {
     /// The browser of this account: it goes with the password, the account and the role.
     pub fn session_cookie(&self, account: &Account) -> String {
         self.mac(&format!("session:{}", account.line()))
+    }
+
+    /// Kept beside the key of this account's editor (`complete`), which ends as a session does.
+    pub fn editor_mark(&self, account: &Account) -> String {
+        self.mac(&format!("editor:{}", account.line()))
     }
 
     /// Short enough for a URL, long enough not to be guessed (128 bits).

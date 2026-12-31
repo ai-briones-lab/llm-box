@@ -536,6 +536,7 @@ chatcode  use files and run code in the chats (each chat in a folder and a conta
 rewind    put a project's files back to an earlier state of its history, or clear its history
 mail      connect a mailbox of one's own and read it with the model (Mail in the page)
 voice     speak instead of typing (only when it is installed: llm-box voice on)
+complete  get suggestions in one's own code editor (only when it is installed: llm-box complete on)
 EOF
 }
 permission_names() { permission_table | cut -d' ' -f1 | paste -sd' ' -; }

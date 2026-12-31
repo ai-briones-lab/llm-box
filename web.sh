@@ -46,6 +46,7 @@ STATE=/var/lib/llm-box-web
 PROJECTS=/srv/llm-box/projects
 PORT=9932
 LLAMA_PORT=9931
+COMPLETE_PORT=9934  # the small model for code (llm-box complete), when it is on
 # The further copies of the model, one a graphics card (bin/copies): a port a line.
 COPIES_FILE=/etc/llm-box/copies
 IMAGE=llm-box-agent
@@ -110,7 +111,7 @@ copy_ports() { grep -xE '994[1-9]' "$COPIES_FILE" 2>/dev/null || true; }
 
 
 # nft_rules UID [lan|local] [port80|no-port80] [no-https|https|https443] -> the firewall table. Packets of that user (the
-# page and, through pasta, every container) may answer connections, reach the model service and
+# page and, through pasta, every container) may answer connections, reach the model services and
 # DNS, and go to the Internet; never to private, loopback or link-local addresses, except to
 # the ADDRESS . PORT of the set allowed_local (empty when the table is loaded; root's helper
 # fills it), and even those never when the address is this box's own. With lan, the
@@ -119,9 +120,9 @@ copy_ports() { grep -xE '994[1-9]' "$COPIES_FILE" 2>/dev/null || true; }
 # The drops name the user: a packet the kernel makes itself (WireGuard's handshake to an endpoint
 # with a private address) has no owner, and 'meta skuid != UID' does not match it either.
 nft_rules() {
-  local models=$LLAMA_PORT copies
+  local models="$LLAMA_PORT, $COMPLETE_PORT" copies
   copies=$(copy_ports | paste -sd, - | sed 's/,/, /g')
-  [ -z "$copies" ] || models="{ $LLAMA_PORT, $copies }"
+  models="{ $models${copies:+, $copies} }"
 
   local ports=$PORT
   case ${4:-no-https} in https*) ports="{ $PORT, $HTTPS_PORT }" ;; esac

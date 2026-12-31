@@ -25,7 +25,7 @@ printf '%s\n' "$one" "$ben" "$cleo" > "$t/state/account"; cp "$t/state/account" 
 printf '# words\ndelete = admins\nmail = on\nvoice = admins\nterminal = off\n' > "$t/permissions"
 printf "[*]\n; A model changes only when you ask for its newest version: llm-box get NAME\noffline = true\nparallel = 1\n" > "$t/models.ini"; mkdir "$t/units"; touch "$t/units/llm-box-models.timer" "$t/units/llm-box-models.service"
 touch "$t/https/on" "$t/lib/mail" "$t/lib/nextcloud" "$t/lib/model"; printf "#!/bin/sh\nrm -r $t/voice\n" > "$t/lib/voice"; chmod +x "$t/lib/voice"; mkdir "$t/voice"
-printf "#!/bin/sh\nrm -r $t/complete\n" > "$t/lib/complete"; chmod +x "$t/lib/complete"; mkdir "$t/complete"
+printf "#!/bin/sh\nrm -r $t/complete\n" > "$t/lib/complete"; chmod +x "$t/lib/complete"; mkdir "$t/complete"; touch "$t/lib/complete.el"
 out=$(run no leave); code=$?
 check 'without a yes nothing changes' "1 $(cat "$t/before")" "$code $(cat "$t/state/account")"
 check 'nor the encryption' yes "$([ -e "$t/https/on" ] && [ ! -e "$t/calls" ] && echo yes)"

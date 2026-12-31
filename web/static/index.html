@@ -442,6 +442,28 @@
         <p class="hint">Your chats are yours alone. A project you make is yours too, until you share it in its options.</p>
         <p class="hint" id="me-role" hidden></p>
       </section>
+      <section class="set" id="ed-set" hidden>
+        <h3>Code completion in your editor</h3>
+        <p class="hint" id="ed-hint"></p>
+        <p class="hint note bad" id="ed-plain" hidden>This connection is not encrypted: others on the network could read the key and your code. Whoever looks after the box can change that: sudo llm-box https on</p>
+        <div class="row">
+          <button type="button" class="btn" id="ed-new"></button>
+          <button type="button" class="btn" id="ed-end">Withdraw the key</button>
+        </div>
+        <div id="ed-made" hidden>
+          <p class="hint note">Your key is in these lines, and shown only now. Keep them to yourself: a new key ends this one, and so does a new password.</p>
+          <div class="me-fields">
+            <label>Emacs: put this into your init file<textarea id="ed-lines" class="field" rows="7" readonly spellcheck="false"></textarea></label>
+          </div>
+          <div class="row"><button type="button" class="btn" id="ed-copy">Copy the lines</button></div>
+          <p class="hint" id="ed-trust" hidden>No suggestions? Your computer itself has to trust the box's certificate, not only your browser: the README of llm-box says how, under "Code completion in your editor".</p>
+          <div class="me-fields">
+            <label>Another editor, one that speaks to llama.cpp: the address<input id="ed-address" class="field" readonly></label>
+            <label>and the key<input id="ed-key" class="field" readonly autocomplete="off"></label>
+          </div>
+        </div>
+        <p id="ed-said" role="status" hidden></p>
+      </section>
       <section class="set">
         <h3>A new password</h3>
         <div class="me-fields">
@@ -466,6 +488,7 @@
 <script src="/static/history.js"></script>
 <script src="/static/notify.js"></script>
 <script src="/static/people.js"></script>
+<script src="/static/complete.js"></script>
 <script src="/static/mail.js"></script>
 <script src="/static/voice.js"></script>
 <script src="/static/app.js"></script>

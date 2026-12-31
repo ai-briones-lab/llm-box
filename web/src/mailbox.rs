@@ -61,7 +61,7 @@ impl Mail {
 }
 
 /// The first account has an empty id; the others' are letters and digits.
-fn file_name(id: &str) -> &str {
+pub fn file_name(id: &str) -> &str {
     if id.is_empty() { "first" } else { id }
 }
 
@@ -80,11 +80,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/mail/{id}", get(open))
         .route("/api/mail/{id}/read", post(read))
         .route("/api/mail/{id}/draft", post(draft))
-}
-
-/// Whether what the browser sends is safe from others on the network.
-fn private(encrypted: Option<Extension<Encrypted>>, headers: &HeaderMap) -> bool {
-    encrypted.is_some() || https::host(headers).is_some_and(https::is_this_machine)
 }
 
 fn not_allowed(app: &App, who: &Person) -> Option<Response> {
@@ -110,7 +105,8 @@ async fn status(
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|c| c["address"].as_str().map(String::from));
-    Json(json!({"address": address, "private": private(encrypted, &headers)})).into_response()
+    Json(json!({"address": address, "private": https::private(encrypted.is_some(), &headers)}))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -135,7 +131,7 @@ async fn setup(
     if let Some(r) = not_allowed(&app, &who) {
         return r;
     }
-    if !private(encrypted, &headers) {
+    if !https::private(encrypted.is_some(), &headers) {
         return text(
             StatusCode::FORBIDDEN,
             "The password of a mailbox is taken over an encrypted connection only. Whoever looks after the box can turn it on: sudo llm-box https on",

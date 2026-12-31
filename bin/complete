@@ -14,8 +14,8 @@ llm-box complete: suggestions in your code editor while you type, from a small m
 
 The model is Qwen2.5-Coder 0.5B (Alibaba, Apache 2.0). It has a service of its own beside the
 model of the chats: on the graphics card where about 0.7 GB is free, else on the processor.
-It answers on this machine only (127.0.0.1:9934). From another computer:
-  ssh -N -L 9934:127.0.0.1:9934 YOU@THIS_BOX
+It answers on this machine only (127.0.0.1:9934). On other computers, whoever can sign in to the page
+of llm-box makes a key for their editor there: click your name, then "Make a key for my editor".
 EOF
 }
 
@@ -92,7 +92,8 @@ on() {
   systemctl restart llm-box-complete.service
   for ((i = 0; i < ${TRIES:-30}; i++)); do [ -z "$(seconds)" ] || break; sleep 1; done
   status
-  echo 'Your editor: llm-box complete emacs'
+  echo 'Your editor on this machine: llm-box complete emacs'
+  echo 'On other computers: in the page of llm-box, click your name, then "Make a key for my editor"'
 }
 
 off() {
@@ -119,41 +120,12 @@ refresh() {
   systemctl restart llm-box-complete.service || true
 }
 
+# The lines the page shows too, with the address of the page and a person's key in them.
 emacs() {
-  cat <<'EOF'
-;; Code completion from your llm-box (Emacs 29 or newer; package minuet from GNU ELPA).
-;; TAB takes the suggestion, M-RET its first line, C-g or typing on drops it.
-(defun llm-box-code-around-cursor (_)
-  "20 to 40 lines before the cursor and 10 after it, for the model.
-They begin at every 20th line: the model then reads only what is new since the last letter."
-  (let ((from (save-excursion (forward-line (- (+ 20 (mod (line-number-at-pos) 20)))) (point)))
-        (to (line-end-position 11)))
-    (format "<|fim_prefix|>%s<|fim_suffix|>%s<|fim_middle|>"
-            (buffer-substring-no-properties (max from (- (point) 3500)) (point))
-            (buffer-substring-no-properties (point) (min to (+ (point) 1000))))))
-(use-package minuet
-  :ensure t
-  :hook (prog-mode . minuet-auto-suggestion-mode)
-  :bind (:map minuet-active-mode-map
-              ("TAB" . minuet-accept-suggestion)
-              ("M-RET" . minuet-accept-suggestion-line)
-              ("C-g" . minuet-dismiss-suggestion))
-  :config
-  (setq minuet-provider 'openai-fim-compatible
-        minuet-n-completions 1
-        minuet-request-timeout 10 ; the first one in a file, on a slow processor
-        minuet-auto-suggestion-debounce-delay 0.2
-        minuet-auto-suggestion-throttle-delay 0.4)
-  (cl-loop for (key value) on
-           (list :name "llm-box" :model "llm-box"
-                 :end-point "http://127.0.0.1:9934/v1/completions"
-                 :api-key (lambda () "none")
-                 :template (list :prompt #'llm-box-code-around-cursor)
-                 :optional (list :max_tokens 48 :temperature 0 :stop ["\n\n"]))
-           by #'cddr
-           do (setq minuet-openai-fim-compatible-options
-                    (plist-put minuet-openai-fim-compatible-options key value))))
-EOF
+  local lines
+  lines=$(dirname "$(readlink -f "$0")")/complete.el
+  [ -e "$lines" ] || lines=$(dirname "$lines")/../web/static/complete.el
+  sed "s|{ADDRESS}|http://127.0.0.1:$PORT/v1/completions|; s|{KEY}|none|" "$lines"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

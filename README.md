@@ -329,6 +329,7 @@ llm-box permissions delete admins # only the accounts that are admins
 | `chatcode` | use files and run code in the chats (see [Files and code in the chats](#files-and-code-in-the-chats)) |
 | `rewind` | put a project's files back to an earlier state of its history, or clear its history (see [History of a project](#history-of-a-project)); looking at the history is always allowed |
 | `mail` | connect a mailbox of one's own and read it with the model (see [Mail](#mail-a-summary-and-a-draft)) |
+| `complete` | get suggestions in one's own code editor (see [Code completion](#code-completion-in-your-editor)) |
 
 A change applies at once, with nothing to restart: what is off goes from the page (an open page
 follows within 15 seconds, an open terminal closes), and the page's server refuses it, so another
@@ -892,15 +893,28 @@ speak at the same time, fewer on a processor with less than 12 threads. For a re
 `sudo llm-box complete on` gives your code editor suggestions while you type, written by a small model on the box; your
 code goes nowhere else. It is off until you turn it on.
 
-**Emacs** (29 or newer; Debian 13 has 30): `llm-box complete emacs` prints the lines for your init file. They install the
+**On your own computer**: whoever can sign in to the page can use it, without SSH or an account on the box itself, and nobody
+else can. In the page, click your name (bottom left), then "Make a key for my editor". The page shows the lines
+for Emacs with the address and your key in them, and the address and the key for another editor.
+
+- **The key is yours alone, and shown once.** It brings suggestions and opens nothing else: no chats, no projects. The box
+  keeps only its hash. It ends when you make a new one or withdraw it there, when your password or your role changes, and when
+  your account is removed.
+- **Turn on the encrypted connection first** (`sudo llm-box https on`): without it, others on the network could read the
+  key and your code. Emacs asks through curl, so the computer itself has to trust the box's certificate, not only its browser. On
+  Debian and Ubuntu, with the file that `http://ADDRESS_OF_THE_BOX/llm-box-ca.crt` gives and after comparing its fingerprint with that of `llm-box https`:
+  `sudo cp llm-box-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates`
+- **Who may**: everybody with an account; `sudo llm-box permissions complete admins` keeps it for admins, `off` for nobody. It
+  applies at the next letter, to those with a key too.
+
+**On the box itself**, or through SSH, no key is needed: `llm-box complete emacs` prints the same lines for `http://127.0.0.1:9934`.
+
+**Emacs** (29 or newer; Debian 13 has 30): put the lines into your init file. They install the
 package [minuet](https://elpa.gnu.org/packages/minuet.html) from GNU ELPA and turn it on where you write code. The suggestion
 appears behind the cursor: TAB takes it, M-RET takes its first line, C-g or typing on drops it.
 
-**Other editors**: whatever speaks to llama.cpp's `/infill` can use `http://127.0.0.1:9934`, such as
+**Other editors**: whatever speaks to llama.cpp's `/infill` and can send a key should work with the address the page shows, such as
 [llama.vim](https://github.com/ggml-org/llama.vim) and [llama.vscode](https://github.com/ggml-org/llama.vscode). Not tried yet.
-
-**From another computer**: the model answers on the box itself only. With an account on the box, leave this open while you
-work: `ssh -N -L 9934:127.0.0.1:9934 YOU@THE_BOX`
 
 - **The model** is [Qwen2.5-Coder 0.5B](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B) (Alibaba, Apache 2.0), 0.5 GB to
   download. It has a service of its own, so the model of the chats stays loaded. It takes about 0.7 GB of the graphics card

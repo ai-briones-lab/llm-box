@@ -20,6 +20,7 @@ const people = {
     this.opener = document.activeElement;
     $('me-form').reset();
     this.say('');
+    completion.open();
     $('me-title').textContent = this.me.name;
     $('me').hidden = false;
     $('me-form').focus();
@@ -27,6 +28,7 @@ const people = {
   close() {
     if ($('me').hidden) return;
     $('me').hidden = true;
+    completion.close();
     if (this.opener) this.opener.focus();
   },
   say(text, good) {
@@ -43,6 +45,7 @@ const people = {
       await api('/api/me/password', { json: { old: now, new: next } });
       $('me-form').reset();
       this.say('Your password is changed. Your other browsers have to sign in again.', true);
+      completion.open();  // the key of an editor ended with the old one
     } catch (e) { this.say(e.message); $('me-old').focus(); }
     $('me-save').disabled = false;
   },

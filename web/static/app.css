@@ -235,6 +235,7 @@ body:not([data-mode=mail]) .mail-only { display: none !important; }
 .share { display: flex; align-items: center; gap: 8px; font-size: 14px; overflow-wrap: anywhere; }
 .me-fields { display: grid; gap: 10px; margin-top: 10px; font-size: 13px; }
 .me-fields .field { display: block; width: 100%; margin-top: 4px; }
+#ed-lines { font-family: var(--mono); font-size: 12px; white-space: pre; resize: vertical; }
 #me-out { margin-right: auto; }
 .pip { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); margin-right: 6px; vertical-align: 1px; }
 .pip.on { background: var(--accent); }

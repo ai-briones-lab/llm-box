@@ -18,12 +18,12 @@ check 'missing file' '100000-165535' "$(next_subid_range "$t/none")"
 rules=$(nft_rules 990)
 check 'only the llmbox user is filtered' 1 "$(grep -c 'meta skuid != 990 accept' <<<"$rules")"
 check 'answers to the page and VPN pass' 1 "$(grep -c 'ct state established,related accept' <<<"$rules")"
-check 'the model service is allowed' 1 "$(grep -c 'ip daddr 127.0.0.1 tcp dport 9931 accept' <<<"$rules")"
+check 'the model service is allowed, and the one for code' 1 "$(grep -c 'ip daddr 127.0.0.1 tcp dport { 9931, 9934 } accept' <<<"$rules")"
 for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16 fc00::/7 fe80::/10; do
   check "private range $net is dropped" 1 "$(grep 'drop' <<<"$rules" | grep -c "$net")"
 done
 check 'the model rule comes before the loopback drop' 'yes' \
-  "$([ "$(grep -n 'dport 9931' <<<"$rules" | cut -d: -f1)" -lt "$(grep -n '127.0.0.0/8' <<<"$rules" | cut -d: -f1)" ] && echo yes)"
+  "$([ "$(grep -n 'dport { 9931' <<<"$rules" | cut -d: -f1)" -lt "$(grep -n '127.0.0.0/8' <<<"$rules" | cut -d: -f1)" ] && echo yes)"
 
 # A packet without an owner (the kernel's own: WireGuard to an endpoint with a private address)
 # matches no 'meta skuid' rule, so every drop must name the user.
@@ -283,8 +283,8 @@ check 'no text of the search has a long dash' 0 "$( (search_words; search_file) 
 
 # Copies of the model on further cards (bin/copies): the server and the firewall know their ports.
 printf '# ports\n9941\n9942\n22\n9941 x\n' > "$t/copies"
-check 'the user of the page may reach the copies, and no other port' 1 "$(COPIES_FILE=$t/copies; nft_rules 990 | grep -c '^    ip daddr 127.0.0.1 tcp dport { 9931, 9941, 9942 } accept$')"
-check 'without copies the rule is the one it was' 1 "$(COPIES_FILE=$t/none; nft_rules 990 | grep -c '^    ip daddr 127.0.0.1 tcp dport 9931 accept$')"
+check 'the user of the page may reach the copies, and no other port' 1 "$(COPIES_FILE=$t/copies; nft_rules 990 | grep -c '^    ip daddr 127.0.0.1 tcp dport { 9931, 9934, 9941, 9942 } accept$')"
+check 'without copies the rule is the one it was' 1 "$(COPIES_FILE=$t/none; nft_rules 990 | grep -c '^    ip daddr 127.0.0.1 tcp dport { 9931, 9934 } accept$')"
 check 'the server is told of each' '--copy http://127.0.0.1:9941 --copy http://127.0.0.1:9942' "$(COPIES_FILE=$t/copies; exec_start --lan | grep -oE -- '--copy [^ ]+' | paste -sd' ' -)"
 (COPIES_FILE=$t/copies UNIT=$t/page.service; systemctl() { :; }; cmd_firewall() { :; }
   printf '[Service]\nExecStart=/x --router http://127.0.0.1:9931 --copy http://127.0.0.1:9947 --image i\nRestart=no\n' > "$UNIT"; cmd_copies; cmd_copies)

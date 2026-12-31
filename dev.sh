@@ -11,7 +11,7 @@ set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/web.sh"
 
 ASIDE=$STATE/accounts-of-dev  # the accounts but the first, while the normal version is installed
-NEW_PERMISSIONS='mail|voice'  # what only the dev version knows
+NEW_PERMISSIONS='mail|voice|complete'  # what only the dev version knows
 
 VOICE_DIR=${LLM_BOX_VOICE_DIR:-/opt/llm-box-voice}
 COMPLETE_DIR=${LLM_BOX_COMPLETE_DIR:-/opt/llm-box-complete}
@@ -37,7 +37,7 @@ model_check_off() {
   rm -f "$UNITS/llm-box-models.timer" "$UNITS/llm-box-models.service"
 }
 
-completion_off() { [ ! -x "$LIB/complete" ] || "$LIB/complete" off >/dev/null || true; rm -f "$LIB/complete"; }
+completion_off() { [ ! -x "$LIB/complete" ] || "$LIB/complete" off >/dev/null || true; rm -f "$LIB/complete" "$LIB/complete.el"; }
 
 leave() {
   [ -x "$BIN" ] || other_copies || { model_check_off; completion_off; return 0; }

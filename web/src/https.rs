@@ -215,6 +215,11 @@ pub fn host(headers: &HeaderMap) -> Option<&str> {
     Some(host.split(':').next().unwrap_or(host))
 }
 
+/// Whether what the browser sends is safe from others on the network.
+pub fn private(encrypted: bool, headers: &HeaderMap) -> bool {
+    encrypted || host(headers).is_some_and(is_this_machine)
+}
+
 pub fn is_this_machine(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host == "[::1]"

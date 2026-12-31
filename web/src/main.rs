@@ -9,6 +9,7 @@ mod auth;
 mod backup;
 mod boxmodel;
 mod chatfiles;
+mod complete;
 mod copies;
 mod history;
 mod hosts;
@@ -155,6 +156,12 @@ pub struct Args {
     voice_program: PathBuf,
     #[arg(long, default_value = "/opt/llm-box-voice")]
     voice_dir: PathBuf,
+    /// The small model for code (`llm-box complete on`): its folder, there once root turned it
+    /// on, and where it answers.
+    #[arg(long, default_value = "/opt/llm-box-complete")]
+    complete_dir: PathBuf,
+    #[arg(long, default_value = "http://127.0.0.1:9934")]
+    complete_url: String,
     /// The Git program that keeps the projects' history (with containers: in the box's image).
     #[arg(long, default_value = "git")]
     git: String,
@@ -236,6 +243,7 @@ pub struct App {
     pub mail: mailbox::Mail,
     /// Speaking instead of typing.
     pub voice: voice::Voice,
+    pub complete: complete::Complete,
 }
 
 #[tokio::main]
@@ -390,7 +398,8 @@ fn on_accounts(
             let id = accounts::find(all, name)?.id.clone();
             all.retain(|a| a.id != id);
             accounts::still_looked_after(all)?;
-            mailbox::forget(state, &id).map_err(|e| e.to_string())
+            mailbox::forget(state, &id).map_err(|e| e.to_string())?;
+            complete::forget(state, &id).map_err(|e| e.to_string())
         })?,
     }
     Ok(())
@@ -477,6 +486,7 @@ pub async fn build_app(args: &Args) -> io::Result<App> {
         hosts: hosts::Hosts::of_machine(args.names.clone()),
         mail: mailbox::Mail::new(args.mail_program.clone(), &args.state),
         voice: voice::Voice::new(args.voice_program.clone(), args.voice_dir.clone()),
+        complete: complete::Complete::new(args.complete_dir.clone(), args.complete_url.clone()),
         history: history::History::new(args.git.clone(), args.history_max_file_mb),
     })
 }
@@ -533,6 +543,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .merge(history::routes())
         .merge(mailbox::routes())
         .merge(voice::routes())
+        .merge(complete::page_routes())
         .layer(middleware::from_fn_with_state(
             app.clone(),
             require_own_project,
@@ -547,6 +558,8 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/view/{token}/{name}/{*path}", get(view_file))
         .route("/chatview/{token}/{chat}/{*path}", get(view_chat_file))
         .merge(api)
+        // With the key of a person's editor, which opens nothing of the above.
+        .merge(complete::editor_routes())
         // Around everything, the sign-in page and the static files too.
         .layer(middleware::from_fn_with_state(
             app.clone(),
@@ -876,6 +889,14 @@ fn static_asset(file: &str) -> Option<(&'static [u8], &'static str)> {
         "voice-worklet.js" => (
             include_bytes!("../static/voice-worklet.js"),
             "text/javascript; charset=utf-8",
+        ),
+        "complete.js" => (
+            include_bytes!("../static/complete.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "complete.el" => (
+            include_bytes!("../static/complete.el"),
+            "text/plain; charset=utf-8",
         ),
         "theme.js" => (
             include_bytes!("../static/theme.js"),

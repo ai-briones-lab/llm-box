@@ -1201,6 +1201,7 @@ $('opt-delete-name').addEventListener('keydown', (ev) => {
 });
 $('opt-delete-go').addEventListener('click', () => options.remove());
 $('me-btn').addEventListener('click', () => people.open());
+completion.init();
 $('me-close').addEventListener('click', () => people.close());
 $('me').addEventListener('mousedown', (ev) => { if (ev.target === $('me')) people.close(); });
 $('me').addEventListener('keydown', (ev) => trapTab($('me'), ev));

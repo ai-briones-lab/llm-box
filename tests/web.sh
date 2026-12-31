@@ -226,7 +226,7 @@ check 'the desktop knows the app by the name the program gives itself' 1 "$(grep
 
 # Online search in the chats: off unless root turns it on, with stand-ins for Podman and the page.
 search_env() {
-  SEARCH_FILE=$t/etc/search STATE=$t/search-state BIN=/bin/true; mkdir -p "$STATE"; echo k > "$STATE/key"
+  SEARCH_FILE=$t/etc/search SEARCH_KEY_FILE=$t/etc/search-key STATE=$t/search-state BIN=/bin/true; mkdir -p "$STATE"; echo k > "$STATE/key"
   id() { [ "$1" != -u ] || echo 990; }; etckeeper() { :; }
   install() { local a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done; command install "${a[@]}"; }
   as_user() { echo "$*" >> "$t/search-calls"; [ "$2" != pull ] || [ ! -e "$t/no-pull" ]; }
@@ -251,9 +251,34 @@ check 'an update with another image pulls the new one and keeps the search on' "
 check 'turning it off removes the file, the container and the image' "no|podman rm -f -t 2 $SEARCH_CONTAINER|1" \
   "$([ -e "$t/etc/search" ] || echo no)|$(grep ' rm -f' "$t/search-calls")|$(grep -c 'podman rmi' "$t/search-calls")"
 check 'and says so' 1 "$(grep -c 'nothing of a chat leaves this box' "$t/search-off")"
+
+# A paid search service instead: the key is asked for, kept for root and the page's server, and never printed.
+key_env() { search_env; chown() { echo "chown $*" >> "$t/search-calls"; }; }
+(key_env; cmd_search on >/dev/null); : > "$t/search-calls"
+(key_env; cmd_search key brave <<<'BSA-made_up.key1') > "$t/key-out" 2>&1
+check 'a key is kept with its service' 'service = brave|key = BSA-made_up.key1' "$(grep -v '^#' "$t/etc/search-key" | paste -sd'|')"
+check 'for root and the page, nobody else' '640 1' "$(stat -c %a "$t/etc/search-key") $(grep -c "^chown root:$USER_NAME " "$t/search-calls")"
+check 'the search container is made anew with it' "podman rm -f -t 2 $SEARCH_CONTAINER|ask POST /api/chat/search/start" "$(grep -v '^chown' "$t/search-calls" | paste -sd'|')"
+check 'where the words go is said before' yes "$(grep -q 'go to Brave alone' "$t/key-out" && grep -q 'counts each search' "$t/key-out" && echo yes)"
+check 'the key is not printed, there or by status' 0 "$( (cat "$t/key-out"; key_env; cmd_search status; cmd_search key) | grep -c 'made_up')"
+check 'status names the service' 1 "$( (key_env; cmd_search status) | grep -c 'Search service: Brave')"
+for bad in short 'with space 123' 'quote"12345' "$(printf 'x%.0s' {1..201})"; do
+  check "refused as a key: ${bad:0:16}" 'yes BSA-made_up.key1' \
+    "$(grep -q 'not a key' <<<"$( (key_env; cmd_search key exa <<<"$bad") 2>&1)" && echo yes) $(sed -n 's/^key = //p' "$t/etc/search-key")"
+done
+check 'an empty line changes nothing' 'Nothing changed.|service = brave' "$( (key_env; cmd_search key exa <<<'') | tail -1)|$(grep '^service' "$t/etc/search-key")"
+check 'an unknown service is refused' "web.sh failed: no such search service: 'other' (brave or exa)" "$( (key_env; cmd_search key other) 2>&1)"
+check 'a key the service refuses is said, and how to go back' 'yes 1' \
+  "$( (key_env; ask_server() { echo 'Brave did not answer a search with this key (access denied)'; }; cmd_search key brave <<<'BSA-made_up.key1') > "$t/key-out" 2>&1; s=$?; grep -q 'access denied' "$t/key-out" && grep -q 'search key off' "$t/key-out" && echo "yes $s")"
+check 'the report names the service and not the key' 'yes 0' \
+  "$( (eval "$(sed -n '/^search_part() {/,/^}/p' "$here/../report.sh")"; line() { echo "$*"; }; problem() { :; }; runuser() { echo Up; }; id() { echo 0; }; WEB_SEARCH=$t/etc/search; search_part) > "$t/key-out" 2>/dev/null; grep -q 'key of Brave' "$t/key-out" && echo "yes $(grep -c made_up "$t/key-out")")"
+(key_env; cmd_search key off) > "$t/key-out" 2>&1
+check 'key off removes it, the search stays on' 'gone on' "$([ -e "$t/etc/search-key" ] || echo gone) $([ -e "$t/etc/search" ] && echo on)"
+(key_env; cmd_search key exa <<<'exa-key-1234'; cmd_search off) > "$t/key-out" 2>&1
+check 'search off removes a key too' gone "$([ -e "$t/etc/search-key" ] || echo gone)"
 touch "$t/no-pull"
 check 'an image that cannot be pulled leaves the search off' 'no' "$( (search_env; cmd_search on >/dev/null 2>&1); [ -e "$t/etc/search" ] || echo no)"
-check 'another word is refused' "web.sh failed: search takes on, off or status, got 'maybe'" "$( (search_env; cmd_search maybe) 2>&1)"
+check 'another word is refused' "web.sh failed: search takes on, off, status or key, got 'maybe'" "$( (search_env; cmd_search maybe) 2>&1)"
 check 'no text of the search has a long dash' 0 "$( (search_words; search_file) | grep -c '—')"
 
 # Copies of the model on further cards (bin/copies): the server and the firewall know their ports.

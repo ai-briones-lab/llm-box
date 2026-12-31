@@ -37,10 +37,71 @@ pub const CONTAINER: &str = "llmbox-_search";
 const READER: &str = include_str!("../search/reader.py");
 const SETTINGS: &str = include_str!("../search/settings.yml");
 const READER_IN_CONTAINER: &str = "/usr/local/lib/llm-box-reader.py";
+/// The paid services llm-box can use instead: the word in root's file, SearXNG's name for it, its name for people.
+/// web.sh has the same words (`search_service`).
+const SERVICES: [(&str, &str, &str); 2] =
+    [("brave", "braveapi", "Brave"), ("exa", "exaapi", "Exa")];
 /// What the container may take: SearXNG and the reader need little.
 const LIMITS: [&str; 6] = ["--memory", "1024m", "--pids-limit", "512", "--cpus", "2"];
 /// The longest answer read from the reader.
 const MAX_ANSWER: u64 = 16 * 1024 * 1024;
+
+/// A paid search service, with its key (never shown, logged or given to a chat).
+pub struct Service {
+    engine: &'static str,
+    pub name: &'static str,
+    key: String,
+}
+
+/// Root's file with the key: `service = brave` and `key = ...`, each once. Anything else is an error, not a silent
+/// return to the free engines: they are others who would then get the words.
+fn read_service(text: &str) -> Option<Service> {
+    let (mut service, mut key) = (None, None);
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once('=')?;
+        let slot = match name.trim() {
+            "service" => &mut service,
+            "key" => &mut key,
+            _ => return None,
+        };
+        if slot.replace(value.trim()).is_some() {
+            return None;
+        }
+    }
+    let key = key.filter(|k| {
+        (8..=200).contains(&k.len())
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    })?;
+    let (_, engine, name) = SERVICES.into_iter().find(|s| Some(s.0) == service)?;
+    Some(Service {
+        engine,
+        name,
+        key: key.to_string(),
+    })
+}
+
+/// SearXNG's settings: with a service, that one alone and none of the free engines.
+fn settings(service: Option<&Service>) -> String {
+    let Some(Service { engine, key, .. }) = service else {
+        return SETTINGS.to_string();
+    };
+    let (_, rest) = SETTINGS
+        .split_once("\ngeneral:\n")
+        .expect("settings.yml has a part general");
+    // A service that says "too many" is asked again soon, not after SearXNG's three minutes.
+    let rest = rest.replacen(
+        "\nsearch:\n",
+        "\nsearch:\n  suspended_times:\n    SearxEngineAccessDenied: 10\n    SearxEngineTooManyRequests: 5\n",
+        1,
+    );
+    format!(
+        "use_default_settings:\n  engines:\n    keep_only:\n      - {engine}\nengines:\n  - name: {engine}\n    disabled: false\n    inactive: false\n    api_key: \"{key}\"\n\ngeneral:\n{rest}"
+    )
+}
 
 pub struct SearchBox {
     /// Root's file: there and well formed, the search is installed.
@@ -100,6 +161,41 @@ impl SearchBox {
 
     pub fn installed(&self) -> bool {
         self.image().is_some()
+    }
+
+    /// The paid service root gave a key for, in `search-key` beside the marker. An error is in words for the person.
+    pub fn service(&self) -> Result<Option<Service>, String> {
+        let bad = "the file with the key of the search service cannot be used: sudo llm-box search key NAME";
+        match std::fs::read_to_string(self.marker.with_file_name("search-key")) {
+            Ok(text) => read_service(&text).map(Some).ok_or_else(|| bad.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(bad.into()),
+        }
+    }
+
+    /// One search with the key, so that a wrong one is known at once and not in somebody's chat.
+    pub async fn try_key(&self, runtime: &Runtime) -> Result<Option<&'static str>, String> {
+        let Some(Service { name, .. }) = self.service()? else {
+            return Ok(None);
+        };
+        let said = self
+            .ask(
+                runtime,
+                "/search",
+                &json!({"query": "Wikipedia"}),
+                Duration::from_secs(30),
+            )
+            .await?;
+        if said["results"].as_array().is_some_and(|r| !r.is_empty()) {
+            return Ok(Some(name));
+        }
+        let why = said["unresponsive"][0][1]
+            .as_str()
+            .or(said["error"].as_str());
+        Err(format!(
+            "{name} did not answer a search with this key ({}). Is the key right, and has the account any searches left?",
+            why.unwrap_or("it found nothing")
+        ))
     }
 
     fn socket(&self) -> PathBuf {
@@ -163,7 +259,15 @@ impl SearchBox {
         std::fs::create_dir_all(self.dir.join("etc"))?;
         std::fs::create_dir_all(self.dir.join("run"))?;
         std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
-        std::fs::write(self.dir.join("etc/settings.yml"), SETTINGS)?;
+        // It may hold a key: made anew, for this user alone.
+        let made = settings(self.service().map_err(io::Error::other)?.as_ref());
+        let _ = std::fs::remove_file(self.dir.join("etc/settings.yml"));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode_600()
+            .open(self.dir.join("etc/settings.yml"))?;
+        io::Write::write_all(&mut f, made.as_bytes())?;
         std::fs::write(self.dir.join("reader.py"), READER)?;
         let _ = std::fs::remove_file(self.socket());
         let file = self.dir.join("secret");
@@ -406,6 +510,53 @@ pub async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_leaves_the_paid_service_alone_and_a_spoiled_file_is_an_error() {
+        let paid = |t: &str| read_service(t).map(|s| settings(Some(&s)));
+        let made = paid("# llm-box\nservice = brave\nkey = BSA-made_up.key1\n").unwrap();
+        assert!(made.contains("keep_only:\n      - braveapi\nengines:"));
+        assert!(made.contains("    api_key: \"BSA-made_up.key1\"\n"));
+        assert!(!made.contains("name: duckduckgo") && !made.contains("name: mojeek"));
+        assert!(made.contains("bind_address: \"127.0.0.1\"") && made.contains("    - json\n"));
+        assert_eq!(settings(None), SETTINGS);
+        for bad in [
+            "",
+            "service = brave\n",
+            "key = abcdefgh\n",
+            "service = other\nkey = abcdefgh\n",
+            "service = brave\nkey = short\n",
+            "service = brave\nkey = abcdefgh\"\n",
+            "service = brave\nservice = exa\nkey = abcdefgh\n",
+        ] {
+            assert!(paid(bad).is_none(), "{bad:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let b = SearchBox::new(dir.path().join("search"), dir.path().join("state"), None);
+        assert!(b.service().unwrap().is_none());
+        std::fs::write(dir.path().join("search-key"), "nothing").unwrap();
+        assert!(b.service().is_err() && b.write_files().is_err());
+        std::fs::write(
+            dir.path().join("search-key"),
+            "service = exa\nkey = abcdefgh",
+        )
+        .unwrap();
+        b.write_files().unwrap();
+        let file = dir.path().join("state/etc/settings.yml");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("exaapi"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let web_sh = include_str!("../../web.sh");
+        for (word, _, name) in SERVICES {
+            assert!(
+                web_sh.contains(&format!("    {word}) echo {name} ")),
+                "{word}"
+            );
+        }
+    }
 
     // An engine that is only kept (`keep_only`) stays as SearXNG has it: often turned off.
     #[test]

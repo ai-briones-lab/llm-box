@@ -13,6 +13,7 @@
 #   sudo ./web.sh https on|off|status     an encrypted connection from the local network (more: llm-box help)
 #   sudo ./web.sh key                      the server's own key (for scripts on the box)
 #   sudo ./web.sh firewall                 rewrite the firewall table of an installed page (install.sh does)
+#   sudo ./web.sh search key [NAME|off]    a paid search service instead of the free engines (see search_key)
 #   sudo ./web.sh search on|off|status     online search in the chats: a search engine in a container (off unless turned on)
 #   sudo ./web.sh remove                   stop and remove (projects and settings stay)
 #
@@ -74,6 +75,8 @@ DELEGATE_FILE=/etc/systemd/system/user@.service.d/llm-box-delegate.conf
 # Online search in the chats. The file is root's word that it is on, and names the image the
 # server may run (it never pulls one itself). The image is pinned: this tag, with these contents.
 SEARCH_FILE=/etc/llm-box/search
+# The paid search service and its key, when there is one: root's, and read by the page's server.
+SEARCH_KEY_FILE=/etc/llm-box/search-key
 SEARCH_REPOSITORY=docker.io/searxng/searxng
 SEARCH_IMAGE=$SEARCH_REPOSITORY:2026.12.23-83df62b08@sha256:12a3ae4fb007c08a874606c05d9ba6d1a54e071c7dd1774c7929b3a4e53c8464
 SEARCH_CONTAINER=llmbox-_search
@@ -731,6 +734,81 @@ search_install() {
   done
 }
 
+# search_service [NAME] -> what people read about a paid service: its name, then where its key is made.
+# The same words as SERVICES in web/src/searchbox.rs.
+search_service() {
+  case ${1:-} in
+    brave) echo Brave https://api-dashboard.search.brave.com ;;
+    exa) echo Exa https://dashboard.exa.ai/api-keys ;;
+    *) return 1 ;;
+  esac
+}
+search_key_name() { sed -n 's/^service *= *//p' "$SEARCH_KEY_FILE" 2>/dev/null | head -1; }
+
+search_key_line() {
+  local name
+  if name=$(search_service "$(search_key_name)"); then echo "Search service: ${name%% *}, with a key ($SEARCH_KEY_FILE)"
+  elif [ -e "$SEARCH_KEY_FILE" ]; then echo "Search service: $SEARCH_KEY_FILE cannot be used (sudo llm-box search key NAME)"
+  else echo 'Search service: none, the free engines DuckDuckGo and Mojeek are asked'; fi
+}
+
+search_key_words() {
+  local name url; read -r name url <<<"$(search_service "$1")"
+  cat <<EOF
+Online search with $name, a paid service, instead of the free engines.
+
+  - You need an account of your own at $name, and a key from it: $url
+    $name counts each search. Look at its prices, and set a limit there if it offers one.
+  - The words of each search go to $name alone, from your home address and under your account.
+    DuckDuckGo and Mojeek are not asked any more, not even when $name does not answer.
+EOF
+  case $1 in
+    brave) echo '  - Its terms (read on 2026-12-30) forbid keeping search results longer than needed. llm-box keeps
+    them in the conversations until those are deleted: ask Brave whether that is allowed for you.' ;;
+    exa) echo '  - Its terms, as others report them (2026-12), let it keep the words and use them to improve its
+    service, unless you pay for a plan without that.' ;;
+  esac
+  echo "  - The key stays on this box, in $SEARCH_KEY_FILE. Back to the free engines: sudo llm-box search key off"
+}
+
+# The container is made anew with the settings as they are now, and the key is tried with one search.
+search_again() {
+  local said
+  if ! search_is_on; then echo 'Online search itself is off. To turn it on: sudo llm-box search on'; return 0; fi
+  as_user podman rm -f -t 2 $SEARCH_CONTAINER >/dev/null 2>&1 || true
+  said=$(ask_server POST /api/chat/search/start 180 2>&1) || true
+  echo "${said:-The page does not answer: llm-box web}"
+  [[ $said == 'The search container runs'* ]]
+}
+
+# search_key [NAME|off]: the key is asked for, never taken as a word of the command (others could read it there).
+search_key() {
+  local name key
+  case ${1:-} in
+    '')
+      search_key_line
+      echo 'To use a paid one: sudo llm-box search key brave, or: sudo llm-box search key exa'
+      return 0 ;;
+    off)
+      [ -e "$SEARCH_KEY_FILE" ] || { echo 'There is no key: the free engines are asked.'; return 0; }
+      rm -f "$SEARCH_KEY_FILE"
+      echo 'The key is removed from this box (it stays valid until you delete it in your account there).'
+      search_again; return ;;
+  esac
+  name=$(search_service "$1") || fail "no such search service: '$1' (brave or exa)"
+  id $USER_NAME >/dev/null 2>&1 || fail 'online search belongs to the page, which is not installed: sudo ./web.sh'
+  search_key_words "$1"; echo
+  read -rsp "The key of ${name%% *} (not shown, empty: nothing changes): " key || true; echo
+  [ -n "$key" ] || { echo 'Nothing changed.'; return 0; }
+  [[ $key =~ ^[A-Za-z0-9._-]{8,200}$ ]] || fail 'that is not a key: 8 to 200 letters, digits, dots, dashes or underscores'
+  # For root alone from its first moment, then for the page's server too.
+  if ! { (umask 077; printf '# llm-box: the paid search service of the chats. sudo llm-box search key\nservice = %s\nkey = %s\n' "$1" "$key" > "$SEARCH_KEY_FILE.new") &&
+    chown "root:$USER_NAME" "$SEARCH_KEY_FILE.new" && chmod 640 "$SEARCH_KEY_FILE.new" && mv "$SEARCH_KEY_FILE.new" "$SEARCH_KEY_FILE"; }; then
+    rm -f "$SEARCH_KEY_FILE.new"; fail "$SEARCH_KEY_FILE cannot be written"
+  fi
+  search_again || { echo 'The key is kept. Another one: the same command again. Without: sudo llm-box search key off'; return 1; }
+}
+
 # search_words -> what turning the search on means, said before anything is done.
 search_words() {
   cat <<EOF
@@ -759,6 +837,7 @@ EOF
 search_on() {
   [ -x $BIN ] && id $USER_NAME >/dev/null 2>&1 || fail 'online search belongs to the page, which is not installed: sudo ./web.sh'
   search_words
+  [ -z "$(search_key_name)" ] || { printf '\nInstead of these two engines, as you chose. '; search_key_line; }
   say 'Getting the search engine (SearXNG, AGPL-3.0-or-later, from Docker Hub, about 100 MB)'
   search_install || fail 'the image of the search engine could not be pulled (see above): online search stays as it was'
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: online search on' >/dev/null || true
@@ -775,14 +854,14 @@ search_on() {
 }
 
 search_off() {
-  rm -f $SEARCH_FILE
+  rm -f $SEARCH_FILE $SEARCH_KEY_FILE
   if id $USER_NAME >/dev/null 2>&1; then
     as_user podman rm -f -t 2 $SEARCH_CONTAINER >/dev/null 2>&1 || true
     as_user sh -c "podman images -q $SEARCH_REPOSITORY | sort -u | xargs -r podman rmi -f" >/dev/null 2>&1 || true
   fi
   rm -rf $STATE/search
   command -v etckeeper >/dev/null && etckeeper commit 'llm-box: online search off' >/dev/null || true
-  echo 'Online search is off: its container, its image and its settings are removed, the switch is'
+  echo 'Online search is off: its container, its image, its settings and a key are removed, the switch is'
   echo 'gone from the chats, and nothing of a chat leaves this box. To turn it on again: sudo llm-box search on'
 }
 
@@ -793,6 +872,7 @@ search_status() {
   fi
   echo "Online search: on ($SEARCH_FILE)"
   echo "  image: $(sed -n 's/^image *= *//p' $SEARCH_FILE | head -1)"
+  echo "  $(search_key_line)"
   local state said
   state=$(as_user podman ps -a --filter name=$SEARCH_CONTAINER --format '{{.Status}}' 2>/dev/null | head -1)
   echo "  container: ${state:-not made yet (the page makes it when it starts, or at the first search)}"
@@ -813,13 +893,14 @@ cmd_search() {
     on) search_on ;;
     off) search_off ;;
     status) search_status ;;
+    key) search_key "${2:-}" ;;
     # After an update: the image this version names, when the search is on with another one.
     refresh)
       search_is_on && [ "$(sed -n 's/^image *= *//p' $SEARCH_FILE | head -1)" != "$SEARCH_IMAGE" ] || return 0
       say 'The search engine of the chats has a newer version'
       search_install || { echo 'Warning: its image could not be pulled: online search may not work (sudo llm-box search on).'; return 1; }
       ask_server POST /api/chat/search/start 180 || true; echo ;;
-    *) fail "search takes on, off or status, got '$1'" ;;
+    *) fail "search takes on, off, status or key, got '$1'" ;;
   esac
 }
 
@@ -969,7 +1050,7 @@ installed in them. Kept: the projects ($PROJECTS),
 the key, settings and conversations ($STATE), what the page's users may do ($PERM_FILE), whether
 the chats search online ($SEARCH_FILE, if it was turned on), the box's certificate ($HTTPS_DIR, if
 there is one) and the user $USER_NAME. To delete them too:
-  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -rf $PROJECTS $PERM_FILE $SEARCH_FILE $HTTPS_DIR
+  sudo loginctl disable-linger $USER_NAME && sudo userdel -r $USER_NAME && sudo rm -rf $PROJECTS $PERM_FILE $SEARCH_FILE $SEARCH_KEY_FILE $HTTPS_DIR
 EOF
 }
 

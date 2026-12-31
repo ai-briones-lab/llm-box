@@ -150,7 +150,12 @@ web_part() {
 
 # Online search in the chats: whether root turned it on, and whether its container runs.
 search_part() {
-  local image state
+  local image state service=''
+  # Which paid service is asked, never its key (the file is root's: another user sees nothing here).
+  case $(sed -n 's/^service *= *//p' "${WEB_SEARCH%/*}/search-key" 2>/dev/null | head -1) in
+    brave) service=', with a key of Brave' ;;
+    exa) service=', with a key of Exa' ;;
+  esac
   if ! grep -q '^image *= *[^ ]' "$WEB_SEARCH" 2>/dev/null; then
     line search 'online search in the chats: off (sudo llm-box search on)'; return
   fi
@@ -161,7 +166,7 @@ search_part() {
   fi
   state=$(cd / && runuser -u llmbox -- env HOME=/var/lib/llm-box-web XDG_RUNTIME_DIR="/run/user/$(id -u llmbox 2>/dev/null)" \
     podman ps -a --filter name=llmbox-_search --format '{{.Status}}' 2>/dev/null | head -1)
-  line search "online search in the chats: on, ${image##*/}, container ${state:-not made yet}"
+  line search "online search in the chats: on, ${image##*/}, container ${state:-not made yet}$service"
   case $state in Up*|'') ;; *) problem 'the search container of the chats is stopped: sudo llm-box search status' ;; esac
 }
 

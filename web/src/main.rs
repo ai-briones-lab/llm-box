@@ -1803,11 +1803,18 @@ async fn chat_search(State(app): State<Arc<App>>) -> Response {
 /// that whoever turns the search on sees at once whether it works.
 async fn start_chat_search(State(app): State<Arc<App>>) -> Response {
     // In a task of its own: a caller that goes away must not stop Podman half-way.
-    let made = tokio::spawn(async move { app.search.ensure(&app.runtime).await })
-        .await
-        .unwrap_or_else(|e| Err(format!("it stopped: {e}")));
+    let made = tokio::spawn(async move {
+        app.search.ensure(&app.runtime).await?;
+        app.search.try_key(&app.runtime).await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("it stopped: {e}")));
     match made {
-        Ok(()) => text(
+        Ok(Some(service)) => text(
+            StatusCode::OK,
+            format!("The search container runs, and {service} answers with the key."),
+        ),
+        Ok(None) => text(
             StatusCode::OK,
             "The search container runs and its search engine answers.",
         ),

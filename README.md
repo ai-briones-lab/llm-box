@@ -580,7 +580,7 @@ tools: with such a model the switch is off and says why.
 
 **What leaves the box**, from your home address:
 
-- the words of each search, to two public search engines, DuckDuckGo and Mojeek. The
+- the words of each search, to two public search engines, DuckDuckGo and Mojeek (or to one paid service, below). The
   model writes the searches itself, so they hold what it thinks it needs. After many searches in
   a short time they refuse this box for a while: the chat then says that the search did not work;
 - a request for each page the model reads, to the site of that page.
@@ -619,6 +619,20 @@ Nothing else of the conversation is sent, and nothing at all when the switch is 
 model could make it search for something you said earlier in that conversation. Among the
 links a page gives (30 at most), the model's choice of which to open is seen by those sites. And
 a small model can be misled by what it reads, as a person can: check the sources.
+
+**A paid search service instead.** The free engines refuse a box that searches a lot. With an account of your own at
+[Brave](https://api-dashboard.search.brave.com) or [Exa](https://dashboard.exa.ai/api-keys) and a key from it:
+
+```sh
+sudo llm-box search key brave   # or exa: says what it means, asks for the key, tries it with one search
+sudo llm-box search key         # which service is used
+sudo llm-box search key off     # removes the key, back to DuckDuckGo and Mojeek
+```
+
+The words of each search then go to that service alone, under your account, and it counts each one. When it does not
+answer, the free engines are not asked in its place. The key is in `/etc/llm-box/search-key` (for root and the page's
+server) and in the settings of the search container; no chat and no report shows it. `llm-box search off` removes it.
+Read the service's terms: Brave's forbid keeping results longer than needed, and llm-box keeps them in the conversations.
 
 **Keeping it but hiding it.** `llm-box permissions search off` takes the switch and the tools
 away from the page's users without removing anything; `on` brings them back, at once.

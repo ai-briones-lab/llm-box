@@ -90,6 +90,8 @@ The agent
                               on. On, the model may search the web and read pages; the
                               searches go from your address to public search engines
   llm-box search status       whether it is on, and whether it runs
+  llm-box search key [NAME]   a paid search service (brave or exa) instead of the free engines, with
+                              a key from your account there; "key off": the free engines again
 
 Mail (a first version, for one person at the terminal)
   llm-box mail setup          a mailbox of any provider with IMAP; its password stays on the box
@@ -586,12 +588,13 @@ permission_states() {
 # is there or not; the rest asks the page and Podman, as root.
 cmd_search() {
   case ${1:-status} in
+    key) [ $# -le 2 ] || { echo "llm-box: search key takes one name (brave, exa or off); the key itself is asked for" >&2; exit 1; } ;;
     on|off|status) [ $# -le 1 ] || { echo "llm-box: search takes one word: on, off or status" >&2; exit 1; } ;;
-    *) echo "llm-box: say on, off or status: llm-box search on, llm-box search off, llm-box search status" >&2; exit 1 ;;
+    *) echo "llm-box: say on, off, status or key: llm-box search on, llm-box search off, llm-box search status, llm-box search key" >&2; exit 1 ;;
   esac
   need web.sh
   as_root search "$@"
-  exec "$CHECKOUT/web.sh" search "${1:-status}"
+  exec "$CHECKOUT/web.sh" search "${1:-status}" "${@:2}"
 }
 
 # The list, or NAME on|off|admins: writes the line of NAME in the file, which only root can change and

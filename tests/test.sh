@@ -44,7 +44,7 @@ check 'and asks for sudo when it cannot' "sudo $mc/bin/llm-box context a 64k" \
   "$(PATH=$mc/sbin:$PATH LLM_BOX_LIB=$mc/lib LLM_BOX_CONF=$mc/none LLM_BOX_INI=$mc/none "$mc/bin/llm-box" context a 64k)"
 check 'llm-box help lists every command' 'agent app ask context copies get help https key list load load-test mail nextcloud password people permissions reload report rm search status transcribe uninstall unload update user voice vpn web' \
   "$(bash bin/llm-box help | sed -n 's/^  llm-box \([a-z][a-z-]*\).*/\1/p' | sort -u | paste -sd' ')"
-check 'llm-box search takes on, off or status and nothing else' 'llm-box: say on, off or status: llm-box search on, llm-box search off, llm-box search status' \
+check 'llm-box search takes on, off, status or key and nothing else' 'llm-box: say on, off, status or key: llm-box search on, llm-box search off, llm-box search status, llm-box search key' \
   "$(LLM_BOX_CONF=$mc/none bash bin/llm-box search maybe 2>&1)"
 check 'an unknown command names the help' "llm-box: no command 'frobnicate'. Every command: llm-box help" "$(LLM_BOX_CONF=$mc/none bash bin/llm-box frobnicate 2>&1)"
 echo 'someone else' > "$mc/bin/model"; (BIN_DIR=$mc/bin SBIN_DIR=$mc/sbin LIB_DIR=$mc/lib; remove_old_commands)

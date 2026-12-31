@@ -746,6 +746,10 @@ or turned on by root for this.
   On a phone the panel fills the screen, with a button back to the list and a cross back to the
   chat.
 
+**Where an answer comes from.** Asked about files, the model names the file and the page or sheet
+after what it says, like (rules.pdf, page 3). Open the page before you rely on it: a model can
+still misread, and what it adds of its own (a sum, a comparison) stands on no page.
+
 **What the model can and cannot read.** Be ready for these limits:
 
 - Text of any kind (`.txt`, `.md`, `.csv`, `.json`, code): yes. A long file is shown to the
@@ -912,9 +916,10 @@ work: `ssh -N -L 9934:127.0.0.1:9934 YOU@THE_BOX`
     llm-box nextcloud setup https://cloud.example.org     you sign in and allow it, in your browser
     llm-box nextcloud ask "Until when can we cancel the hall for free?"
 
-The answer comes from the model of the box, with the files it used and a link to each. It reads text, Markdown, CSV,
-HTML, PDF (`sudo apt install poppler-utils`), Word, Excel, PowerPoint and LibreOffice files; pictures and scans it
-names as not read (`llm-box nextcloud files`). `--folder Projects/2026` looks in one folder only.
+The answer comes from the model of the box, with the files it used, the page, slide or sheet, and a link to each. It
+reads text, Markdown, CSV, HTML, PDF, Word, Excel, PowerPoint and LibreOffice files; pictures and scans it names as
+not read (`llm-box nextcloud files`), and points to one whose name fits the question. The question may be in another
+language than the file (German, French, English, Italian). `--folder Projects/2026` looks in one folder only.
 
 **Who sees what is decided by the Nextcloud.** Each person connects an account of their own, and at each
 question the box asks the Nextcloud what this person may read at that moment. What is not shared with them is

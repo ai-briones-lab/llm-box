@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True
@@ -25,6 +26,10 @@ loader = importlib.machinery.SourceFileLoader("nextcloud", os.path.join(HERE, ".
 spec = importlib.util.spec_from_loader("nextcloud", loader)
 n = importlib.util.module_from_spec(spec)
 loader.exec_module(n)
+
+
+def words_of(name, data):
+    return "\n".join(text for _, text in n.parts_of(name, data))
 
 
 class Server(http.server.BaseHTTPRequestHandler):
@@ -100,7 +105,7 @@ class Tests(unittest.TestCase):
 
         def model(rules, question, schema, tokens):
             self.asked.append(question)
-            return {"words": ["Miete", "loyer"]} if "words" in schema["properties"] else self.said
+            return {"german": ["Miete"], "french": ["loyer"], "english": [], "italian": []} if "german" in schema["properties"] else self.said
         old = n.ask_model
         n.ask_model = model
         self.addCleanup(setattr, n, "ask_model", old)
@@ -179,6 +184,15 @@ class Tests(unittest.TestCase):
         self.said = {"found": True, "answer": "Ja."}
         self.assertIn("names no source", self.run_it("ask", "Miete?"))
 
+    def test_a_scan_whose_name_fits_is_named(self):
+        self.said = {"found": False, "answer": "Das steht nicht darin."}
+        self.assertRegex(self.run_it("ask", "Was steht auf dem Fotos vom Saal?"), r"its name fits.*\n  /Eingang/Foto\.jpg  http")
+        self.assertNotIn("its name fits", self.run_it("ask", "Was kostet die Miete?"))
+        self.s.files["anna"] = {"Neu/a.txt": b"something else", "Neu/Quittung.jpg": b"x"}
+        out = self.run_it("ask", "Welche Quittung?")
+        self.assertIn("Nothing about this in the 1 files", out)
+        self.assertIn("/Neu/Quittung.jpg  http", out)
+
     def test_numbers(self):
         self.assertEqual(n.unknown_numbers("12'400 CHF am 1. Februar [7]", "12400; 01.02.2027"), [])
         self.assertEqual(n.unknown_numbers("12’400 und 3,5 und 99", "12 400 3.5"), ["99"])
@@ -190,11 +204,46 @@ class Tests(unittest.TestCase):
             self.assertIn(f, out)
 
     def test_the_kinds_of_files(self):
-        self.assertIn("Druckkosten Zeitung | 12400", n.text_of("a.xlsx", FILES["Finanzen/Budget 2027.xlsx"]))
-        self.assertIn("Verantwortlich ist Lea.", n.text_of("a.odt", FILES["Protokolle/Sitzung 2026-11-12.odt"]))
-        self.assertEqual(n.text_of("a.docx", docx("a\u200bb", "c")), "ab\nc")
-        self.assertEqual(n.text_of("a.html", b"<style>x</style><p>Gr&uuml;ezi</p><script>y</script>"), "Grüezi")
-        self.assertEqual(n.text_of("a.txt", "Zürich".encode("cp1252")), "Zürich")
+        self.assertIn("Druckkosten Zeitung | 12400", words_of("a.xlsx", FILES["Finanzen/Budget 2027.xlsx"]))
+        self.assertIn("Verantwortlich ist Lea.", words_of("a.odt", FILES["Protokolle/Sitzung 2026-11-12.odt"]))
+        self.assertEqual(words_of("a.docx", docx("a\u200bb", "c")), "ab\nc")
+        self.assertEqual(words_of("a.html", b"<style>x</style><p>Gr&uuml;ezi</p><script>y</script>"), "Grüezi")
+        self.assertEqual(words_of("a.txt", "Zürich".encode("cp1252")), "Zürich")
+
+    def test_a_source_names_the_page_the_slide_or_the_sheet(self):
+        slide = '<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:t>{}</a:t></a:p></p:sld>'
+        self.assertEqual(n.parts_of("a.pptx", zipped(ppt__slides__slide1_xml=slide.format("Eins"), ppt__slides__slide2_xml=slide.format("Zwei"))), [("slide 1", "Eins"), ("slide 2", "Zwei")])
+        sheet = '<worksheet><sheetData><row><c><v>{}</v></c></row></sheetData></worksheet>'
+
+        def packed(files):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            return b.getvalue()
+        # Moved on the screen: the numbers of the files inside stay as they were.
+        self.assertEqual(n.parts_of("a.pptx", packed({
+            "ppt/presentation.xml": '<p xmlns:r="r"><sldIdLst><sldId id="1" r:id="b"/><sldId id="2" r:id="a"/></sldIdLst></p>',
+            "ppt/_rels/presentation.xml.rels": '<R><Relationship Id="a" Target="slides/slide1.xml"/><Relationship Id="b" Target="slides/slide2.xml"/></R>',
+            "ppt/slides/slide1.xml": slide.format("Eins"), "ppt/slides/slide2.xml": slide.format("Zwei"), "ppt/notesSlides/notesSlide1.xml": slide.format("Notiz zu zwei"),
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels": '<R><Relationship Id="a" Target="../slides/slide2.xml"/></R>'})),
+            [("slide 1", "Zwei"), ("slide 1", "Notiz zu zwei"), ("slide 2", "Eins")])
+        self.assertEqual(n.parts_of("a.xlsx", packed({
+            "xl/workbook.xml": '<workbook xmlns:r="r"><sheets><sheet name="Ertrag" r:id="b"/><sheet name="Aufwand" r:id="a"/></sheets></workbook>',
+            "xl/_rels/workbook.xml.rels": '<R><Relationship Id="a" Target="worksheets/sheet1.xml"/><Relationship Id="b" Target="/xl/worksheets/sheet2.xml"/></R>',
+            "xl/worksheets/sheet1.xml": sheet.format(11), "xl/worksheets/sheet2.xml": sheet.format(22)})), [("sheet Aufwand", "11"), ("sheet Ertrag", "22")])
+
+        with open(f"{self.d}/pdftotext", "w") as f:  # a stand-in: three pages, the second blank
+            f.write("#!/bin/sh\nprintf 'Einleitung\\f\\fDie Kaution betraegt 300 Franken\\f'\n")
+        os.chmod(f"{self.d}/pdftotext", 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.d}:{old}"
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        self.s.files["anna"] = {"Haus/Reglement.pdf": b"%PDF"}
+        self.said = {"found": True, "answer": "300 Franken [1]"}
+        out = self.run_it("ask", "Kaution?")
+        self.assertRegex(out, r"\[1\] /Haus/Reglement\.pdf, page 3  http")
+        self.assertIn("File: /Haus/Reglement.pdf, page 3\n", self.asked[-1])
 
     def test_an_ended_access(self):
         self.be("anna", "old")

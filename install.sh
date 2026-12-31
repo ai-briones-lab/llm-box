@@ -407,8 +407,8 @@ main() {
 
   say 'Base packages'
   apt-get update -qq
-  # libgomp1: llama.cpp's builds need it, and a minimal Debian lacks it.
-  apt_install ca-certificates curl jq pciutils tmux git libgomp1 python3
+  # libgomp1: llama.cpp's builds need it, and a minimal Debian lacks it. poppler-utils: llm-box nextcloud reads PDFs.
+  apt_install ca-certificates curl jq pciutils tmux git libgomp1 poppler-utils python3
 
   [ -n "$BACKEND" ] || BACKEND=$(detect_backend)
   [[ $BACKEND =~ ^(cuda|vulkan|cpu)$ ]] || fail '--backend must be cuda, vulkan or cpu'

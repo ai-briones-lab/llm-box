@@ -3,12 +3,14 @@
 #
 # What the real model makes of it, on a machine where llm-box runs and a model is loaded (llm-box load NAME).
 #   sudo tests/model/model.sh [PART...]     parts: agent scan mail speed; about 20 minutes with qwen4
-# What people use the chats for, only when named (about two hours together): translate data search pdf office.
+# What people use the chats for, only when named (about two hours together): translate data search pdf office,
+#   and files nextcloud: questions to a library of 45 files (library.py), with the file and the page each answer stands on.
 #   search asks the public search engines, with questions that are written in uses.mjs. ANSWERS=FOLDER keeps every answer.
 # A model does not answer the same way twice: each question is asked three times (ROUNDS), and each part has a
 # pass mark, made for qwen4 on a graphics card. Ends with "model tests: ok".
 # The page tested is a copy of its own, with its own port, projects and containers: nothing of the installed one is
-# touched, but both ask the same model, so people wait longer meanwhile. PAGE_BIN: another llm-box-web than the installed one.
+# touched, but both ask the same model, so people wait longer meanwhile. PAGE_BIN: another llm-box-web than the installed one,
+# IMAGE_FILE: another agent's image (podman save localhost/llm-box-agent > FILE).
 # THINKING=off, low, medium or high: the agent tasks with that thinking, instead of what the model starts with.
 # Marks: at least SPEED=18 tokens a second, first word after FIRST=8 seconds alone and FIRST3=30 with three people.
 set -uo pipefail
@@ -43,7 +45,7 @@ page() { # the copy of the page, once
   printf '#!/bin/sh\nexec podman --root %s/store --runroot /run/user/%s/lbm --storage-driver overlay "$@"\n' "$D" "$uid" > "$D/podman"
   chmod 755 "$D" "$D/podman"
   mkdir "$D/projects" "$D/state" "$D/tests"
-  cp "$here"/{agent,tasks,uses}.mjs "$here/papers.py" "$repo/tests/ocr_scan.py" "$D/tests"
+  cp "$here"/{agent,tasks,uses}.mjs "$here"/{papers,library}.py "$repo/tests/ocr_scan.py" "$D/tests"
   cp "${PAGE_BIN:-/usr/local/bin/llm-box-web}" "$D/llm-box-web"
   cat > "$D/tests/page.txt" <<'TEXT'
 Atelier Dupont Sàrl                      Lausanne, 15 juillet 2026
@@ -71,7 +73,7 @@ Total CHF                                       1'284.60
 Payable jusqu'au 14 août 2026.
 TEXT
   chown -R "$user:" "$D"
-  as sh -c "podman save $image 2>/dev/null | ./podman load -q" >/dev/null || return 1
+  if [ -n "${IMAGE_FILE:-}" ]; then as ./podman load -q < "$IMAGE_FILE"; else as sh -c "podman save $image 2>/dev/null | ./podman load -q"; fi >/dev/null || return 1
   case " ${parts[*]} " in *' search '*)
     local engine; engine=$(bash -c 'eval "$(grep -E "^SEARCH_(REPOSITORY|IMAGE)=" "$1")"; echo "$SEARCH_IMAGE"' _ "$repo/web.sh")
     as "$D/podman" pull -q "$engine" >/dev/null || return 1
@@ -112,10 +114,34 @@ cd "$D" && exec runuser -u $user -- env HOME=$home XDG_RUNTIME_DIR=/run/user/$ui
 LOOK
     chmod 700 "$D/look"
   fi
+  [ "$1" != files ] || library || return 1
   local good=0
   PAGE=$PAGE DIR=$D node "$D/tests/uses.mjs" "$1" "$ROUNDS" || good=1
   [ -z "${ANSWERS:-}" ] || { mkdir -p "$ANSWERS"; cp "$D"/answers/"$1"-* "$ANSWERS/"; }
   return $good
+}
+
+library() { # the made-up files, once
+  [ ! -d "$D/tests/library" ] || return 0
+  page && install -d -o "$user" -g "$user" "$D/tests/library" &&
+    as "$D/podman" run --rm --network none -v "$D/tests:/t" -e HOME=/tmp "$image" python3 /t/library.py make /t/library || { echo 'FAIL the library could not be made'; return 1; }
+}
+
+# The program itself, with a stand-in for the Nextcloud.
+nextcloud() {
+  library || return 1
+  if ! command -v pdftotext >/dev/null; then # install.sh brings it; an older box takes the one of the agent's image
+    mkdir "$D/bin"
+    cat > "$D/bin/pdftotext" <<PDF
+#!/bin/sh
+# pdftotext -q -layout -enc UTF-8 FILE -
+exec < "\$5"
+cd "$D" && exec runuser -u $user -- env HOME=$home XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \\
+  "$D/podman" run --rm -i --network none "$image" pdftotext -q -layout -enc UTF-8 - -
+PDF
+    chmod 755 "$D/bin/pdftotext"
+  fi
+  PATH=$PATH:$D/bin python3 "$here/nextcloud.py" "$D/tests/library" "$ROUNDS"
 }
 
 mail() { python3 "$here/mails.py" "$ROUNDS"; }
@@ -137,7 +163,7 @@ speed() {
 
 bad=0
 for p in "${parts[@]}"; do
-  case $p in agent|scan|mail|speed|translate|data|search|pdf|office) ;; *) stop "there is no part $p" ;; esac
-  case $p in agent|scan|mail|speed) "$p" ;; *) use "$p" ;; esac || bad=1
+  case $p in agent|scan|mail|speed|translate|data|search|pdf|office|files|nextcloud) ;; *) stop "there is no part $p" ;; esac
+  case $p in agent|scan|mail|speed|nextcloud) "$p" ;; *) use "$p" ;; esac || bad=1
 done
 if [ $bad = 0 ]; then echo 'model tests: ok'; else echo 'model tests: failed'; exit 1; fi

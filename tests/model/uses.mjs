@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What people use the chats for, asked of the loaded model with made-up papers (papers.py) and checked against what
-// they hold: translate, data, search, pdf, office.   node uses.mjs PART ROUNDS    Every answer is kept in DIR/answers.
+// they hold: translate, data, search, pdf, office, files.   node uses.mjs PART ROUNDS    Every answer is kept in DIR/answers.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { api, connect } from './agent.mjs';
@@ -28,8 +28,8 @@ async function chat(name, words, { files = [], search = false, want = {}, made, 
     if (search) await new Promise((ok) => setTimeout(ok, 90000));
     let message = words;
     for (const [i, f] of files.entries()) {
-      const bytes = fs.readFileSync(`${papers}/${f}`);
-      const up = await api(`/api/chat/files/${encodeURIComponent(id)}/upload?name=${f}`, bytes, 'application/octet-stream');
+      const bytes = fs.readFileSync(f.startsWith('/') ? f : `${papers}/${f}`);
+      const up = await api(`/api/chat/files/${encodeURIComponent(id)}/upload?name=${encodeURIComponent(f.split('/').pop())}`, bytes, 'application/octet-stream');
       message += `${i ? '' : '\n\nAttached files, in the folder of this chat:'}\n- ${up.path} (${Math.round(bytes.length / 1024)} KB)`;
     }
     const got = await a.ask(message, { files: true, search }, minutes * 60000);
@@ -67,7 +67,33 @@ const EN = `Dear members,
 The committee actually voted against the new fee, so it will stay at CHF 95 until further notice. Eventually we will have to raise it, but not before January 2028. The hall is closed from 6 to 19 July, both days included. Please hand in your keys no later than noon on Friday 3 July; anyone who loses a key pays CHF 60. Volunteers are not insured by us unless they signed the form.
 Kind regards`;
 
+// Questions to several files at once (library.py): the answer is right, and names the file and the page it stands on, though
+// nobody asked for that. A quotation of five words or more stands word for word in what the model read.
+const name = (f) => f.split('/').pop().replace(/\.\w+$/, '');
+const flat = (t) => t.replace(/[^\p{L}\p{N}]+/gu, ' ').toLowerCase();
+// By the name of the file, its title, or as the question calls it ("Reglement 2023").
+const called = (t, file) => flat(file).trim().split(' ').every((w) => flat(t).split(' ').some((x) => x.includes(w) || (x.length > 6 && w.endsWith(x))));
+const onPage = (t, n) => [...t.matchAll(/(?:Seiten?|S\.|pages?|pp?\.)[\s*]*(\d+(?:(?:[\s,*]|und|et|and|&|–|-)+\d+)*)/gi)].some((m) => m[1].match(/\d+/g).some((x) => +x === n));
+const quoted = (t, f, g) => {
+  const bad = [...t.matchAll(/[«„“"]([^«»„“”"]{20,})[»“”"]/g)].map((m) => m[1]).filter((q) => q.trim().split(/\s+/).length > 4 && !q.split(/\[?(?:…|\.\.\.)\]?/).every((x) => flat(g.out.replace(/\[page \d+\]/g, '')).includes(flat(x).trim())));
+  if (bad.length) console.log(`     not word for word in the files: ${bad.join(' | ')}`); return !bad.length;
+};
+
 const PARTS = {
+  async files() {
+    const { attach, questions } = JSON.parse(fs.readFileSync(`${DIR}/tests/library/truth.json`, 'utf8')), only = process.env.ONLY;
+    for (const q of questions.filter((x) => x.chat && (!only || x.name.includes(only)))) {
+      const want = { quotations: quoted };
+      if (!q.want) want['says it is not there'] = /\b(nicht|kein\w*|nichts|nirgends|weder)\b/i;
+      for (const w of q.want || []) want[w] = (t) => [t.replace(/[*_`]/g, ''), plain(t)].some((x) => new RegExp(w, 'i').test(x)); // "2025 168" is no thousand
+      for (const [f, pages] of Object.entries(q.files)) {
+        want[`names ${name(f)}`] = (t) => called(t, name(f));
+        for (const n of f === 'Eingang/Quittung Velohandlung.pdf' ? [] : pages) want[`page ${n}`] = (t) => onPage(t, n); // the receipt has one page
+      }
+      await chat(q.name, q.q, { files: attach.map((f) => `${DIR}/tests/library/files/${f}`), want });
+    }
+  },
+
   async translate() {
     const pair = (name, words, text, want) => chat(name, `${words}\n\n${text}`, { want });
     await pair('French to German', 'Traduis cette lettre en allemand.', FR, { 'date of the letter': /3\. März 2026/, amount: /1250\.50/, deadline: /30\. April 2026/, course: /Kurs/, 'its date': /11\. Mai/,

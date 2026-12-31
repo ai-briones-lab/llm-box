@@ -84,6 +84,9 @@ The agent
                               French, Italian, English... (--help)
   llm-box voice on|off        speaking instead of typing in the page: the words appear while you
                               speak, written by a model on this box (0.8 GB; off at first)
+  llm-box complete on|off     code completion in your editor (Emacs and others): suggestions while
+                              you type, from a small model on this box (0.5 GB; off at first)
+  llm-box complete [emacs]    whether it is on; the lines for your Emacs init file
   llm-box nextcloud ask "..." answers from your own files in a Nextcloud, with the sources; before:
                               llm-box nextcloud setup https://cloud.example.org
   llm-box search on|off       online search in the chats of the page: off unless you turn it
@@ -668,7 +671,7 @@ main() {
     help|-h|--help)
       case ${2:-} in
         models|get|list) h=$(helper model) || exit 1; exec "$h" help ;;
-        transcribe|nextcloud|voice) h=$(helper "$2") || exit 1; exec "$h" --help ;;
+        transcribe|nextcloud|voice|complete) h=$(helper "$2") || exit 1; exec "$h" --help ;;
         *) usage ;;
       esac ;;
     # bin/model, bin/vpn and bin/agent-shell do the work; they are not commands of their own.
@@ -710,6 +713,9 @@ main() {
     voice)
       shift; case ${1:-} in on|off) as_root voice "$@" ;; esac
       h=$(helper voice) || exit 1; exec "$h" "$@" ;;
+    complete)
+      shift; case ${1:-} in on|off) as_root complete "$@" ;; esac
+      h=$(helper complete) || exit 1; exec "$h" "$@" ;;
     nextcloud) shift; h=$(helper nextcloud) || exit 1; exec "$h" "$@" ;;
     search) shift; cmd_search "$@" ;;
     key)

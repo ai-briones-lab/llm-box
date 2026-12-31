@@ -301,6 +301,8 @@ EOF
   ! systemctl is-enabled --quiet llm-box-models.timer || systemctl start --no-block llm-box-models.service
   # The copies on further cards (llm-box copies), when there are any: the same program and options.
   CONF_DIR=$CONF_DIR "$HERE/bin/copies" refresh restart
+  # Code completion (llm-box complete), when it is on: the llama.cpp that is there now.
+  CONF_DIR=$CONF_DIR "$HERE/bin/complete" refresh
 }
 
 install_node() {
@@ -372,6 +374,7 @@ remove_old_commands() {
   install -D -m 755 "$HERE/bin/nextcloud" "$LIB_DIR/nextcloud"
   install -D -m 755 "$HERE/bin/mail" "$LIB_DIR/mail"
   install -D -m 755 "$HERE/bin/voice" "$LIB_DIR/voice"
+  install -D -m 755 "$HERE/bin/complete" "$LIB_DIR/complete"
   for f in "$BIN_DIR/model" "$BIN_DIR/agent-shell" "$SBIN_DIR/vpn"; do
     if grep -qs '^# SPDX-License-Identifier: GPL-3.0-or-later' "$f"; then rm -f "$f"; fi
   done

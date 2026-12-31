@@ -12,7 +12,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-scripts='copies dev llm-box mail models ocr office report rust uninstall vpn web-addresses web-certificate web'
+scripts='complete copies dev llm-box mail models ocr office report rust uninstall vpn web-addresses web-certificate web'
 declare -A run=([own]='TEST_OWN_ONLY=1 bash tests/test.sh'
   [transcribe]='python3 tests/transcribe_test.py' [voice]='python3 tests/voice_test.py' [nextcloud]='python3 -W ignore tests/nextcloud_test.py'
   [shellcheck]='grep -lE "^#!.*(bash|/sh)$" *.sh bin/* web/src/*.sh tests/*.sh tests/*/*.sh | xargs -P 4 -n 4 shellcheck -S error'

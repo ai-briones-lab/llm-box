@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Installed beside the commands (/usr/local/lib/llm-box) and used as "llm-box complete".
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+llm-box complete: suggestions in your code editor while you type, from a small model on this box.
+
+  llm-box complete on       download the model (0.5 GB) and start it
+  llm-box complete off      stop it and delete the model
+  llm-box complete          whether it is on, and how long a suggestion takes
+  llm-box complete emacs    the lines for your Emacs init file
+
+The model is Qwen2.5-Coder 0.5B (Alibaba, Apache 2.0). It has a service of its own beside the
+model of the chats: on the graphics card where about 0.7 GB is free, else on the processor.
+It answers on this machine only (127.0.0.1:9934). From another computer:
+  ssh -N -L 9934:127.0.0.1:9934 YOU@THIS_BOX
+EOF
+}
+
+DIR=${LLM_BOX_COMPLETE_DIR:-/opt/llm-box-complete}
+CONF_DIR=${CONF_DIR:-/etc/llm-box}
+UNITS=${UNITS:-/etc/systemd/system}
+MAIN=$UNITS/llama.service
+UNIT=$UNITS/llm-box-complete.service
+PORT=9934
+URL=${LLM_BOX_COMPLETE_URL:-http://127.0.0.1:$PORT}
+# One version with its checksum: what is downloaded is what was tried.
+MODEL=${LLM_BOX_COMPLETE_MODEL:-https://huggingface.co/ggml-org/Qwen2.5-Coder-0.5B-Q8_0-GGUF/resolve/5788aee90e725673490be18f553d234feaa8303d/qwen2.5-coder-0.5b-q8_0.gguf}
+SUM=${LLM_BOX_COMPLETE_SUM:-d0f8cd6c49bab52a0abdbe47948518b1f4d9b1a8a2a6825099cea31cea10ac56}
+
+fail() { echo "llm-box complete: $*" >&2; exit 1; }
+
+# write_unit: from the unit of the main service, so that both reach the card in the same way.
+# --fit-target: the main model leaves about 1 GB of the card free, and this one fits in there.
+# When the room is too small, llama.cpp puts it on the processor by itself.
+# 4 people at once, 2048 tokens each. llama-server, not "llama serve": that one hands a single model over to a process
+# that stays behind when the service stops.
+write_unit() {
+  local program device
+  program=$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$MAIN" 2>/dev/null | head -1)
+  [ -n "$program" ] || fail "$MAIN is not as install.sh writes it: run install.sh again"
+  device=$(awk '/^\[/ {all = ($0 == "[*]")} all && /^device *=/ {sub(/^[^=]*= */, ""); print; exit}' "$CONF_DIR/models.ini" 2>/dev/null || true)
+  cat > "$UNIT" <<EOF
+# Written by llm-box complete, removed by llm-box complete off.
+[Unit]
+Description=llm-box: code completion for editors (127.0.0.1:$PORT only)
+
+[Service]
+User=llm
+Group=llm
+$(grep -E '^(SupplementaryGroups|ExecStartPre)=' "$MAIN" || true)
+ExecStart=${program%/*}/llama-server -m $DIR/model.gguf --offline --host 127.0.0.1 --port $PORT${device:+ --device $device} --fit-target 128 -c 8192 -np 4 -b 1024 -ub 256 -t 4 --no-ui --no-slots --cors-origins localhost
+Restart=on-failure
+RestartSec=10
+Nice=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$UNIT"
+}
+
+# seconds -> how long one suggestion takes, or nothing when the service does not answer.
+seconds() {
+  local s
+  s=$(curl -sf --max-time 20 -o /dev/null -w '%{time_total}' -H 'Content-Type: application/json' "$URL/infill" \
+    -d '{"input_prefix": "def add(a, b):\n    return ", "input_suffix": "\n", "n_predict": 8, "cache_prompt": false}' 2>/dev/null) || return 0
+  echo "$s"
+}
+
+on() {
+  local new i
+  [ -r "$MAIN" ] || fail 'llm-box is not installed: run install.sh first'
+  if [ ! -e "$DIR/model.gguf" ]; then
+    new=$DIR/model.gguf.new
+    install -d -m 755 "$DIR"
+    echo 'Downloading the model (0.5 GB)'
+    curl -fL -# --retry 3 -o "$new" "$MODEL" || { rm -rf "${DIR:?}"; fail 'the model could not be downloaded'; }
+    [ "$(sha256sum "$new" | cut -d' ' -f1)" = "$SUM" ] ||
+      { rm -rf "${DIR:?}"; fail 'the model is not the file that was expected (its checksum is another): nothing is installed'; }
+    chmod 644 "$new"; mv "$new" "$DIR/model.gguf"
+  fi
+  write_unit
+  systemctl daemon-reload
+  systemctl enable llm-box-complete.service
+  systemctl restart llm-box-complete.service
+  for ((i = 0; i < ${TRIES:-30}; i++)); do [ -z "$(seconds)" ] || break; sleep 1; done
+  status
+  echo 'Your editor: llm-box complete emacs'
+}
+
+off() {
+  systemctl disable --now llm-box-complete.service 2>/dev/null || true
+  rm -f "$UNIT"
+  systemctl daemon-reload
+  rm -rf "${DIR:?}"
+  echo 'Code completion is off, and its model is deleted.'
+}
+
+status() {
+  local s
+  [ -e "$UNIT" ] || { echo 'Code completion is off. To turn it on: llm-box complete on'; return 0; }
+  s=$(seconds)
+  [ -n "$s" ] || fail 'it is on, but does not answer: journalctl -u llm-box-complete'
+  echo "Code completion is on ($URL): a short suggestion took $s s."
+}
+
+# refresh: after an update, the unit of this version and the llama.cpp that is there now.
+refresh() {
+  [ -e "$UNIT" ] || return 0
+  write_unit
+  systemctl daemon-reload
+  systemctl restart llm-box-complete.service || true
+}
+
+emacs() {
+  cat <<'EOF'
+;; Code completion from your llm-box (Emacs 29 or newer; package minuet from GNU ELPA).
+;; TAB takes the suggestion, M-RET its first line, C-g or typing on drops it.
+(defun llm-box-code-around-cursor (_)
+  "20 to 40 lines before the cursor and 10 after it, for the model.
+They begin at every 20th line: the model then reads only what is new since the last letter."
+  (let ((from (save-excursion (forward-line (- (+ 20 (mod (line-number-at-pos) 20)))) (point)))
+        (to (line-end-position 11)))
+    (format "<|fim_prefix|>%s<|fim_suffix|>%s<|fim_middle|>"
+            (buffer-substring-no-properties (max from (- (point) 3500)) (point))
+            (buffer-substring-no-properties (point) (min to (+ (point) 1000))))))
+(use-package minuet
+  :ensure t
+  :hook (prog-mode . minuet-auto-suggestion-mode)
+  :bind (:map minuet-active-mode-map
+              ("TAB" . minuet-accept-suggestion)
+              ("M-RET" . minuet-accept-suggestion-line)
+              ("C-g" . minuet-dismiss-suggestion))
+  :config
+  (setq minuet-provider 'openai-fim-compatible
+        minuet-n-completions 1
+        minuet-request-timeout 10 ; the first one in a file, on a slow processor
+        minuet-auto-suggestion-debounce-delay 0.2
+        minuet-auto-suggestion-throttle-delay 0.4)
+  (cl-loop for (key value) on
+           (list :name "llm-box" :model "llm-box"
+                 :end-point "http://127.0.0.1:9934/v1/completions"
+                 :api-key (lambda () "none")
+                 :template (list :prompt #'llm-box-code-around-cursor)
+                 :optional (list :max_tokens 48 :temperature 0 :stop ["\n\n"]))
+           by #'cddr
+           do (setq minuet-openai-fim-compatible-options
+                    (plist-put minuet-openai-fim-compatible-options key value))))
+EOF
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case ${1:-status} in
+    on) on ;;
+    off) off ;;
+    status) status ;;
+    refresh) refresh ;;
+    emacs) emacs ;;
+    help|-h|--help) usage ;;
+    *) fail 'say on, off or emacs, or nothing to see how it stands: llm-box complete on' ;;
+  esac
+fi

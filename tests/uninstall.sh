@@ -10,7 +10,7 @@ n=0 t=''
 
 machine() { # an installed llm-box under $t/m, in a new folder each time
   n=$((n + 1)); t=$base/$n
-  local m=$t/m; mkdir -p "$m"/{opt/llama.cpp/b1,opt/voice,units,bin,lib/llm-box,conf,npm/lib/node_modules/@earendil-works/pi-coding-agent,models/huggingface,srv/projects/site,state,agent,here,wg,other}
+  local m=$t/m; mkdir -p "$m"/{opt/llama.cpp/b1,opt/voice,opt/complete,units,bin,lib/llm-box,conf,npm/lib/node_modules/@earendil-works/pi-coding-agent,models/huggingface,srv/projects/site,state,agent,here,wg,other}
   ln -s b1 "$m/opt/llama.cpp/current"; ln -s "$m/opt/llama.cpp/current/llama" "$m/bin/llama"
   touch "$m"/units/{llama,llm-box-web}.service "$m/conf/models.ini" "$m/conf/llm-box.conf" "$m/profile.sh" "$m/srv/projects/site/index.html" "$m/other/file"
   cp "$here/../bin/llm-box" "$m/bin/llm-box"
@@ -22,7 +22,7 @@ run() ( # run ANSWER [OPTION...]
   . "$here/../uninstall.sh"
   m=$t/m HERE=$t/m/here LLAMA_ROOT=$t/m/opt/llama.cpp LLAMA_UNIT=$t/m/units/llama.service LLAMA_LINK=$t/m/bin/llama LIB_DIR=$t/m/lib/llm-box
   COMMAND=$m/bin/llm-box PROFILE=$m/profile.sh CONF_DIR=$m/conf NPM_PREFIX=$m/npm MODELS=$m/models PROJECTS=$m/srv/projects
-  VOICE_DIR=$m/opt/voice WEB_STATE=$m/state WEB_UNIT=$m/units/llm-box-web.service AGENT_HOME=$m/agent VPN_CONF=$m/wg/wg0.conf CLOUDROOM=$m/none
+  VOICE_DIR=$m/opt/voice COMPLETE_DIR=$m/opt/complete WEB_STATE=$m/state WEB_UNIT=$m/units/llm-box-web.service AGENT_HOME=$m/agent VPN_CONF=$m/wg/wg0.conf CLOUDROOM=$m/none
   id() { case $1 in -u) echo "${AS:-0}" ;; *) grep -qx "$1" "$t/users" ;; esac; }
   systemctl() { echo "systemctl $*" >> "$t/calls"; }
   loginctl() { :; }; pgrep() { return 1; }; pkill() { :; }; etckeeper() { :; }
@@ -45,7 +45,7 @@ check 'nothing ran until now' '' "$(cat "$t/calls" 2>/dev/null)"
 out=$(run uninstall); code=$?
 check 'it ends well' 0 $code
 check 'the services, llama.cpp, Pi and the commands are gone' '' \
-  "$(cd "$t/m" && ls -d opt/llama.cpp opt/voice units/* bin/* lib/llm-box npm/lib/node_modules/@earendil-works/pi-coding-agent profile.sh conf/llm-box.conf 2>/dev/null)"
+  "$(cd "$t/m" && ls -d opt/llama.cpp opt/voice opt/complete units/* bin/* lib/llm-box npm/lib/node_modules/@earendil-works/pi-coding-agent profile.sh conf/llm-box.conf 2>/dev/null)"
 check 'models, projects, conversations, settings and the agent'\''s home stay' 5 \
   "$(cd "$t/m" && ls -d agent conf/models.ini models/huggingface srv/projects/site/index.html state | wc -l)"
 check 'the page is removed by web.sh, then the model service stops' 'web.sh remove|systemctl disable --now llama.service|systemctl daemon-reload' "$(paste -sd'|' "$t/calls")"
@@ -64,6 +64,9 @@ printf '# ports\n9941\n9942\n' > "$t/m/conf/copies"
 out=$(run uninstall)
 check 'the copies of the model on further cards stop and go' '2 ' \
   "$(grep -c '^systemctl disable --now llama-copy@[12].service$' "$t/calls") $(ls "$t/m/units" "$t/m/conf" | grep -E 'llama|copies')"
+
+machine; touch "$t/m/units/llm-box-complete.service"; out=$(run uninstall)
+check 'code completion stops and goes' '1 ' "$(grep -c '^systemctl disable --now llm-box-complete.service$' "$t/calls") $(ls "$t/m/units" "$t/m/opt" | grep complete)"
 
 machine; mv "$t/m/models" "$t/elsewhere"; ln -s "$t/elsewhere" "$t/m/models"
 out=$(run 'delete everything' --all)

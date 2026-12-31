@@ -15,6 +15,7 @@ LLAMA_UNIT=/etc/systemd/system/llama.service
 LLAMA_LINK=/usr/local/bin/llama
 LIB_DIR=/usr/local/lib/llm-box
 VOICE_DIR=/opt/llm-box-voice
+COMPLETE_DIR=/opt/llm-box-complete
 COMMAND=/usr/local/bin/llm-box
 PROFILE=/etc/profile.d/llm-box.sh
 CONF_DIR=/etc/llm-box
@@ -103,6 +104,10 @@ remove_service() {
     rm -f "$units/llm-box-models.timer" "$units/llm-box-models.service"
     delete_folder "$MODELS_STATE"
   fi
+  if [ -e "$units/llm-box-complete.service" ]; then
+    systemctl disable --now llm-box-complete.service 2>/dev/null || true
+    rm -f "$units/llm-box-complete.service"
+  fi
   systemctl disable --now llama.service 2>/dev/null || true
   rm -f "$LLAMA_UNIT"
   systemctl daemon-reload || true
@@ -122,6 +127,7 @@ remove_commands() {
   if grep -qs '^# SPDX-License-Identifier: GPL-3.0-or-later' "$COMMAND"; then rm -f "$COMMAND"; fi
   delete_folder "$LIB_DIR"
   delete_folder "$VOICE_DIR"
+  delete_folder "$COMPLETE_DIR"
   rm -f "$CONF_DIR/llm-box.conf"
 }
 

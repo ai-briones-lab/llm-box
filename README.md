@@ -883,6 +883,30 @@ words were wrong in German and Italian, 11 % in French and 10 % in English; name
 0.56 s of sound at a time, and a second of speech took about half a second of work. Up to three people can
 speak at the same time, fewer on a processor with less than 12 threads. For a recording, `llm-box transcribe` is more exact.
 
+## Code completion in your editor
+
+`sudo llm-box complete on` gives your code editor suggestions while you type, written by a small model on the box; your
+code goes nowhere else. It is off until you turn it on.
+
+**Emacs** (29 or newer; Debian 13 has 30): `llm-box complete emacs` prints the lines for your init file. They install the
+package [minuet](https://elpa.gnu.org/packages/minuet.html) from GNU ELPA and turn it on where you write code. The suggestion
+appears behind the cursor: TAB takes it, M-RET takes its first line, C-g or typing on drops it.
+
+**Other editors**: whatever speaks to llama.cpp's `/infill` can use `http://127.0.0.1:9934`, such as
+[llama.vim](https://github.com/ggml-org/llama.vim) and [llama.vscode](https://github.com/ggml-org/llama.vscode). Not tried yet.
+
+**From another computer**: the model answers on the box itself only. With an account on the box, leave this open while you
+work: `ssh -N -L 9934:127.0.0.1:9934 YOU@THE_BOX`
+
+- **The model** is [Qwen2.5-Coder 0.5B](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B) (Alibaba, Apache 2.0), 0.5 GB to
+  download. It has a service of its own, so the model of the chats stays loaded. It takes about 0.7 GB of the graphics card
+  where that much is free, else it works on the processor by itself.
+- **How fast**: beside a working `qwen4` on a 16 GB Radeon, about 0.1 s for a few words and 0.5 s for several lines; on the
+  processor of the same machine (Core i9-10900K) about 0.4 s and 1.5 s. `qwen4` wrote as fast as before in both cases.
+- **How good**: it helps with short, predictable code. Of 40 lines taken from this repository, begun by hand, it finished 6 exactly
+  as they were; a model three times as large finished 7, and was half as fast. Read what you accept.
+- `llm-box complete` says whether it is on, `sudo llm-box complete off` stops it and deletes the model.
+
 ## Answers from your files in a Nextcloud
 
     llm-box nextcloud setup https://cloud.example.org     you sign in and allow it, in your browser
@@ -967,6 +991,9 @@ The limits, said plainly:
 pushed. A part this machine cannot run counts as failed, unless `ALLOW_NOT_RUN` names it. `tests/check.sh page` tests the page in
 Chromium with real containers and a stand-in model (about 3 minutes; needs Podman, Node 22 and the agent's image): signing in,
 projects, history, backups, chats, accounts, mail, and how every view looks on a desk and a phone, light and dark.
+
+`tests/editor/editor.sh` types into a real Emacs with the real completion model (under a minute; needs Podman, the Internet, and
+`LLAMA_BIN` and `COMPLETE_MODEL`).
 
 Two more need a real machine, as root:
 - `tests/vm/run.sh BUNDLE` (needs KVM, QEMU and about 10 minutes) installs the version people have on a clean Debian 13 that is thrown

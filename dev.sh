@@ -14,6 +14,7 @@ ASIDE=$STATE/accounts-of-dev  # the accounts but the first, while the normal ver
 NEW_PERMISSIONS='mail|voice'  # what only the dev version knows
 
 VOICE_DIR=${LLM_BOX_VOICE_DIR:-/opt/llm-box-voice}
+COMPLETE_DIR=${LLM_BOX_COMPLETE_DIR:-/opt/llm-box-complete}
 
 # write_as_page FILE: stdin into a file of the page's user that nobody else can read.
 write_as_page() { as_user bash -c 'umask 077; cat > "$1.new" && mv "$1.new" "$1"' _ "$1"; }
@@ -36,8 +37,10 @@ model_check_off() {
   rm -f "$UNITS/llm-box-models.timer" "$UNITS/llm-box-models.service"
 }
 
+completion_off() { [ ! -x "$LIB/complete" ] || "$LIB/complete" off >/dev/null || true; rm -f "$LIB/complete"; }
+
 leave() {
-  [ -x "$BIN" ] || other_copies || { model_check_off; return 0; }
+  [ -x "$BIN" ] || other_copies || { model_check_off; completion_off; return 0; }
   local others n answer='' line
   others=$(other_accounts); n=$(grep -c . <<<"$others" || true)
   echo 'Back to the normal version. Projects, chats, models and settings stay on the box. What changes:'
@@ -51,7 +54,8 @@ leave() {
   [ ! -d "$STATE/mail" ] || echo '  - mail is gone from the page; the connected mailboxes come back with the dev version'
   ! other_copies || echo '  - the copies of the model go off: one card answers. In the dev version again: llm-box copies on'
   [ ! -e "$VOICE_DIR" ] || echo '  - voice input goes, with its model; in the dev version again: llm-box voice on'
-  echo '  - the commands of the dev version go (user, https, mail, nextcloud, voice); what they saved stays'
+  [ ! -e "$COMPLETE_DIR" ] || echo '  - code completion goes, with its model; in the dev version again: llm-box complete on'
+  echo '  - the commands of the dev version go (user, https, mail, nextcloud, voice, complete); what they saved stays'
   asks || { echo 'Run it in a terminal: it asks before it goes on.' >&2; return 1; }
   read -rp 'Go on? Type yes: ' answer
   [ "$answer" = yes ] || return 1
@@ -69,6 +73,7 @@ leave() {
     sed -i -E "/^[[:blank:]]*($NEW_PERMISSIONS)[[:blank:]]*=/d; s/=[[:blank:]]*admins[[:blank:]]*\$/= on/" "$PERM_FILE"
   fi
   [ ! -x "$LIB/voice" ] || "$LIB/voice" off >/dev/null || true
+  completion_off
   rm -f "$LIB/mail" "$LIB/nextcloud" "$LIB/voice"
 }
 

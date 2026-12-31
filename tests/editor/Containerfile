@@ -1,0 +1,4 @@
+# Emacs in a terminal, as Debian 13 has it, for tests/editor/editor.sh.
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends emacs-nox elpa-dash curl ca-certificates tmux git python3 && rm -rf /var/lib/apt/lists/*
+ENV LANG=C.UTF-8 TERM=xterm-256color

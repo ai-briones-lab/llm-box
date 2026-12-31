@@ -5,6 +5,7 @@
 #   sudo tests/model/model.sh [PART...]     parts: agent scan mail speed; about 20 minutes with qwen4
 # What people use the chats for, only when named (about two hours together): translate data search pdf office,
 #   and files nextcloud: questions to a library of 45 files (library.py), with the file and the page each answer stands on.
+#   ONLY=WORDS: only the questions whose name holds them (files, nextcloud).
 #   search asks the public search engines, with questions that are written in uses.mjs. ANSWERS=FOLDER keeps every answer.
 # A model does not answer the same way twice: each question is asked three times (ROUNDS), and each part has a
 # pass mark, made for qwen4 on a graphics card. Ends with "model tests: ok".
@@ -141,7 +142,7 @@ cd "$D" && exec runuser -u $user -- env HOME=$home XDG_RUNTIME_DIR=/run/user/$ui
 PDF
     chmod 755 "$D/bin/pdftotext"
   fi
-  PATH=$PATH:$D/bin python3 "$here/nextcloud.py" "$D/tests/library" "$ROUNDS"
+  PATH=$PATH:$D/bin python3 "$here/nextcloud.py" "$D/tests/library" "$ROUNDS" ${ONLY:+"$ONLY"}
 }
 
 mail() { python3 "$here/mails.py" "$ROUNDS"; }

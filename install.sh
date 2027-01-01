@@ -197,9 +197,18 @@ keep_versions() {
   echo 'Models stay at the version that is here until you ask for the newest: llm-box get NAME'
 }
 
+# A [qwen4] section from before gets the larger reading blocks too, once: a value written there by hand stays.
+faster_reading() {
+  local INI=$CONF_DIR/models.ini lines
+  [ -n "$(ini_quant)" ] && [ -z "$(setting qwen4 'ub|ubatch-size')" ] || return 0
+  lines=$(reading_blocks); [ -n "$lines" ] || return 0
+  write_edit qwen4 ubatch-size "$lines"
+  echo 'qwen4 reads long questions in larger blocks now, which is faster (ubatch-size in models.ini)'
+}
+
 write_presets() {
   install -d "$CONF_DIR"
-  if [ -e "$CONF_DIR/models.ini" ]; then echo "Keeping $CONF_DIR/models.ini."; keep_versions; return; fi
+  if [ -e "$CONF_DIR/models.ini" ]; then echo "Keeping $CONF_DIR/models.ini."; keep_versions; faster_reading; return; fi
   local device=''
   if [ "$BACKEND" = vulkan ]; then
     device=$("$LLAMA_ROOT/current/llama-server" --list-devices 2>/dev/null | pick_vulkan_device) || true
@@ -301,6 +310,8 @@ EOF
   ! systemctl is-enabled --quiet llm-box-models.timer || systemctl start --no-block llm-box-models.service
   # The copies on further cards (llm-box copies), when there are any: the same program and options.
   CONF_DIR=$CONF_DIR "$HERE/bin/copies" refresh restart
+  # An AMD card at its full clock while the model is working, unless it was turned off (llm-box card-speed).
+  CONF_DIR=$CONF_DIR LIB_DIR=$LIB_DIR "$HERE/bin/card-speed" refresh
   # Code completion (llm-box complete), when it is on: the llama.cpp that is there now.
   CONF_DIR=$CONF_DIR "$HERE/bin/complete" refresh
 }
@@ -361,7 +372,11 @@ install_guide() {
 
 # bin/model does the work of llm-box list, get, load...: it goes beside the commands, not among
 # them. Earlier versions installed it as the command "model": that one is taken away.
-install_model_script() { install -D -m 755 "$HERE/bin/model" "$LIB_DIR/model"; }
+install_model_script() {
+  install -D -m 755 "$HERE/bin/model" "$LIB_DIR/model"
+  # Its service runs it.
+  install -D -m 755 "$HERE/bin/card-speed" "$LIB_DIR/card-speed"
+}
 # The same for "llm-box vpn add"... and "llm-box agent". Then the commands of earlier versions
 # (model, agent-shell, vpn) are taken away, when they are ours. After the new llm-box is in
 # place: the old one looks for "model" next to itself.

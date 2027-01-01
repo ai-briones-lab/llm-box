@@ -39,8 +39,17 @@ model_check_off() {
 
 completion_off() { [ ! -x "$LIB/complete" ] || "$LIB/complete" off >/dev/null || true; rm -f "$LIB/complete" "$LIB/complete.el"; }
 
+# The normal version has no command to turn it off. That it was turned off is remembered.
+card_speed_off() {
+  if [ -e "$UNITS/llm-box-card-speed.service" ]; then
+    systemctl disable --now llm-box-card-speed.service || true
+    rm -f "$UNITS/llm-box-card-speed.service"
+  fi
+  rm -f "$LIB/card-speed"
+}
+
 leave() {
-  [ -x "$BIN" ] || other_copies || { model_check_off; completion_off; return 0; }
+  [ -x "$BIN" ] || other_copies || { model_check_off; completion_off; card_speed_off; return 0; }
   local others n answer='' line
   others=$(other_accounts); n=$(grep -c . <<<"$others" || true)
   echo 'Back to the normal version. Projects, chats, models and settings stay on the box. What changes:'
@@ -55,7 +64,8 @@ leave() {
   ! other_copies || echo '  - the copies of the model go off: one card answers. In the dev version again: llm-box copies on'
   [ ! -e "$VOICE_DIR" ] || echo '  - voice input goes, with its model; in the dev version again: llm-box voice on'
   [ ! -e "$COMPLETE_DIR" ] || echo '  - code completion goes, with its model; in the dev version again: llm-box complete on'
-  echo '  - the commands of the dev version go (user, https, mail, nextcloud, voice, complete); what they saved stays'
+  [ ! -e "$UNITS/llm-box-card-speed.service" ] || echo '  - the graphics card chooses its clock by itself again: slower answers'
+  echo '  - the commands of the dev version go (user, https, mail, nextcloud, voice, complete, card-speed); what they saved stays'
   asks || { echo 'Run it in a terminal: it asks before it goes on.' >&2; return 1; }
   read -rp 'Go on? Type yes: ' answer
   [ "$answer" = yes ] || return 1
@@ -74,6 +84,7 @@ leave() {
   fi
   [ ! -x "$LIB/voice" ] || "$LIB/voice" off >/dev/null || true
   completion_off
+  card_speed_off
   rm -f "$LIB/mail" "$LIB/nextcloud" "$LIB/voice"
 }
 

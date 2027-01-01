@@ -68,6 +68,9 @@ check 'the copies of the model on further cards stop and go' '2 ' \
 machine; touch "$t/m/units/llm-box-complete.service"; out=$(run uninstall)
 check 'code completion stops and goes' '1 ' "$(grep -c '^systemctl disable --now llm-box-complete.service$' "$t/calls") $(ls "$t/m/units" "$t/m/opt" | grep complete)"
 
+machine; touch "$t/m/units/llm-box-card-speed.service"; out=$(run uninstall)
+check 'the service for the clock of the card stops and goes' '1 ' "$(grep -c '^systemctl disable --now llm-box-card-speed.service$' "$t/calls") $(ls "$t/m/units" | grep speed)"
+
 machine; mv "$t/m/models" "$t/elsewhere"; ln -s "$t/elsewhere" "$t/m/models"
 out=$(run 'delete everything' --all)
 check 'models moved to another disk behind a link: the link goes, the files stay and are named' 'yes 1' \

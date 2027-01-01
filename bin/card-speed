@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Installed beside the commands (/usr/local/lib/llm-box) and used as "llm-box card-speed".
+# The service llm-box-card-speed runs "card-speed watch" as root beside llama.service.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+llm-box card-speed: an AMD graphics card at its full clock while the model is working.
+
+  llm-box card-speed        how it stands, for each card
+  llm-box card-speed off    leave the clock to the card: slower answers
+  llm-box card-speed on     full clock while the model is working (so it is at first)
+
+Left to itself, a Radeon often stays at a low clock while it answers, because part of the work is done
+by the processor. Measured with qwen4 on a Radeon Pro WX 9100: about 33 tokens/s instead of 20.
+Some seconds after the answer the card chooses its clock again, so it takes no more power at rest.
+Applies at once and after a restart. Other cards are left alone.
+EOF
+}
+
+CONF_DIR=${CONF_DIR:-/etc/llm-box}
+LLAMA_ROOT=${LLAMA_ROOT:-/opt/llama.cpp}
+UNIT=${UNITS:-/etc/systemd/system}/llm-box-card-speed.service
+LIB_DIR=${LIB_DIR:-/usr/local/lib/llm-box}
+DRM=${SYS_DRM:-/sys/class/drm}
+# Where the kernel counts the processor time of the model service, and of its copies on further cards.
+CGROUPS=${LLM_BOX_CGROUPS:-/sys/fs/cgroup/system.slice}
+# The cards that this script holds: only these are given back.
+HELD=${LLM_BOX_CARDS_HELD:-/run/llm-box-card-speed/held}
+# There when it was turned off.
+OFF=$CONF_DIR/card-speed-off
+# Looks every 0.3 s; gives the card back when the model did nothing for REST seconds.
+EVERY=0.3 REST=${LLM_BOX_CARD_REST:-5}
+
+fail() { echo "llm-box card-speed: $*" >&2; exit 1; }
+
+# cards -> the file with the clock setting of each card this is for: driver amdgpu, with 4 GB of its
+# own or more (less: most likely the graphics chip of the processor), used by llama.cpp through Vulkan.
+cards() {
+  local d
+  [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" = vulkan ] || return 0
+  for d in "$DRM"/card*/device; do
+    [ "$(basename "$(readlink -f "$d/driver")")" = amdgpu ] || continue
+    [ "$(cat "$d/mem_info_vram_total" 2>/dev/null || echo 0)" -ge 4000000000 ] || continue
+    [ ! -r "$d/power_dpm_force_performance_level" ] || echo "$d/power_dpm_force_performance_level"
+  done
+}
+
+held() { grep -qxF -- "$1" "$HELD" 2>/dev/null; }
+
+# hold FILE...: only a card that decides by itself ("auto"). A clock that somebody set by hand stays.
+hold() {
+  local f
+  for f in "$@"; do
+    [ "$(cat "$f")" = auto ] || continue
+    # Noted first: killed in between, it is given back all the same.
+    held "$f" || echo "$f" >> "$HELD"
+    echo high 2>/dev/null > "$f" || echo "llm-box card-speed: $f does not take the full clock: left as it is" >&2
+  done
+}
+
+release() {
+  local f
+  [ -e "$HELD" ] || return 0
+  while read -r f; do
+    if [ "$(cat "$f" 2>/dev/null)" = high ]; then echo auto > "$f" || true; fi
+  done < "$HELD"
+  rm -f "$HELD"
+}
+
+# used -> the processor time of the model service so far, in microseconds. Without starting a program:
+# it is asked all the time. A model on the card keeps the processor busy too while it answers.
+used() {
+  local f name value
+  USED=0
+  for f in "$CGROUPS"/llama.service/cpu.stat "$CGROUPS"/system-llama*copy.slice/*/cpu.stat; do
+    { read -r name value < "$f"; } 2>/dev/null || continue
+    [ "$name" != usage_usec ] || USED=$((USED + value))
+  done
+}
+
+# watch: full clock from the moment the model service works (more than a tenth of one processor core),
+# until it has done nothing for some seconds. When this ends in any way, systemd runs "release".
+watch() {
+  local files before last now quiet=0 on=''
+  mapfile -t files < <(cards)
+  [ "${#files[@]}" -gt 0 ] || { echo 'No card here that this is for.'; return 0; }
+  # A pipe of its own that stays silent: read then waits without starting "sleep".
+  exec 9<> <(:)
+  used; before=$USED last=${EPOCHREALTIME/[.,]/}
+  while :; do
+    read -r -t "$EVERY" -u 9 || true
+    used; now=${EPOCHREALTIME/[.,]/}
+    if [ $(((USED - before) * 10)) -gt $((now - last)) ]; then
+      quiet=$now
+      [ -n "$on" ] || { hold "${files[@]}"; on=1; }
+    elif [ -n "$on" ] && [ $((now - quiet)) -ge $((REST * 1000000)) ]; then release; on=''; fi
+    before=$USED last=$now
+  done
+}
+
+# refresh: the service as this version writes it, where llama.cpp uses Vulkan and it was not turned off.
+refresh() {
+  if [ "$(cat "$LLAMA_ROOT/current/.backend" 2>/dev/null)" != vulkan ] || [ -e "$OFF" ]; then
+    [ ! -e "$UNIT" ] || { systemctl disable --now llm-box-card-speed.service || true; rm -f "$UNIT"; systemctl daemon-reload; }
+    return 0
+  fi
+  cat > "$UNIT" <<EOF
+# Written by llm-box card-speed, removed by llm-box card-speed off.
+[Unit]
+Description=llm-box: an AMD card at its full clock while the model is working
+After=llama.service
+PartOf=llama.service
+
+[Service]
+ExecStart=$LIB_DIR/card-speed watch
+ExecStopPost=$LIB_DIR/card-speed release
+Restart=on-failure
+RestartSec=10
+RuntimeDirectory=llm-box-card-speed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+
+[Install]
+WantedBy=llama.service
+EOF
+  chmod 644 "$UNIT"
+  systemctl daemon-reload
+  systemctl enable llm-box-card-speed.service
+  ! systemctl is-active --quiet llama.service || systemctl restart llm-box-card-speed.service
+}
+
+status() {
+  local f list how
+  list=$(cards)
+  [ -n "$list" ] || { echo 'No card here that this is for (AMD cards with llama.cpp for Vulkan): nothing is changed.'; return 0; }
+  if [ -e "$OFF" ]; then echo 'Off: the card chooses its clock. Full clock while the model is working, for faster answers: llm-box card-speed on'
+  elif systemctl is-active --quiet llm-box-card-speed.service; then echo 'On: full clock while the model is working. To turn it off: llm-box card-speed off'
+  else echo 'On, but its service does not run now: it starts with the model service (journalctl -u llm-box-card-speed)'; fi
+  for f in $list; do
+    how=$(cat "$f")
+    case $how in
+      auto) how='chooses its clock by itself' ;;
+      high) if held "$f"; then how='full clock'; else how='full clock, not set by llm-box'; fi ;;
+      *) how="set by hand to \"$how\": left alone" ;;
+    esac
+    f=${f#"$DRM"/}; echo "  ${f%%/*}: $how"
+  done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case ${1:-status} in
+    on)
+      [ -r "${UNIT%/*}/llama.service" ] || fail 'llm-box is not installed: run install.sh first'
+      rm -f "$OFF"; refresh; status ;;
+    off)
+      { echo '# The card chooses its clock itself. Written by: llm-box card-speed off' > "$OFF"; } 2>/dev/null || fail "$OFF cannot be written"
+      refresh; status ;;
+    watch) watch ;;
+    release) release ;;
+    refresh) refresh ;;
+    status) status ;;
+    help|-h|--help) usage ;;
+    *) fail 'say on or off, or nothing to see how it stands: llm-box card-speed off' ;;
+  esac
+fi

@@ -77,6 +77,20 @@ fresh; "$M" get absent >/dev/null 2>&1; check 'a model that was never here is no
 keeps() ( . "$here/../install.sh"; CONF_DIR=$t/conf; mkdir -p "$CONF_DIR"; cat > "$CONF_DIR/models.ini"; write_presets >/dev/null; write_presets >/dev/null; paste -sd'|' "$CONF_DIR/models.ini" )
 check 'a models.ini from before keeps its models at their version' '[*]|parallel = 1|offline = true||[a]|c = 1' "$(printf '[*]\nparallel = 1\n\n[a]\nc = 1\n' | keeps)"
 check 'offline = false stays' '[*]|offline = false|[a]' "$(printf '[*]\noffline = false\n[a]\n' | keeps)"
+
+# The reading blocks of Qwen 4: on a card of 15 GB or more, in a new section and in one from before.
+export VRAM_GB=16
+q='[*]\noffline = true\n[qwen4]\nhf-repo = a/b:UD-Q4_K_XL\nc = 32768\n'
+comment='; long questions are read in larger blocks, which is faster (512: as llama.cpp does by itself)'
+check 'a Qwen 4 from before reads in larger blocks after an update, once' "[*]|offline = true|[qwen4]|hf-repo = a/b:UD-Q4_K_XL|c = 32768|$comment|ubatch-size = 2048||[a]|c = 1" \
+  "$(printf "$q\n[a]\nc = 1\n" | keeps)"
+check 'a value written by hand stays' '[*]|offline = true|[qwen4]|hf-repo = a/b:UD-Q4_K_XL|c = 32768|ub = 512' "$(printf "${q}ub = 512\n" | keeps)"
+check 'also one for every model' '[*]|ubatch-size = 1024|offline = true|[qwen4]|hf-repo = a/b:Q' "$(printf '[*]\nubatch-size = 1024\noffline = true\n[qwen4]\nhf-repo = a/b:Q\n' | keeps)"
+check 'without Qwen 4 nothing changes' '[*]|offline = true|[a]|c = 1' "$(printf '[*]\noffline = true\n[a]\nc = 1\n' | keeps)"
+check 'a smaller card keeps the blocks it had' '[*]|offline = true|[qwen4]|hf-repo = a/b:UD-Q4_K_XL|c = 32768' "$(printf "$q" | VRAM_GB=11 keeps)"
+section() { (. "$here/../bin/model"; VRAM_GB=$1; qwen4_section UD-Q4_K_XL | grep -c '^ubatch-size = 2048$'); }
+check 'a new section has them on a large card only' '1 0 0' "$(section 16) $(section 11) $(section 0)"
+unset VRAM_GB
 rm -rf "$t/conf"
 check 'a new one has it' 1 "$( (. "$here/../install.sh"; CONF_DIR=$t/conf BACKEND=cpu; write_presets; grep -c '^offline = true$' "$CONF_DIR/models.ini") )"
 

@@ -108,6 +108,10 @@ remove_service() {
     systemctl disable --now llm-box-complete.service 2>/dev/null || true
     rm -f "$units/llm-box-complete.service"
   fi
+  if [ -e "$units/llm-box-card-speed.service" ]; then
+    systemctl disable --now llm-box-card-speed.service 2>/dev/null || true
+    rm -f "$units/llm-box-card-speed.service"
+  fi
   systemctl disable --now llama.service 2>/dev/null || true
   rm -f "$LLAMA_UNIT"
   systemctl daemon-reload || true

@@ -79,6 +79,8 @@ The agent
                               first); the page starts again
   llm-box copies [on|off]     with several graphics cards: a copy of the model on each, so that as
                               many conversations are answered at once
+  llm-box card-speed [on|off] an AMD card at its full clock while the model is working: faster
+                              answers (on at first; other cards: no change)
   llm-box load-test [N...]    how long people wait when 1, 3, 5 and 10 (or N) ask at once
   llm-box transcribe FILE     a recording becomes a text with times, on this box alone: German,
                               French, Italian, English... (--help)
@@ -672,7 +674,7 @@ main() {
     help|-h|--help)
       case ${2:-} in
         models|get|list) h=$(helper model) || exit 1; exec "$h" help ;;
-        transcribe|nextcloud|voice|complete) h=$(helper "$2") || exit 1; exec "$h" --help ;;
+        transcribe|nextcloud|voice|complete|card-speed) h=$(helper "$2") || exit 1; exec "$h" --help ;;
         *) usage ;;
       esac ;;
     # bin/model, bin/vpn and bin/agent-shell do the work; they are not commands of their own.
@@ -717,6 +719,9 @@ main() {
     complete)
       shift; case ${1:-} in on|off) as_root complete "$@" ;; esac
       h=$(helper complete) || exit 1; exec "$h" "$@" ;;
+    card-speed)
+      shift; case ${1:-} in on|off) as_root card-speed "$@" ;; esac
+      h=$(helper card-speed) || exit 1; exec "$h" "$@" ;;
     nextcloud) shift; h=$(helper nextcloud) || exit 1; exec "$h" "$@" ;;
     search) shift; cmd_search "$@" ;;
     key)

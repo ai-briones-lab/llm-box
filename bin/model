@@ -125,6 +125,15 @@ ini_quant() { # the quant of the [qwen4] section of models.ini, empty if there i
   awk '/^\[/ {in4 = ($0 == "[qwen4]")} in4 && /^hf-repo *=/ {n = split($0, a, ":"); print a[n]}' "$INI" 2>/dev/null
 }
 
+# Qwen 4 reads a question in blocks of 2048 tokens instead of 512 on a card of 15 GB or more: a long
+# one is read about twice as fast where part of the model is in RAM (measured on a 16 GB Radeon: first
+# word of a 4000-token question after 10 s instead of 21). Each block takes room on the card, and
+# on smaller ones it was not measured: there, add the line by hand and compare.
+reading_blocks() { # -> the lines for models.ini, or nothing
+  local card; card=$(card_gb)
+  [ "${card:-0}" -lt 15 ] || printf '; long questions are read in larger blocks, which is faster (512: as llama.cpp does by itself)\nubatch-size = 2048\n'
+}
+
 qwen4_section() {
   cat <<EOF
 
@@ -147,6 +156,7 @@ top-k = 20
 min-p = 0.0
 ; faster, no thinking: reasoning = off, temp = 0.7, top-p = 0.8, presence-penalty = 1.5
 EOF
+  reading_blocks
 }
 
 # Writes the [qwen4] section with QUANT: a new section, or the hf-repo line of the one there.

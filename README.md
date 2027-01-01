@@ -162,6 +162,26 @@ itself: it takes the newest version each time it loads a model.)
 
 Settings per model (sampling, thinking) go in `/etc/llm-box/models.ini`, then `llm-box reload`.
 
+### Speed on an AMD card
+
+Left to itself, a Radeon often stays at a low clock while it answers when part of the model is in RAM, because the processor does
+part of the work. So the box puts an AMD card (4 GB or more, llama.cpp for Vulkan) at its full clock as soon as the model works, and
+lets it choose again 5 seconds after the answer. Measured with `qwen4` on a Radeon Pro WX 9100 of 16 GB: about 33 tokens/s instead of
+20, and no more power at rest.
+
+```sh
+llm-box card-speed             # how it stands
+sudo llm-box card-speed off    # the card always chooses its clock
+sudo llm-box card-speed on
+```
+
+Cards of NVIDIA and Intel, the graphics chip of a processor, and a card whose clock you set by hand are left alone. When the
+service stops or fails, or llm-box is uninstalled, the card chooses its clock again. Several AMD cards are all switched together.
+
+On a card of 15 GB or more, `qwen4` also reads your question in larger blocks (`ubatch-size = 2048` in `models.ini`): with both, the
+first word of the answer to a 4000-token question came after 10 s instead of 22. An update adds the line to a `[qwen4]` that has none;
+write `ubatch-size = 512` there to go without. On smaller cards it was not measured: add the line and compare with `llm-box report --speed`.
+
 ### Context: how much a model keeps in mind
 
 The context is what a model has in front of it at once: the conversation, the files it read and
